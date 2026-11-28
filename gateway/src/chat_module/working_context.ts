@@ -4,9 +4,9 @@ import cl100k from 'js-tiktoken/ranks/cl100k_base';
 import type {KeyStore} from '../runtime';
 import {hash,opaque,type Data} from '../types';
 import {readChatSummary,type ChatSummary} from './summary';
-import {completeTranscriptMessage,jsonBytes,type ContextMessage} from './context';
+import {CHAT_TRANSCRIPT_PROJECTION,completeTranscriptMessage,jsonBytes,type ContextMessage} from './context';
 const encoding=new Tiktoken(cl100k);
-export const TOKENIZER='cl100k_base/js-tiktoken@1.0.21/independent-json-sections-256utf16-blocks-v1';
+export const TOKENIZER='cl100k_base/js-tiktoken@1.0.21/independent-json-sections-256utf16-blocks-v1/transcript-v'+CHAT_TRANSCRIPT_PROJECTION;
 export const TOKEN_LIMIT=400_000,IDLE_MS=600_000;
 export const pad=(n:number)=>String(n).padStart(16,'0');
 export const messagePrefix=(chat:string)=>'chat-message:'+chat+':';
@@ -69,7 +69,7 @@ interface Snapshot {id:string;chat:string;through:number;summary?:ChatSummary|nu
 async function loadSnapshot(tx:KeyStore,chat:string,id:unknown):Promise<Snapshot>{
  if(typeof id!=='string'||!/^wc_[a-f0-9]+$/.test(id))fail('invalid_context_snapshot','Invalid snapshot_id');
  const saved=await tx.get<Snapshot>('chat-working-snapshot:'+chat+':'+id);
- if(!saved||saved.chat!==chat||saved.expires_at<=Date.now())fail('context_snapshot_expired','Read a new snapshot');
+ if(!saved||saved.chat!==chat||saved.expires_at<=Date.now()||saved.index.tokenizer!==TOKENIZER)fail('context_snapshot_expired','Read a new snapshot');
  return saved!;
 }
 async function snapshotSummary(tx:KeyStore,chat:string,snapshot:Snapshot):Promise<ChatSummary|null>{

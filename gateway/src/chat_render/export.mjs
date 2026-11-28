@@ -25,6 +25,7 @@ function rewrite(text,chat,paths){
 }
 function messageMarkdown(message,chat,paths){
   const lines=[`## ${message.role==='assistant'?'GPT / Dot':'用户'} · ${message.id} · ${message.created_at||''}`,''];
+  if(message.reply_to)lines.push('> 引用 '+message.reply_to,'');
   if(message.text)lines.push(rewrite(message.text,chat,paths),'');
   if(message.kind==='approval'&&message.approval){const a=message.approval;lines.push('### 命令审批','');for(const [key,title] of [['id','审批编号'],['device_name','电脑'],['cwd','工作目录'],['justification','理由'],['state','状态'],['decision','决定'],['delivery_pending','决定等待送达'],['expires_at','有效期']])if(key in a)lines.push(`**${title}**`,'',String(a[key]),'');if('command'in a){const command=String(a.command),fence='`'.repeat(Math.max(3,...[...command.matchAll(/`+/g)].map(m=>m[0].length+1)));lines.push('**命令**','',fence,command,fence,'');}}
   for(const attachment of message.attachments||[])lines.push(`${(attachment.mime_type||'').startsWith('image/')?'!':''}[${label(attachment.name)}](${paths.get(attachment.id)})`,'');

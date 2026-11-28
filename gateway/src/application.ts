@@ -208,7 +208,7 @@ async function download(request:Request,env:ApplicationEnv):Promise<Response> {
   return env.service(new Request(request,{headers}));
 }
 
-const chatActions=new Set(['list','create','connect','disconnect','channel','get','history','context','repository','task','interaction','goal','plan','sync','timing','send','rename','delete','upload-start','upload-chunk',
+const chatActions=new Set(['unread','read','list','create','connect','disconnect','channel','get','history','context','repository','task','interaction','goal','plan','sync','timing','send','rename','delete','upload-start','upload-chunk',
   'upload-complete','attachment','read-attachment','devices','approvals','approval-details','approval-decide','approval-claim','device-access','device-access-save']);
 
 /** Native device credentials are supplied in headers, never in a URL or browser cookie. */
@@ -222,34 +222,33 @@ function nativeChatCredentials(request:Request):Data|null {
 /** Authenticate human-only live notifications using the same account/device checks as HTTP. */
 export async function authorizeChatLive(request:Request,env:ApplicationEnv):Promise<Data|Response> {
   const url=new URL(request.url),chat_id=url.searchParams.get('chat_id') || '';
-  if(request.method!=='GET' || !/^t[1-9][0-9]*$/.test(chat_id))return json({error:'invalid_chat'},400);
+  const list=url.searchParams.get('scope')==='list'&&!chat_id;
+  if(request.method!=='GET' || (!list&&!/^t[1-9][0-9]*$/.test(chat_id)))return json({error:'invalid_chat'},400);
   const origin=request.headers.get('origin');
   if(origin && origin!==new URL(env.PUBLIC_URL).origin)return json({error:'invalid_origin'},403);
   const authorization=request.headers.get('authorization');
   const native=nativeChatCredentials(request);
   if(native) {
-    const selected=await control(env,'chat-native-action',{...native,action:'get',parameters:{chat_id}});
-    if(!selected.ok)return selected;
+    if(!list){const selected=await control(env,'chat-native-action',{...native,action:'get',parameters:{chat_id}});if(!selected.ok)return selected;}
     const response=await control(env,'chat-native-auth',native);
     if(!response.ok)return response;
-    return {chat_id,principal:(await response.json<Data>()).principal,expires_at:null};
+    return {...(list?{scope:'list'}:{chat_id}),principal:(await response.json<Data>()).principal,expires_at:null};
   }
-  let actor:Data,expires_at:number|null=null;
+  let actor:Data,expires_at:number|null=null,device_scope:string|undefined;
   if(authorization?.startsWith('Bearer ')) {
     const credential=authorization.slice(7);
-    const selected=await control(env,'chat-credential-action',{credential,action:'get',parameters:{chat_id}});
-    if(!selected.ok)return selected;
+    if(!list){const selected=await control(env,'chat-credential-action',{credential,action:'get',parameters:{chat_id}});if(!selected.ok)return selected;}
     const response=await control(env,'chat-credential-auth',{credential});
     if(!response.ok)return response;
-    actor=(await response.json<Data>()).actor;
+    const binding=await response.json<Data>();actor=binding.actor;
+    if(list&&binding.scope!=='account')device_scope=binding.raw_device;
   } else {
     const logged=await identity(request,env);
     if(!logged)return json({error:'login_required'},401);
     actor=logged;expires_at=logged.expires_at;
-    const selected=await control(env,'chat-get',{chat_id},actor);
-    if(!selected.ok)return selected;
+    if(!list){const selected=await control(env,'chat-get',{chat_id},actor);if(!selected.ok)return selected;}
   }
-  return {chat_id,principal:{kind:'account',actor:{id:actor.id,epoch:actor.epoch}},expires_at};
+  return {...(list?{scope:'list',device_scope}:{chat_id}),principal:{kind:'account',actor:{id:actor.id,epoch:actor.epoch}},expires_at};
 }
 
 async function chatApi(request:Request,env:ApplicationEnv,action:string):Promise<Response> {

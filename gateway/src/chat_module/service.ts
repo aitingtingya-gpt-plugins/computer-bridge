@@ -12,7 +12,7 @@ import {channelDeleteInstructions,channelEventDefinition} from './channel_contra
 import {admitRound,changeGoal,collaborationWakeKey,collaborationWakePrefix,goalKey,goalView,goalWakeId,interactionFail,newGoal,parseGoalCommand,PLAN_GUIDANCE,planWakeId,projectPlanMode,queueCollaborationWake,renderGoalRoundPrompt,reviewKey,type AutoToolGrant,type CollaborationWake,type GoalRecord,type GoalRound,type InteractionMode,type PlanReview} from './interaction/state';
 import {channelCommandKey,channelDiagnosticsKey,channelOutboxKey,classifyChannelError,eraseChannelDiagnosticsForChat,isChannelRetryable,readChannelDiagnostics,recordChannelDiagnostic,sanitizeChannelCommand,type ChannelAction,type ChannelCommandSummary,type ChannelDiagnostic} from './channel_diagnostics';
 import {maintenanceDiagnosticsKey,readMaintenanceDiagnostics,recordMaintenanceDiagnostic,type MaintenanceDiagnosticPhase} from './maintenance_diagnostics';
-import {buildContext,chatMode,sourceIdentity,fitContextToEnvelope,CHAT_EVENT_BYTES,jsonBytes,type ChatMode,type ChatContext} from './context';
+import {buildContext,chatMode,fitContextToEnvelope,CHAT_EVENT_BYTES,jsonBytes,type ChatMode,type ChatContext} from './context';
 import {superAgentMessage,superAgentTask,superAgentErase,superAgentDrainOutbox,superAgentTick,superAgentMessageLookup,superAgentResolveTask,parseSuperAgentCommand,type SuperAgentMessageLookup,type SuperAgentMessageMeta,HOST_ACTIONS,MUTATING_ACTIONS,normalizeRepository,type RepositoryBinding,type TaskRequest} from './super_agent';
 import {authenticateDeviceIdentity,authorizeIdentity,modelActor,normalizeIdentity,principalScope,validateIdentity,type ChatIdentity,type ChatPrincipal} from '../chat_identity';
 import type {KeyStore, Store} from '../runtime';
@@ -41,6 +41,7 @@ export interface ChatEnvironment {
   equal(a:Uint8Array,b:Uint8Array):boolean;
   blobs?:ChatBlobs;
   changed?(chatId:string):Promise<void>;
+  unreadChanged?(chatId:string,device:string,reader?:string):Promise<void>;
   claimAvailability?(tx:KeyStore,device:string,chatId:string,actor:ChatIdentity):Promise<{
     claimable_approval_count:number;next_claimable_approval_expires_at:number|null;
   }>;
@@ -48,8 +49,10 @@ export interface ChatEnvironment {
   /** Optional trusted transport. Authentication must be scoped to this caller and repository, never globally shared. */
   repositoryFetch?(scope:{chatId:string;deviceId:string;principal:ChatPrincipal;repository:RepositoryBinding},url:string,init:RequestInit):Promise<Response>;
 }
-interface Conversation {mode?:ChatMode;repository?:RepositoryBinding;id:string;owner?:string;device:string;device_id:string;title:string;created_at:string;updated_at:string;sequence:number;attachments:number;active?:string;writer?:string;revision?:number;reconnect_until?:number;interaction_mode?:InteractionMode;interaction_revision?:number;plan_review_id?:string}
-interface Message {id:string;sequence:number;role:'user'|'assistant';source:'web'|'tui'|'model'|'module';source_identity?:ReturnType<typeof sourceIdentity>;command_processed?:string;planning_request?:true;sender_role?:'master';task_id?:string;task_title?:string;text:string;attachments:AttachmentView[];created_at:string;delivery?:'pending'|'delivered'|'replied'|'failed'|'none';saved_at?:string;reply_to?:string;replies?:string[];replied_at?:string;resolves_message_ids?:string[];kind?:'approval';approval?:Data;approval_id?:string;approval_origin?:ApprovalOrigin}
+interface Conversation {mode?:ChatMode;repository?:RepositoryBinding;id:string;owner?:string;device:string;device_id:string;title:string;created_at:string;updated_at:string;sequence:number;ai_seq?:number;attachments:number;active?:string;writer?:string;revision?:number;reconnect_until?:number;interaction_mode?:InteractionMode;interaction_revision?:number;plan_review_id?:string}
+interface Message {id:string;sequence:number;ai_seq?:number;role:'user'|'assistant';command_processed?:string;planning_request?:true;sender_role?:'master';task_id?:string;task_title?:string;text:string;attachments:AttachmentView[];created_at:string;delivery?:'pending'|'delivered'|'replied'|'failed'|'none';saved_at?:string;reply_to?:string;replies?:string[];replied_at?:string;resolves_message_ids?:string[];kind?:'approval'|'notice';approval?:Data;approval_id?:string;approval_origin?:ApprovalOrigin;
+  /** Read only during upgrade from earlier transcript records. */
+  source?:'web'|'tui'|'model'|'module';source_identity?:unknown}
 interface AttachmentView {id:string;name:string;size:number;mime_type:string;sha256?:string}
 interface Attachment extends AttachmentView {offset:number;chunks:number;state:'uploading'|'ready';expires_at?:number;expected_sha256?:string;protocol?:'tus';upload_metadata?:string}
 interface Candidate {chat:string;account:string;epoch:number;caller:string;expires_at:number}
@@ -69,6 +72,9 @@ interface Expiry {kind:string;id:string;at:number}
 interface ChatChange {sequences:number[];review_ids?:string[]}
 interface PendingApproval {id:string;sequence:number;expires_at:number}
 const PLAN_REVIEWS_PER_PAGE=8;
+const messagePrivacyKey='chat:message-privacy-v1';
+const MESSAGE_PRIVACY_BATCH=64;
+const ordinaryMessage=(m:Message|undefined):m is Message=>!!m&&(m.role==='user'||m.role==='assistant')&&!m.kind&&!m.approval_id&&!m.command_processed;
 const padded=(n:number)=>String(n).padStart(16,'0');
 const changeKey=(chat:string,revision:number)=>'chat-change:'+chat+':'+padded(revision);
 const reviewTimelinePrefix=(chat:string)=>'chat-plan-position:'+chat+':';
@@ -78,6 +84,8 @@ const pendingApprovalPrefix=(chat:string)=>'chat-approval-pending:'+chat+':';
 const pendingKey=(chat:string,sequence:number)=>'chat-pending:'+chat+':'+padded(sequence);
 const unackKey=(chat:string,subscription:string,sequence:number)=>'chat-unack:'+chat+':'+subscription+':'+padded(sequence);
 const dueKey=(head:Head)=>'chat-due:'+padded(head.at)+':'+head.chat;
+// Only replies appended by this version have an ordinal: existing histories start at zero.
+function nextAiReply(chat:Conversation):number {return chat.ai_seq=(chat.ai_seq??0)+1;}
 const timingKey=(chat:string,sequence:number)=>'chat-timing:'+chat+':'+padded(sequence);
 const expiryKey=(expiry:Expiry)=>'chat-expiry:'+padded(expiry.at)+':'+expiry.kind+':'+expiry.id;
 const CHUNK=262144;
@@ -115,7 +123,7 @@ export {channelEventDefinition} from './channel_contract';
 export const chatEventDefinition={
   name:'chat.message',description:'One conversation event subscription for user messages, goal rounds, plan decisions and context maintenance. data.kind=context_maintenance is a system wake, NOT a user message: read/claim chat.maintenance, read chat.working_context, then complete/unchanged/defer; never reply or resolve user input merely for maintenance. Otherwise a person sent a message or attachment to a Computer Bridge conversation. User message events use payload_version=2 with canonical body and attachments in data.context.current_message. Available for Work and dots. Use data.connection from this signed event directly with chat.reply; do not call chat.resume without it. Each event contains anchored multi-message context and a server-selected mode. Chat is conversational and never dispatches tasks; Super Agent uses chat.task with upstream roles and explicit model-reported execution stages. data.kind=super_agent is a task-framework wake: read chat.task list; it is not a new human request. Prior messages are context only. Read history or attachments when context is missing or truncated. Other computer tools remain available. Model replies do not create this event. goal_round and plan_review are system wakes: claim with chat.goal or chat.plan before acting. The interaction_mode and interaction_revision describe the current collaboration mode.',delivery:['webhook'],
   inputSchema:{type:'object',properties:{chat_id:{type:'string',description:'Stable short conversation ID, e.g. t1.'},connection:{type:'string',description:'Original chat.resume credential, or data.connection from this subscription for renewal/unsubscribe.'},handoff_id:{type:'string',description:'Optional prepared subscription handoff. Candidate delivery stays inactive until explicit activation.'}},required:['chat_id','connection'],additionalProperties:false},
-  payloadSchema:{type:'object',properties:{kind:{enum:['user_message','context_maintenance','super_agent','goal_round','plan_review']},interaction_mode:{enum:['normal','plan','auto']},interaction_revision:{type:'integer'},planning_request:{type:'boolean'},round_id:{type:'string'},goal_id:{type:'string'},goal_revision:{type:'integer'},round:{type:'integer'},review_id:{type:'string'},generation:{type:'integer'},reason:{type:'string'},snapshot_through:{type:'integer'},summary_revision:{type:'integer'},payload_version:{type:'integer'},chat_id:{type:'string'},mode:{enum:['chat','super_agent']},repository:{type:['object','null']},source_identity:{type:'object'},context:{type:['object','null']},command_processed:{type:['string','null']},approval_id:{type:['string','null']},processing:{type:'string'},connection:{type:'string',description:'Private reply/renewal credential for this active model subscription. Pass to chat.reply; never include in visible text or shared history.'},device_id:{type:'string'},message_id:{type:'string'},text:{type:'string'},text_truncated:{type:'boolean'},attachments_truncated:{type:'boolean'},attachments:{type:'array',items:{type:'object'}},url:{type:'string'}},required:['chat_id','connection','device_id','url'],anyOf:[{required:['kind','generation'],properties:{kind:{const:'super_agent'}}},{required:['message_id']},{required:['kind','round_id','goal_id','goal_revision','round'],properties:{kind:{const:'goal_round'}}},{required:['kind','review_id'],properties:{kind:{const:'plan_review'}}},{required:['kind','generation','reason','snapshot_through','summary_revision'],properties:{kind:{const:'context_maintenance'}}}],additionalProperties:false}
+  payloadSchema:{type:'object',properties:{kind:{enum:['user_message','context_maintenance','super_agent','goal_round','plan_review']},interaction_mode:{enum:['normal','plan','auto']},interaction_revision:{type:'integer'},planning_request:{type:'boolean'},round_id:{type:'string'},goal_id:{type:'string'},goal_revision:{type:'integer'},round:{type:'integer'},review_id:{type:'string'},generation:{type:'integer'},reason:{type:'string'},snapshot_through:{type:'integer'},summary_revision:{type:'integer'},payload_version:{type:'integer'},chat_id:{type:'string'},mode:{enum:['chat','super_agent']},repository:{type:['object','null']},context:{type:['object','null']},command_processed:{type:['string','null']},approval_id:{type:['string','null']},processing:{type:'string'},connection:{type:'string',description:'Private reply/renewal credential for this active model subscription. Pass to chat.reply; never include in visible text or shared history.'},device_id:{type:'string'},message_id:{type:'string'},text:{type:'string'},text_truncated:{type:'boolean'},attachments_truncated:{type:'boolean'},attachments:{type:'array',items:{type:'object'}},url:{type:'string'}},required:['chat_id','connection','device_id','url'],anyOf:[{required:['kind','generation'],properties:{kind:{const:'super_agent'}}},{required:['message_id']},{required:['kind','round_id','goal_id','goal_revision','round'],properties:{kind:{const:'goal_round'}}},{required:['kind','review_id'],properties:{kind:{const:'plan_review'}}},{required:['kind','generation','reason','snapshot_through','summary_revision'],properties:{kind:{const:'context_maintenance'}}}],additionalProperties:false}
 };
 
 export class ChatService {
@@ -165,7 +173,7 @@ export class ChatService {
       }
       const device=await tx.get<Data>('device:'+record.device);
       const n=++chat.sequence,stamp=now();
-      message={id:'m'+n,sequence:n,role:'assistant',source:'model',kind:'approval',
+      message={id:'m'+n,sequence:n,role:'assistant',kind:'approval',
         text:record.tool?'工具审批':'命令审批',attachments:[],created_at:stamp,saved_at:stamp,
         approval:{id:record.id,device_id:chat.device_id,device_name:device?.display_name??device?.name??chat.device_id,
           command:record.tool?.summary??details.command,cwd:record.tool?.cwd??details.cwd,
@@ -187,6 +195,49 @@ export class ChatService {
     if(record.state==='pending'&&!record.decision)
       await tx.put(ref,{id:record.id,sequence,expires_at:record.expires_at} satisfies PendingApproval);
     else await tx.delete(ref);
+  }
+
+  private unreadChanged(chat:Conversation,reader?:string):void {
+    if(this.env.unreadChanged)this.background(()=>this.env.unreadChanged!(chat.id,chat.device,reader));
+  }
+  private async readProgress(tx:KeyStore,chat:Conversation,actor:ChatPrincipal) {
+    const ai_seq=chat.ai_seq??0;
+    const read_ai_seq=ai_seq?Math.min(ai_seq,await tx.get<number>('chat-reader:'+chat.id+':'+principalScope(actor))??0):0;
+    return {ai_seq,read_ai_seq,unread_count:ai_seq-read_ai_seq};
+  }
+  /** Human-only bulk lookup. Never scan message history, and do not disclose inaccessible chats. */
+  async unread(args:Data,actor:ChatPrincipal,boundDevice?:string):Promise<Data>{
+    const ids=args.chat_ids;
+    if(!Array.isArray(ids)||ids.length>100||ids.some(id=>typeof id!=='string'||!/^t[1-9]\d*$/.test(id)))
+      throw fail('invalid_chat_argument','请提供最多 100 个对话编号');
+    return this.store.transaction(async tx=>{
+      await validateIdentity(this.accounts,this.store,actor,tx);
+      const access=new Map<string,boolean>(),chats=[];
+      for(const id of new Set<string>(ids)){
+        const c=await tx.get<Conversation>(key(id));
+        if(!c||(boundDevice&&c.device!==boundDevice))continue;
+        if(!access.has(c.device)){
+          try{await this.access(actor,c.device,tx);access.set(c.device,true);}
+          catch(e){if(!['device_forbidden','device_missing'].includes((e as Data).code))throw e;access.set(c.device,false);}
+        }
+        if(access.get(c.device))chats.push({chat_id:id,...await this.readProgress(tx,c,actor)});
+      }
+      return {chats};
+    });
+  }
+  async markRead(args:Data,actor:ChatPrincipal):Promise<Data>{
+    const id=textValue(args.chat_id,'chat_id'),through=integer(args.through_ai_seq,'through_ai_seq'),reader=principalScope(actor);
+    const {result,changed}=await this.store.transaction(async tx=>{
+      const c=await tx.get<Conversation>(key(id));if(!c)throw fail('chat_not_found','对话不存在');
+      await this.access(actor,c.device,tx);
+      const status=await this.readProgress(tx,c,actor);
+      if(through>status.ai_seq)throw fail('invalid_chat_cursor','已读位置超过当前消息');
+      if(through<=status.read_ai_seq)return {result:{chat_id:id,...status},changed:null};
+      await tx.put('chat-reader:'+id+':'+reader,through);
+      return {result:{chat_id:id,ai_seq:status.ai_seq,read_ai_seq:through,unread_count:status.ai_seq-through},changed:c};
+    });
+    if(changed)this.unreadChanged(changed,reader);
+    return result;
   }
 
   private async changed(chat:string):Promise<void>{await this.env.changed?.(chat);}
@@ -306,10 +357,10 @@ export class ChatService {
     // Durable queue writes arm the wake transactionally. Immediate delivery is an independent optimization.
     await this.drain();
   }
-  private projectMessage(m:Message,event?:Outbox):Data {
+  private projectMessage(m:Message,event?:Outbox,human=false):Data {
     const state=!event?'none':event.state==='delivered'?'received':event.state==='resolved'?'none':event.state==='blocked'?'blocked':event.state==='paused'?'waiting':event.state==='failed'?'failed':event.error==='http_403'&&event.transient_403_attempts?'retrying':event.error?'unreachable':'pending';
-    const {delivery:_,approval_origin:__,...body}=m;
-    return {...body,saved:true,saved_at:m.saved_at??m.created_at,
+    const {delivery:_,approval_origin:__,source:_source,source_identity:_identity,ai_seq,...body}=m;
+    return {...body,...(human&&ai_seq!==undefined?{ai_seq}:{}),saved:true,saved_at:m.saved_at??m.created_at,
       notification:{state,...(event?.received_at?{received_at:event.received_at}:{}),...(event?.error&&state!=='none'&&state!=='received'?{reason:event.error}:{}),...(event?.state==='pending'?{next_attempt_at:new Date(event.next_at).toISOString()}:{} )},
       reply:{state:m.replied_at?'replied':'none',message_ids:m.replies??[],...(m.replied_at?{at:m.replied_at}:{})},
       delivery:m.replied_at?'replied':m.role==='assistant'?'none':state==='received'?'delivered':'pending'};
@@ -343,7 +394,40 @@ export class ChatService {
     }
     return {sender_role:'master'};
   }
-  private async projectMessages(tx:KeyStore,chat:Conversation,messages:Message[]):Promise<Data[]>{
+  private async legacyNotice(m:Message,lookup:SuperAgentMessageLookup|undefined,
+    readOriginal:(id:string)=>Promise<Message|undefined>):Promise<boolean>{
+    return m.source==='module'&&!m.ai_seq&&!m.kind&&!!m.reply_to&&
+      !lookup?.outboxByMessageId.has(m.id)&&!!(await readOriginal(m.reply_to))?.command_processed;
+  }
+  private async migrateMessageOrigins():Promise<void>{
+    await this.store.transaction(async tx=>{
+      const cursor=await tx.get<string|true>(messagePrivacyKey);
+      if(cursor===true)return;
+      const prefix='chat-message:';
+      const rows=await tx.list<Message>({prefix,limit:MESSAGE_PRIVACY_BATCH,...(cursor?{startAfter:cursor}:{})});
+      const lookups=new Map<string,SuperAgentMessageLookup|undefined>();
+      const cleaned:Record<string,Message>={};
+      let last=cursor;
+      for(const [id,message] of rows){
+        last=id;
+        if(!('source' in message)&&!('source_identity' in message))continue;
+        if(message.source==='module'){
+          const chatId=id.slice(prefix.length,id.lastIndexOf(':'));
+          if(!lookups.has(chatId)){
+            const chat=await tx.get<Conversation>(key(chatId));
+            lookups.set(chatId,chat&&chatMode(chat.mode)==='super_agent'?await superAgentMessageLookup(tx,{chatId,deviceId:chat.device}):undefined);
+          }
+          const lookup=lookups.get(chatId),read=(id:string)=>tx.get<Message>(messageKey(chatId,cursorOf(id)));
+          if(lookup&&!message.sender_role&&!message.task_id)Object.assign(message,await this.resolveSuperAgentMeta(message,lookup,read));
+          if(await this.legacyNotice(message,lookup,read))message.kind='notice';
+        }
+        delete message.source;delete message.source_identity;
+        cleaned[id]=message;
+      }
+      await tx.put({...cleaned,[messagePrivacyKey]:rows.size<MESSAGE_PRIVACY_BATCH?true:last!});
+    });
+  }
+  private async projectMessages(tx:KeyStore,chat:Conversation,messages:Message[],human=false):Promise<Data[]>{
     if(!messages.length)return [];
     const superAgent=chatMode(chat.mode)==='super_agent'&&messages.some(m=>m.role==='assistant'&&!m.approval_id);
     const lookup=superAgent?await superAgentMessageLookup(tx,{chatId:chat.id,deviceId:chat.device}):undefined;
@@ -355,7 +439,8 @@ export class ChatService {
       return origCache.get(id);
     };
     return Promise.all(messages.map(async m=>{
-      const base=this.projectMessage(m,m.role==='user'?await tx.get<Outbox>(outboxKey(chat.id,m.sequence)):undefined);
+      const visible=await this.legacyNotice(m,lookup,readOriginal)?{...m,kind:'notice' as const}:m;
+      const base=this.projectMessage(visible,m.role==='user'?await tx.get<Outbox>(outboxKey(chat.id,m.sequence)):undefined,human);
       const withProcessing=m.role==='user'&&!m.approval_id?{...base,processing:await processingRecord(tx,chat.id,m)}:base;
       if(!lookup||m.role!=='assistant'||m.approval_id)return withProcessing;
       const attribution=await this.resolveSuperAgentMeta(m,lookup,readOriginal);
@@ -431,8 +516,8 @@ export class ChatService {
     });
     const first=snapshot.messages[0]?.sequence??0;
     const channel=sanitizeChannelCommand(await this.store.get<Data>(channelCommandKey(chat.id)));
-    return {chat:await this.summary(snapshot.current,actor,undefined,true),...(channel?{channel}:{}),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),
-      messages:await this.projectMessages(this.store,snapshot.current,snapshot.messages),...snapshot.reviews,pending_approvals:snapshot.pending_approvals,...snapshot.availability,
+    return {chat:await this.summary(snapshot.current,actor,undefined,true,true),...(!snapshot.more?{through_ai_seq:snapshot.current.ai_seq??0}:{}),...(channel?{channel}:{}),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),
+      messages:await this.projectMessages(this.store,snapshot.current,snapshot.messages,true),...snapshot.reviews,pending_approvals:snapshot.pending_approvals,...snapshot.availability,
       cursor:snapshot.cursor,more:snapshot.more,...(!after?{first_cursor:first,has_older:first>1}:{})};
   }
   private async timing(chat:Conversation,args:Data):Promise<Data>{
@@ -493,11 +578,11 @@ export class ChatService {
     }
     return value;
   }
-  private async summary(chat:Conversation,actor:ChatPrincipal,views?:Map<string,Promise<ChatDevice>>,timeline=false):Promise<Data>{
+  private async summary(chat:Conversation,actor:ChatPrincipal,views?:Map<string,Promise<ChatDevice>>,timeline=false,human=false):Promise<Data>{
     const device=await this.deviceView(chat.device,actor,views),mode=chatMode(chat.mode);
     const last=chat.sequence?await this.store.get<Message>(messageKey(chat.id,chat.sequence)):undefined;
     const lastView=last?await this.viewMessage(this.store,chat,last):undefined;
-    return {id:chat.id,title:chat.title,mode,...modeRepository(mode,chat.repository),device_id:device.id,device_name:device.name,system:device.system,
+    return {id:chat.id,title:chat.title,mode,...(human?await this.readProgress(this.store,chat,actor):{}),...modeRepository(mode,chat.repository),device_id:device.id,device_name:device.name,system:device.system,
       ...(mode==='chat'?{interaction_mode:chat.interaction_mode??'normal',interaction_revision:chat.interaction_revision??0,
         ...(!views?{goal:goalView(await this.store.get<GoalRecord>(goalKey(chat.id))),
           plan_review:chat.plan_review_id?this.publicReview(await this.store.get<PlanReview>(reviewKey(chat.id,chat.plan_review_id)),timeline):null}:{})}:{}),
@@ -581,7 +666,7 @@ export class ChatService {
         const rows=await this.store.list<string>({prefix,startAfter:prefix+padded(last),limit:100});
         for(const id of rows.values()){
           let current:Data|undefined;
-          try{const c=await this.chat(id,actor,views);current=await this.summary(c,actor,views);}
+          try{const c=await this.chat(id,actor,views);current=await this.summary(c,actor,views,false,!caller);}
           catch(e){if(!['chat_not_found','device_forbidden','device_missing'].includes((e as Data).code))throw e;}
           if(current&&chats.length===limit){more=true;break;}
           last=Number(id.slice(1));if(current)chats.push(current);
@@ -628,7 +713,7 @@ export class ChatService {
           maintenance_subscribed:maintenanceActive,maintenance_subscription_expires_at:subscription?.expires_at??null,
           subscription_handoff_version:1,maintenance_subscription_diagnostics:await readMaintenanceDiagnostics(tx,chat.id)};
       });
-      return {chat:await this.summary(chat,actor),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),context_status};
+      return {chat:await this.summary(chat,actor,undefined,false,!caller),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),context_status};
     }
     if(action==='working_context'&&chatMode(chat.mode)!=='chat')throw fail('chat_mode_mismatch','Working context is for Chat mode');
     if(action==='working_context')return this.store.transaction(async tx=>{await this.access(actor,chat.device,tx);return readWorkingContext(tx,chat.id,chat.sequence,args);});
@@ -1053,7 +1138,7 @@ export class ChatService {
         if(prompt){
           if(args.mode!=='plan'||new TextEncoder().encode(prompt).length>65536)throw interactionFail('invalid_chat_argument','规划请求最多 64 KiB');
           const sequence=++current.sequence,stamp=now();
-          const message:Message={id:'m'+sequence,sequence,role:'user',source:args.source==='tui'?'tui':'web',source_identity:sourceIdentity(actor),planning_request:true,text:prompt,attachments:[],created_at:stamp,saved_at:stamp};
+          const message:Message={id:'m'+sequence,sequence,role:'user',planning_request:true,text:prompt,attachments:[],created_at:stamp,saved_at:stamp};
           current.updated_at=stamp;await tx.put({[messageKey(chat.id,sequence)]:message,[timingKey(chat.id,sequence)]:{saved_at:stamp,attempts:0}});
           await queueInput(tx,chat.id,message);await this.queueMessage(tx,current,message);
           await observeContext(tx,chat.id,sequence,true);
@@ -1273,9 +1358,11 @@ export class ChatService {
   private async task(chat:Conversation,args:Data,actor:ChatPrincipal,caller:string):Promise<Data>{
     if(chatMode(chat.mode)!=='super_agent')throw fail('chat_mode_mismatch','Chat 模式不创建或调度任务；请新建 Super Agent 对话');
     const host=HOST_ACTIONS.has(args.action),writer=host?await this.connection(chat,args.connection,actor,caller):undefined;
+    let appendedAI=false;
     const result=await this.store.transaction(async tx=>{
       await this.access(actor,chat.device,tx);
       const current=await tx.get<Conversation>(key(chat.id));if(!current)throw fail('chat_deleted','对话已删除');
+      const before=current.ai_seq??0;
       if(chatMode(current.mode)!=='super_agent')throw fail('chat_mode_mismatch','当前会话不是 Super Agent');
       if(host){
         const binding=await tx.get<Writer>(writerKey(chat.id)),account=modelActor(actor);
@@ -1286,9 +1373,11 @@ export class ChatService {
       const result=await superAgentTask(tx,scope,args as TaskRequest,writer?.id);
       const receipts=host&&MUTATING_ACTIONS.has(args.action)?await this.drainSuperAgent(tx,current,scope):[];
       if(MUTATING_ACTIONS.has(args.action)&&result.runtime_version===2)await this.trackSuperAgent(tx,current,actor);
+      appendedAI=(current.ai_seq??0)>before;
       const saved=new Map(receipts.map(receipt=>[receipt.reply_id,receipt]));
       return {...result,execution_target:{chat_id:current.id,device_id:current.device_id},replies:(result.replies??[]).map((reply:Data)=>saved.has(reply.reply_id)?{...reply,...saved.get(reply.reply_id),state:'saved'}:reply),reply_receipts:receipts};
     });
+    if(appendedAI)this.unreadChanged(chat);
     await this.changed(chat.id);return result;
   }
   private async drainSuperAgent(tx:KeyStore,current:Conversation,scope:Parameters<typeof superAgentDrainOutbox>[1]){
@@ -1301,7 +1390,7 @@ export class ChatService {
         const original=replySequence?await tx.get<Message>(messageKey(chat.id,replySequence)):undefined;
         if(message.replyTo&&(!original||original.role!=='user'))throw fail('invalid_reply','任务回复必须指向本对话的用户消息');
         const sequence=++current.sequence,stamp=now(),id='m'+sequence;
-        const saved:Message={id,sequence,role:'assistant',source:'module',text:message.text,attachments:[],created_at:stamp,saved_at:stamp,
+        const saved:Message={id,sequence,...(message.kind==='reply'?{ai_seq:nextAiReply(current)}:{kind:'notice' as const}),role:'assistant',text:message.text,attachments:[],created_at:stamp,saved_at:stamp,
           ...(message.replyTo?{reply_to:message.replyTo}:{}),
           ...(message.taskId?{task_id:message.taskId,...(message.taskTitle?{task_title:message.taskTitle}:{})}:{sender_role:'master' as const})};
         current.updated_at=stamp;await tx.put({[messageKey(chat.id,sequence)]:saved,[index]:sequence});
@@ -1336,7 +1425,7 @@ export class ChatService {
   private async pumpSuperAgent(){
     const due=await this.store.list<Data>({prefix:'chat-super-agent-due:',endBefore:'chat-super-agent-due:'+padded(Date.now()+1),limit:32});
     for(const [index,item] of due){
-      try{await this.store.transaction(async tx=>{
+      try{const advanced=await this.store.transaction(async tx=>{
         const current=await tx.get<Data>('chat-super-agent-schedule:'+item.chat);
         if(current?.key!==index){await tx.delete(index);return;}
         const chat=await tx.get<Conversation>(key(item.chat));
@@ -1344,10 +1433,12 @@ export class ChatService {
         const scope={chatId:chat.id,deviceId:chat.device,principal:item.principal,repository:chat.repository,
           authorizePrincipal:(_s:KeyStore,p:ChatPrincipal)=>this.access(p,chat.device,tx)};
         const result=await superAgentTick(tx,scope);
+        const before=chat.ai_seq??0;
         await this.drainSuperAgent(tx,chat,scope);
         await this.trackSuperAgent(tx,chat,item.principal);
         if(result.changed){const wake={chat:chat.id,generation:result.generation,next_at:Date.now(),attempts:0};await tx.put('chat-super-agent-wake:'+chat.id,wake);}
-      });}catch(error){
+        return (chat.ai_seq??0)>before?chat:undefined;
+      });if(advanced){this.unreadChanged(advanced);this.background(()=>this.changed(advanced.id));}}catch(error){
         if(['account_unavailable','device_forbidden','device_missing','device_unauthorized','source_authorization_unavailable'].includes((error as Data).code))await this.store.delete([index,'chat-super-agent-schedule:'+item.chat]);
         else throw error;
       }
@@ -1394,7 +1485,7 @@ export class ChatService {
         ?await this.planReviewPage(tx,chat.id,lower,last):{plan_reviews:[]};
       return {messages,reviews,first,last};
     });
-    return {chat:await this.summary(chat,actor,undefined,human),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),notification_diagnostics:await readCallbackDiagnostics(this.store,chat.id),messages:await this.projectMessages(this.store,chat,messages),...reviews,next_cursor:last,first_cursor:first,eof:last>=chat.sequence,has_older:first>1};
+    return {chat:await this.summary(chat,actor,undefined,human,human),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),notification_diagnostics:await readCallbackDiagnostics(this.store,chat.id),messages:await this.projectMessages(this.store,chat,messages,human),...reviews,next_cursor:last,first_cursor:first,eof:last>=chat.sequence,has_older:first>1};
   }
   private async resume(chat:Conversation,args:Data,actor:ChatPrincipal,caller:string):Promise<Data>{
     if(!caller)throw fail('model_connection_required','请通过模型 MCP 连接恢复对话');
@@ -1484,7 +1575,7 @@ export class ChatService {
   }
   private eventEnvelope(chat:Conversation,message:Message,context:Data|null,connection:string|undefined,cursor:number):Data{
     const mode=chatMode(chat.mode),base={chat_id:chat.id,mode,...modeRepository(mode,chat.repository),
-      source_identity:message.source_identity??{kind:'unknown',authenticated:false},context,command_processed:message.command_processed??null,
+      context,command_processed:message.command_processed??null,
       approval_id:message.approval_id??null,connection,device_id:chat.device_id,message_id:message.id,url:this.env.publicUrl+'/chat?id='+chat.id,
       payload_version:2};
     const data=mode==='chat'?{...base,
@@ -1503,7 +1594,7 @@ export class ChatService {
     }
     return {keptText:'',uploadText:text};
   }
-  private async prepareHumanSendPayload(chat:Conversation,args:Data,actor:ChatPrincipal,originalText:string,ids:unknown[],attachments:Attachment[],source:'web'|'tui',summary:Data):Promise<{cached?:Data;text:string;attachments:Attachment[]}>{
+  private async prepareHumanSendPayload(chat:Conversation,args:Data,actor:ChatPrincipal,originalText:string,ids:unknown[],attachments:Attachment[],summary:Data):Promise<{cached?:Data;text:string;attachments:Attachment[]}>{
     const cached=await this.store.transaction(async tx=>{await this.access(actor,chat.device,tx);
       const current=await tx.get<Conversation>(key(chat.id));if(!current)throw fail('chat_deleted','对话已删除');
       const d=await this.dedupe(tx,chat.id+':send:'+principalScope(actor),args.request_key,[originalText,ids,args.reply_to??null,null]);
@@ -1512,7 +1603,7 @@ export class ChatService {
     const current=(await this.store.get<Conversation>(key(chat.id)))!,sequence=current.sequence+1,mode=chatMode(current.mode);
     const hint=mode==='chat'?await processingMeta(this.store,chat.id,current.sequence):undefined;
     let text=originalText;
-    const candidate:Message={id:'m'+sequence,sequence,role:'user',source,source_identity:sourceIdentity(actor),text,
+    const candidate:Message={id:'m'+sequence,sequence,role:'user',text,
       attachments:attachments.map(viewAttachment),created_at:now(),...(args.reply_to?{reply_to:args.reply_to}:{})};
     const subscription=current.active?await this.store.get<Subscription>(subKey(current.active)):undefined;
     const envelopeConnection=subscription?.event_connection??'x'.repeat(22);
@@ -1542,9 +1633,10 @@ export class ChatService {
     const ids=args.attachments??[];if(!Array.isArray(ids)||!ids.every(v=>typeof v==='string'))throw fail('invalid_chat_argument','attachments 必须为附件编号列表');
     let attachments=await Promise.all(ids.map(id=>this.attachment(chat.id,id,true)));
     if(!text.trim()&&!attachments.length)throw fail('empty_message','消息不能为空');
-    const source=model?'model':args.source==='tui'?'tui':'web',summary=await this.summary(chat,actor);
+    const summary=await this.summary(chat,actor);
+    let appendedAI=false;
     if(!model){
-      const prepared=await this.prepareHumanSendPayload(chat,args,actor,originalText,ids,attachments,source as 'web'|'tui',summary);
+      const prepared=await this.prepareHumanSendPayload(chat,args,actor,originalText,ids,attachments,summary);
       if(prepared.cached)return prepared.cached;
       text=prepared.text;attachments=prepared.attachments;
     }
@@ -1558,18 +1650,23 @@ export class ChatService {
         :await this.dedupe(tx,chat.id+':send:'+principalScope(actor),args.request_key,[originalText,ids,args.reply_to??null,null]);
       if(d.result)return this.savedResponse(tx,current,(await tx.get<Message>(messageKey(chat.id,d.result.sequence)))!,summary);
       const resolvedTask=model&&taskIdArg!==undefined?await superAgentResolveTask(tx,{chatId:chat.id,deviceId:chat.device},taskIdArg):undefined;
+      let quoted:Message|undefined;
       if(args.reply_to!==undefined){
-        if(typeof args.reply_to!=='string'||!/^m[1-9]\d*$/.test(args.reply_to))throw fail('invalid_reply','引用必须是本对话的消息编号');
-        const quoted=await tx.get<Message>(messageKey(chat.id,cursorOf(args.reply_to)));
-        if(!quoted||quoted.role!==(model?'user':'assistant'))throw fail('invalid_reply',model?'模型引用必须指向本对话用户消息':'用户引用必须指向本对话助手消息');
+        if(typeof args.reply_to!=='string'||!/^m[1-9]\d*$/.test(args.reply_to)||!Number.isSafeInteger(cursorOf(args.reply_to)))throw fail('invalid_reply','引用必须是本对话的消息编号');
+        quoted=await tx.get<Message>(messageKey(chat.id,cursorOf(args.reply_to)));
+        if(!ordinaryMessage(quoted))throw fail('invalid_reply','只能引用本对话中的普通用户或 AI 消息');
+        if(quoted.source==='module'&&!quoted.ai_seq&&quoted.reply_to){
+          const lookup=chatMode(current.mode)==='super_agent'?await superAgentMessageLookup(tx,{chatId:current.id,deviceId:current.device}):undefined;
+          if(await this.legacyNotice(quoted,lookup,id=>tx.get<Message>(messageKey(current.id,cursorOf(id)))))throw fail('invalid_reply','只能引用本对话中的普通用户或 AI 消息');
+        }
       }
       const sequence=++current.sequence,id='m'+sequence,stamp=now();
       const replyAttribution=model&&chatMode(current.mode)==='super_agent'?(resolvedTask?{task_id:resolvedTask.task_id,task_title:resolvedTask.title}:{sender_role:'master' as const}):undefined;
-      const m:Message={id,sequence,role:model?'assistant':'user',source,source_identity:sourceIdentity(actor,model),...(replyAttribution??{}),text,attachments:attachments.map(viewAttachment),created_at:stamp,saved_at:stamp,...(args.reply_to?{reply_to:args.reply_to}:{}),...(args.resolves_message_ids?{resolves_message_ids:args.resolves_message_ids}:{})};
+      const m:Message={id,sequence,...(model?{ai_seq:nextAiReply(current)}:{}),role:model?'assistant':'user',...(replyAttribution??{}),text,attachments:attachments.map(viewAttachment),created_at:stamp,saved_at:stamp,...(quoted?{reply_to:quoted.id}:{}),...(args.resolves_message_ids?{resolves_message_ids:args.resolves_message_ids}:{})};
       current.updated_at=stamp;
-      if(model&&args.reply_to){
-        const seq=cursorOf(args.reply_to),old=await tx.get<Message>(messageKey(chat.id,seq));
-        if(!old||old.role!=='user')throw fail('invalid_reply','reply_to 必须指向该对话的用户消息');
+      const answered=model&&quoted?.role==='user'?quoted:undefined;
+      if(answered){
+        const old=answered,seq=old.sequence;
         old.replies=[...(old.replies??[]),id];old.replied_at=stamp;await tx.put(messageKey(chat.id,seq),old);
         await noteSavedReply(tx,chat.id,seq,id);
         const event=await tx.get<Outbox>(outboxKey(chat.id,seq));if(event&&event.state!=='delivered'){event.state='resolved';await this.saveEvent(tx,event);}
@@ -1585,7 +1682,7 @@ export class ChatService {
       }
       if(!model&&chatMode(current.mode)==='chat')await queueInput(tx,chat.id,m);
       await tx.put({[key(chat.id)]:current,[messageKey(chat.id,sequence)]:m,[d.key]:{...(model?{version:2}:{}),fingerprint:d.fingerprint,result:{sequence}},[timingKey(chat.id,sequence)]:{saved_at:stamp,attempts:0}});
-      await this.recordChange(tx,current,[sequence,...(model&&args.reply_to?[cursorOf(args.reply_to)]:[]),...resolved.map(m=>m.sequence)]);
+      await this.recordChange(tx,current,[sequence,...(answered?[answered.sequence]:[]),...resolved.map(m=>m.sequence)]);
       if(!model){
         if(chatMode(current.mode)==='super_agent'){
           const outcome=await superAgentMessage(tx,{chatId:chat.id,deviceId:chat.device,principal:actor,messageId:m.id,text,at:stamp,repository:current.repository,attachments:m.attachments,
@@ -1596,7 +1693,7 @@ export class ChatService {
             const sequence=++current.sequence;
             const attr=(outcome as Data).attribution as SuperAgentMessageMeta|undefined;
             const noteAttribution=attr?.task_id?{task_id:attr.task_id,...(attr.task_title?{task_title:attr.task_title}:{})}:{sender_role:'master' as const};
-            const note:Message={id:'m'+sequence,sequence,role:'assistant',source:'module',...noteAttribution,text:outcome.reply,attachments:[],created_at:stamp,saved_at:stamp,reply_to:m.id};
+            const note:Message={id:'m'+sequence,sequence,role:'assistant',kind:'notice',...noteAttribution,text:outcome.reply,attachments:[],created_at:stamp,saved_at:stamp,reply_to:m.id};
             await tx.put(messageKey(chat.id,sequence),note);await this.recordChange(tx,current,[m.sequence,sequence]);
           }
         }
@@ -1607,8 +1704,10 @@ export class ChatService {
         if(resolved.length)await this.scheduleGoal(tx,current);
         await observeContext(tx,chat.id,current.sequence,true);
       }
+      appendedAI=model;
       return this.savedResponse(tx,current,m,summary);
     });
+    if(appendedAI)this.unreadChanged(chat);
     this.signal(chat.id);return result;
   }
   async approvalNotice(actor:ChatPrincipal,chatId:string,approvalId:string,decision:string,tool?:Data,origin?:ApprovalOrigin):Promise<Data>{
@@ -1624,9 +1723,9 @@ export class ChatService {
           writer.account!==origin.account||writer.epoch!==origin.epoch||writer.caller!==origin.caller)return {discarded:true};
       }
       const sequence=++current.sequence,stamp=now();
-      const message:Message={id:'m'+sequence,sequence,role:'user',source:normalizeIdentity(actor).kind==='device'?'tui':'web',
+      const message:Message={id:'m'+sequence,sequence,role:'user',
         text:(tool?'工具审批 '+tool.method+' '+tool.device+' '+tool.request_id:'命令审批 '+approvalId)+'：'+(decision==='allowed-once'?'已同意本次执行。':decision==='cancelled'?'已取消本次执行。':'已拒绝本次执行。'),
-        attachments:[],created_at:stamp,saved_at:stamp,source_identity:sourceIdentity(actor),approval_id:approvalId,
+        attachments:[],created_at:stamp,saved_at:stamp,approval_id:approvalId,
         ...(origin?{approval_origin:origin}:{})};
       current.updated_at=stamp;const result={saved:true,chat_id:chat.id,message_id:message.id,decision};
       await tx.put({[messageKey(chat.id,sequence)]:message,[timingKey(chat.id,sequence)]:{saved_at:stamp,attempts:0},[noticeKey]:result});
@@ -1856,7 +1955,7 @@ export class ChatService {
       for(const [k,candidate] of await tx.list<Candidate>({prefix:'chat-candidate:'}))if(candidate.chat===chat.id){await tx.delete(k);await this.expiry(tx,'candidate',k.slice('chat-candidate:'.length));}
       for(const a of files)await this.expiry(tx,'upload',chat.id+':'+a.id);
       const head=await tx.get<Head>('chat-head:'+chat.id);if(head)await tx.delete([dueKey(head),'chat-head:'+chat.id]);
-      for(const prefix of ['chat-change:','chat-timing:','chat-pending:','chat-unack:','chat-message:','chat-attachment:','chat-chunk:','chat-event:','chat-request:','chat-import:','chat-approval:','chat-module-reply:','chat-context-token:','chat-working-snapshot:','chat-maintenance-status:','chat-maintenance-receipt:'])await tx.delete([...(await tx.list({prefix:prefix+chat.id+':'})).keys()]);
+      for(const prefix of ['chat-reader:','chat-change:','chat-timing:','chat-pending:','chat-unack:','chat-message:','chat-attachment:','chat-chunk:','chat-event:','chat-request:','chat-import:','chat-approval:','chat-module-reply:','chat-context-token:','chat-working-snapshot:','chat-maintenance-status:','chat-maintenance-receipt:'])await tx.delete([...(await tx.list({prefix:prefix+chat.id+':'})).keys()]);
       for(const prefix of [reviewTimelinePrefix(chat.id),pendingApprovalPrefix(chat.id)])await tx.delete([...(await tx.list({prefix})).keys()]);
       await tx.delete('chat-approval-pending-index:'+chat.id);
       await eraseSourceFingerprints(tx,'chat-working-source:'+chat.id+':');
@@ -1878,7 +1977,8 @@ export class ChatService {
     });
     if(attachments===null)return false;
     // Deleting metadata first prevents a simultaneous uploader recreating a removed chunk folder.
-    if(this.env.blobs)for(const a of attachments)await this.env.blobs.remove(chat.id,a.id);await this.changed(chat.id);
+    if(this.env.blobs)for(const a of attachments)await this.env.blobs.remove(chat.id,a.id);
+    this.unreadChanged(chat);await this.changed(chat.id);
     return true;
   }
   async startLink(args:Data):Promise<Data>{
@@ -2646,7 +2746,8 @@ export class ChatService {
     const taskDue=[...(await this.store.list<Data>({prefix:'chat-super-agent-due:',limit:1})).values()][0]?.at;
     const taskWakes=[...(await this.store.list<Data>({prefix:'chat-super-agent-wake:'})).values()].map(w=>w.next_at);
     const collaboration=[...(await this.store.list<CollaborationWake>({prefix:collaborationWakePrefix})).values()].map(wake=>wake.next_at??undefined);
-    const times=[head?.at,expiry?.at,channelDue,...maintenance,taskDue,...taskWakes,...collaboration].filter((v):v is number=>v!==undefined);return times.length?Math.min(...times):undefined;
+    const migrate=await this.store.get<string|true>(messagePrivacyKey)!==true?Date.now()+250:undefined;
+    const times=[head?.at,expiry?.at,channelDue,...maintenance,taskDue,...taskWakes,...collaboration,migrate].filter((v):v is number=>v!==undefined);return times.length?Math.min(...times):undefined;
   }
   private async cleanup():Promise<void>{
     for(const [k,s] of await this.store.list<{chat:string;id:string;expires_at:number}>({prefix:'chat-working-snapshot:'}))if(s.expires_at<=Date.now())await this.store.transaction(tx=>eraseWorkingSnapshot(tx,s.chat,s.id));
@@ -2677,7 +2778,7 @@ export class ChatService {
   async alarm():Promise<void>{
     await this.initialize();
     // Start ready delivery before cleanup; attachment reclamation is not on the delivery path.
-    await Promise.all([this.drain(),this.drainCollaboration(),this.pumpChannelOutbox(),this.cleanup(),this.maintenanceAlarm(),this.superAgentAlarm()]);const next=await this.nextAlarm();if(next!==undefined)await this.env.schedule(next);
+    await Promise.all([this.drain(),this.drainCollaboration(),this.pumpChannelOutbox(),this.cleanup(),this.maintenanceAlarm(),this.superAgentAlarm(),this.migrateMessageOrigins()]);const next=await this.nextAlarm();if(next!==undefined)await this.env.schedule(next);
   }
 }
 

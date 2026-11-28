@@ -112,6 +112,7 @@ _COPY_SEQUENCES = {
 }
 _PROTOCOL_REPLY = re.compile(r"\x1b\[\?(\d+)u")
 _PROTOCOL_PREFIX = re.compile(r"\x1b\[\?\d*")
+_FOCUS_SEQUENCES = {"\x1b[I": True, "\x1b[O": False}
 _APPLE_SHIFT_ARROWS = {
     "\x1b[A": Keys.ShiftUp,
     "\x1b[B": Keys.ShiftDown,
@@ -126,10 +127,10 @@ _APPLE_SHIFT_ARROWS = {
 
 class NewlineParser(Vt100Parser):
     def __init__(self, callback: Callable[[KeyPress], None], shift: Callable[[], bool],
-                 protocol: Callable[[], None]) -> None:
+                 protocol: Callable[[], None], focus: Callable[[bool], None] | None = None) -> None:
         from prompt_toolkit.input import vt100_parser
 
-        self.shift, self.protocol = shift, protocol
+        self.shift, self.protocol, self.focus = shift, protocol, focus
         base_cache = vt100_parser._IsPrefixOfLongerMatchCache()
 
         class PrefixCache(dict[str, bool]):
@@ -150,6 +151,8 @@ class NewlineParser(Vt100Parser):
         next(self._input_parser)
 
     def _get_match(self, prefix: str) -> Any:
+        if prefix in _FOCUS_SEQUENCES:
+            return Keys.Ignore
         if prefix == "\x1b" and self._escape_shift is None:
             # Snapshot when the escape sequence begins, before dispatch and
             # before a split read can arrive after the user releases Shift.
@@ -172,6 +175,8 @@ class NewlineParser(Vt100Parser):
         # Never keep a modifier snapshot after this sequence, including an
         # Escape timeout, a protocol response, or entering bracketed paste.
         self._escape_shift = None
+        if key == Keys.Ignore and insert_text in _FOCUS_SEQUENCES and self.focus:
+            self.focus(_FOCUS_SEQUENCES[insert_text])
         super()._call_handler(key, insert_text)
 
 
@@ -192,6 +197,10 @@ def _bare_windows_enter(event: Any) -> bool:
 class KeyboardInput:
     def __init__(self) -> None:
         self.output: Output | None = None
+        self.focused: bool | None = None
+        self.focus_changed: Callable[[], None] | None = None
+        self.human_input: Callable[[], None] | None = None
+        self.focus_reporting = False
         self.query_pending = self.pushed = self._win32_input_mode = False
         self.shift = AppleShift()
         self.win_shift = WindowsShift()
@@ -208,6 +217,8 @@ class KeyboardInput:
         read_keys = terminal.read_keys
         def read() -> list[KeyPress]:
             keys: list[KeyPress] = read_keys()
+            if self.human_input and any(k.key not in {Keys.CPRResponse, Keys.Ignore} for k in keys):
+                self.human_input()
             size = 0
             while size < len(keys) and len(keys[size].key) == 1:
                 size += 1
@@ -219,17 +230,23 @@ class KeyboardInput:
         terminal.read_keys = read
 
     def parser(self, callback: Callable[[KeyPress], None]) -> NewlineParser:
-        return NewlineParser(callback, self.shift, self.supported)
+        return NewlineParser(callback, self.shift, self.supported, self.set_focus)
+
+    def set_focus(self, focused: bool) -> None:
+        if self.focused != focused:
+            self.focused = focused
+            if self.focus_changed:
+                self.focus_changed()
 
     def _windows(self, target: Input) -> None:
         from ctypes import windll  # type: ignore[attr-defined]
         from ctypes.wintypes import DWORD
 
         from prompt_toolkit.input.win32 import (  # type: ignore[attr-defined]
-            ConsoleInputReader,
-            EventTypes,
             KEY_EVENT_RECORD,
             MOUSE_EVENT_RECORD,
+            ConsoleInputReader,
+            EventTypes,
             raw_mode,
         )
 
@@ -243,6 +260,7 @@ class KeyboardInput:
                 windll.kernel32.SetConsoleMode(self.handle, DWORD(mode.value & ~0x0200))
 
         win_shift = self.win_shift
+        set_focus = self.set_focus
 
         class NativeReader(ConsoleInputReader):  # type: ignore[misc]
             def _get_keys(self, read: Any, input_records: Any) -> Any:
@@ -254,6 +272,8 @@ class KeyboardInput:
                     if not name:
                         continue
                     ev = getattr(ir.Event, name)
+                    if name == "FocusEvent":
+                        set_focus(bool(ev.SetFocus))
                     events.append(ev)
                     if isinstance(ev, KEY_EVENT_RECORD) and ev.KeyDown and ev.VirtualKeyCode not in _MODIFIER_VKS:
                         downs += 1
@@ -336,7 +356,8 @@ class KeyboardInput:
             return
         if isinstance(self.input, Vt100Input) and self.input.stdin.isatty():
             self.query_pending = True
-            output.write_raw("\x1b[?u")
+            self.focus_reporting = True
+            output.write_raw("\x1b[?1004h\x1b[?u")
             output.flush()
 
     def supported(self) -> None:
@@ -348,6 +369,10 @@ class KeyboardInput:
 
     def close(self) -> None:
         self.query_pending = False
+        if self.focus_reporting and self.output:
+            self.output.write_raw("\x1b[?1004l")
+            self.output.flush()
+            self.focus_reporting = False
         if self._win32_input_mode and self.output:
             self.output.write_raw("\x1b[?9001l")
             self.output.flush()

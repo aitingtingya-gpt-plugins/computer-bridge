@@ -1,6 +1,6 @@
 {
   "name": "computer-bridge-gateway",
-  "version": "0.2.6",
+  "version": "0.2.7-alpha",
   "private": true,
   "type": "module",
   "scripts": {

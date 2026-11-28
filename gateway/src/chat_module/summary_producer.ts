@@ -1,7 +1,7 @@
 /** A real MCP sampling producer. No provider credentials, hidden model, or fabricated completion. */
 import type {KeyStore} from '../runtime';
 import {hash,opaque} from '../types';
-import {CHAT_CONTEXT_MESSAGES,jsonBytes,completeTranscriptMessage,type ContextMessage} from './context';
+import {CHAT_CONTEXT_MESSAGES,CHAT_TRANSCRIPT_PROJECTION,jsonBytes,completeTranscriptMessage,type ContextMessage} from './context';
 import {assertContextSafe} from './context_safety';
 import {readChatSummary,writeChatSummary,MAX_SUMMARY_TEXT_BYTES} from './summary';
 import {listTrace,readTraceEntry} from './trace';
@@ -18,7 +18,7 @@ interface Segment {start:number;end:number;total:number;unit:'utf16_code_units'}
 interface Ticket {
   version:1;writer:ProductionScope['writer'];fingerprint:string;operation_key:string;reply_request_key:string;
   snapshot_sequence:number;expected_revision:number;covered_through:number;source_message_ids:string[];source_trace_ids:string[];
-  source_message_hashes:Record<string,string>;created_at:number;expires_at:number;status:Status;
+  source_message_hashes:Record<string,string>;source_projection?:number;created_at:number;expires_at:number;status:Status;
   segment?:Segment;root_key?:string;continued?:boolean;
 }
 const MAX_INPUT_BYTES=60_000,MAX_MESSAGES=40,TTL_MS=120_000;
@@ -75,12 +75,14 @@ export async function prepareSummaryProduction(tx:KeyStore,scope:ProductionScope
   const loaded=existingOperation?await loadTicket(tx,scope,{ticket:existingOperation.ticket,request_fingerprint:args.request_fingerprint}):undefined;
   // A new reply has a new operation key. Inspect the active sampling request first,
   // otherwise a lost modern continuation could be silently retried by that new reply.
-  const activeKey=prefix(scope.chatId)+'active',active=await tx.get<{key:string}>(activeKey),activeRecord=active?await tx.get<Ticket>(active.key):undefined;
-  if(activeRecord?.status.state==='pending'&&!activeRecord.continued&&activeRecord.expires_at<=Date.now()){
-    await block(tx,scope,active!.key,activeRecord,'sampling_outcome_unobserved');
+  const activeKey=prefix(scope.chatId)+'active',active=await tx.get<{key:string}>(activeKey),activeRecord=active?(loaded?.key===active.key?loaded.record:await tx.get<Ticket>(active.key)):undefined;
+  if(activeRecord?.status.state==='pending'&&!activeRecord.continued){
+    if(activeRecord.source_projection!==CHAT_TRANSCRIPT_PROJECTION)await block(tx,scope,active!.key,activeRecord,'source_changed');
+    else if(activeRecord.expires_at<=Date.now())await block(tx,scope,active!.key,activeRecord,'sampling_outcome_unobserved');
   }
   if(loaded){
     if(loaded.record.continued)return (await tx.get<Ticket>(loaded.record.root_key??loaded.key))!.status;
+    if(loaded.record.status.state==='pending'&&loaded.record.source_projection!==CHAT_TRANSCRIPT_PROJECTION)return block(tx,scope,loaded.key,loaded.record,'source_changed');
     if(loaded.record.status.state==='pending'&&loaded.record.expires_at<=Date.now())return block(tx,scope,loaded.key,loaded.record,'sampling_outcome_unobserved');
     return loaded.record.status;
   }
@@ -125,7 +127,7 @@ export async function prepareSummaryProduction(tx:KeyStore,scope:ProductionScope
   const ticket='sp_'+opaque(),key=await ticketKey(scope.chatId,ticket);
   const record:Ticket={version:1,writer:{...scope.writer},fingerprint:args.request_fingerprint,operation_key:args.operation_key,reply_request_key:args.reply_request_key,
     snapshot_sequence:scope.latestSequence,expected_revision:prior?.revision??0,covered_through:target,source_message_ids:sources.map(item=>item.message_id),source_trace_ids:traceIds,
-    source_message_hashes:hashes,created_at:Date.now(),expires_at:Date.now()+TTL_MS,status:{state:'pending',reply_request_key:args.reply_request_key},
+    source_message_hashes:hashes,source_projection:CHAT_TRANSCRIPT_PROJECTION,created_at:Date.now(),expires_at:Date.now()+TTL_MS,status:{state:'pending',reply_request_key:args.reply_request_key},
     ...(segmented?{segment:segmented.segment}:{})};
   await tx.put({[key]:record,[prefix(scope.chatId)+'operation:'+await hash(args.operation_key)]:{ticket},[activeKey]:{key}});
   return {state:'ready',ticket,covered_through:target,request:segmented?.request??samplingRequest(payload)};
@@ -148,6 +150,7 @@ export async function completeSummaryProduction(tx:KeyStore,scope:ProductionScop
   const {key,record}=await loadTicket(tx,scope,args);
   if(record.continued)return (await tx.get<Ticket>(record.root_key??key))!.status;
   if(record.status.state!=='pending')return record.status;
+  if(record.source_projection!==CHAT_TRANSCRIPT_PROJECTION)return block(tx,scope,key,record,'source_changed');
   if(record.expires_at<=Date.now())return block(tx,scope,key,record,'sampling_outcome_unobserved');
   if(scope.latestSequence!==record.snapshot_sequence)return block(tx,scope,key,record,'newer_chat_input');
   const prior=await readChatSummary(tx,scope.chatId);
@@ -179,6 +182,7 @@ export async function cancelSummaryProduction(tx:KeyStore,scope:ProductionScope,
   const {key,record}=await loadTicket(tx,scope,args);
   // A consumed response cannot cancel a newer segment or overwrite its terminal result.
   if(record.continued)return (await tx.get<Ticket>(record.root_key??key))!.status;
+  if(record.source_projection!==CHAT_TRANSCRIPT_PROJECTION)return block(tx,scope,key,record,'source_changed');
   const reason=['sampling_rejected','sampling_failed','sampling_result_invalid','sampling_outcome_unobserved'].includes(args.reason)?args.reason:'sampling_failed';
   return block(tx,scope,key,record,reason);
 }

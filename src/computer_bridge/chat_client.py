@@ -23,6 +23,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import InvalidStatus
 
 from .chat_attachments import AttachmentSource, DroppedAttachment
+from .chat_downloads import publish_download, save_destination
 from .common import Error, Json, save
 from .network import http_client, proxy_for
 
@@ -104,14 +105,16 @@ class ChatClient:
         return await self._post("/chat/api/send", body, headers=headers, auth_identity=identity)
 
     @asynccontextmanager
-    async def live(self, chat_id: str) -> AsyncIterator[ClientConnection]:
+    async def live(self, chat_id: str | None) -> AsyncIterator[ClientConnection]:
         """Receive human-chat notifications without occupying the device/model connection."""
         if not self.authenticated:
             raise Error("chat_login_required", "聊天身份不可用；账号模式可使用 /login 重新登录。")
         url = self.server.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+        identity, headers = self.identity, self.headers()
+        query = {"scope": "list"} if chat_id is None else {"chat_id": chat_id}
         try:
-            async with connect(url + "/chat/live?" + urlencode({"chat_id": chat_id}),
-                additional_headers=self.headers(),
+            async with connect(url + "/chat/live?" + urlencode(query),
+                additional_headers=headers,
                 proxy=proxy_for(self.settings), open_timeout=30, ping_interval=30,
                 ping_timeout=60, close_timeout=5, max_size=65536) as socket:
                 yield socket
@@ -119,7 +122,7 @@ class ChatClient:
             if exc.response.status_code == 403:
                 raise Error("device_forbidden", "这段对话不可访问；使用 /resume 选择有权访问的对话。") from exc
             if exc.response.status_code == 401:
-                if self.mode == "account":
+                if self.mode == "account" and identity == self.identity and headers == self.headers():
                     self.credential_file.unlink(missing_ok=True)
                     self.credential = None
                 raise Error("chat_login_required", "聊天访问已失效；账号模式可用 /login 重新登录，或 /logout 返回本机身份。") from exc
@@ -239,17 +242,19 @@ class ChatClient:
         completed: Json = (await self.action("upload-complete", chat_id=chat_id, attachment_id=attachment["id"]))["attachment"]
         return completed
 
-    async def download(self, chat_id: str, attachment_id: str, destination: Path | None = None) -> Path:
+    async def download(self, chat_id: str, attachment_id: str, destination: Path | str | None = None) -> Path:
         attachment = (await self.action("attachment", chat_id=chat_id, attachment_id=attachment_id))["attachment"]
         filename = Path(PureWindowsPath(attachment["name"]).name).name
-        destination = (destination or Path.cwd() / filename).expanduser().resolve()
+        destination = await asyncio.to_thread(save_destination, filename, destination)
         if destination.exists():
             raise Error("file_exists", "目标文件已存在，请指定新文件名：" + str(destination))
         temporary = destination.with_name(destination.name + "." + secrets.token_hex(6) + ".part")
         digest = hashlib.sha256()
         offset = 0
+        created = False
         try:
             with temporary.open("xb") as target:
+                created = True
                 while True:
                     result = await self.action("read-attachment", chat_id=chat_id, attachment_id=attachment_id,
                         offset=offset, length=262144, encoding="base64")
@@ -261,7 +266,10 @@ class ChatClient:
                         break
             if offset != attachment["size"] or digest.hexdigest() != attachment["sha256"]:
                 raise Error("chat_checksum", "附件校验失败，未保存为目标文件。")
-            os.rename(temporary, destination)
+            publish_download(temporary, destination)
             return destination
+        except OSError as exc:
+            raise Error("download_write", f"无法将附件保存到 {destination}：{exc}") from exc
         finally:
-            temporary.unlink(missing_ok=True)
+            if created:
+                temporary.unlink(missing_ok=True)

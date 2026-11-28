@@ -2,17 +2,17 @@
 import type {KeyStore} from '../runtime';
 import {hash,type Data} from '../types';
 import {IDLE_MS,TOKEN_LIMIT,indexContext,pad,captureSourceFingerprints,readSourceFingerprint,eraseSourceFingerprints,type ContextIndex} from './working_context';
-import {completeTranscriptMessage,type ContextMessage} from './context';
+import {CHAT_TRANSCRIPT_PROJECTION,completeTranscriptMessage,type ContextMessage} from './context';
 import {messagePrefix} from './working_context';
 import {readChatSummary,writeChatSummary,type SummaryWriter} from './summary';
 export interface MaintenanceStatus {id:string;anchor_sequence:number;created_at:string;updated_at:string;state:'waiting'|'running'|'completed'|'failed';text:string;outcome?:'deferred'|'maintained'|'unchanged'}
-export interface Maintenance {version:1;generation:number;last_activity:number;checked_through:number;next_at:number|null;state:'idle'|'waiting'|'running'|'failed';reason:'capacity'|'idle';snapshot:number;summary_revision:number;lease_until:number;writer?:string;attempts:number;notified:boolean;status_id?:string;index?:ContextIndex;source_hashes?:Record<string,string>;source_layout?:'chunks-v1';claimed_total?:number;delivery_token?:string;delivery_lease?:number}
+export interface Maintenance {version:1;generation:number;last_activity:number;checked_through:number;next_at:number|null;state:'idle'|'waiting'|'running'|'failed';reason:'capacity'|'idle';snapshot:number;summary_revision:number;lease_until:number;writer?:string;attempts:number;notified:boolean;status_id?:string;index?:ContextIndex;source_hashes?:Record<string,string>;source_layout?:'chunks-v1';source_projection?:number;claimed_total?:number;delivery_token?:string;delivery_lease?:number}
 export const maintenanceKey=(chat:string)=>'chat-maintenance:'+chat;
 export const subscriptionKey=(chat:string)=>'chat-maintenance-subscription:'+chat;
 export const statusPrefix=(chat:string)=>'chat-maintenance-status:'+chat+':';
 const sourcePrefix=(chat:string)=>'chat-maintenance-source:'+chat+':';
-export const publicMaintenance=(s:Maintenance)=>{const {source_hashes,source_layout,writer,...visible}=s;return visible;};
-async function releaseSources(tx:KeyStore,chat:string,s:Maintenance){await eraseSourceFingerprints(tx,sourcePrefix(chat));delete s.source_hashes;delete s.source_layout;}
+export const publicMaintenance=(s:Maintenance)=>{const {source_hashes,source_layout,source_projection,writer,...visible}=s;return visible;};
+async function releaseSources(tx:KeyStore,chat:string,s:Maintenance){await eraseSourceFingerprints(tx,sourcePrefix(chat));delete s.source_hashes;delete s.source_layout;delete s.source_projection;}
 const fail=(code:string,message:string):never=>{throw Object.assign(new Error(message),{code});};
 export async function maintenanceStatuses(tx:KeyStore,chat:string){return [...(await tx.list<MaintenanceStatus>({prefix:statusPrefix(chat),reverse:true,limit:100})).values()].reverse().map(item=>item.state==='completed'&&item.text==='收到新消息，空闲检查已顺延。'?{...item,outcome:'deferred' as const}:item);}
 export async function persist(tx:KeyStore,chat:string,s:Maintenance){await tx.put(maintenanceKey(chat),s);if(s.next_at!==null)await tx.requestAlarm?.(s.next_at);}
@@ -33,6 +33,13 @@ export async function observeContext(tx:KeyStore,chat:string,sequence:number,act
  s.index=await indexContext(tx,chat,sequence);
  const capacity=s.index.total_tokens>TOKEN_LIMIT;
  if(s.state==='running'&&s.lease_until<=now){s.state='failed';s.next_at=null;await releaseSources(tx,chat,s);await updateStatus(tx,chat,s,'failed','维护未完成：执行租约已过期，原文已保留。');}
+ if(s.state==='running'&&s.source_projection!==CHAT_TRANSCRIPT_PROJECTION){
+  await updateStatus(tx,chat,s,'completed','消息视图已更新，原上下文检查已结束。','deferred');
+  await releaseSources(tx,chat,s);
+  // A fresh generation also gives the new webhook its own delivery identity.
+  s.generation++;s.status_id=undefined;s.state='waiting';s.writer=undefined;s.lease_until=0;s.delivery_token=undefined;s.delivery_lease=0;s.notified=false;s.attempts=0;s.next_at=now;
+  await updateStatus(tx,chat,s,'waiting','消息视图已更新，请重新领取上下文维护。');
+ }
  if(s.state==='idle'&&(capacity||sequence>s.checked_through&&now>=s.last_activity+IDLE_MS)){
   s.generation++;s.reason=capacity?'capacity':'idle';s.state='waiting';s.snapshot=sequence;s.summary_revision=s.index.summary_revision;s.attempts=0;s.notified=false;s.status_id=undefined;s.next_at=now;
   await updateStatus(tx,chat,s,'waiting',capacity?'已触发自动维护，等待维护上下文。':'空闲检查已到期，等待检查上下文。');
@@ -62,7 +69,7 @@ export async function maintain(tx:KeyStore,chat:string,sequence:number,args:Data
   for(const id of historical){const seq=Number(id.slice(1));if(!Number.isSafeInteger(seq)||seq>sequence||!await tx.get(messagePrefix(chat)+pad(seq)))fail('invalid_maintenance_sources','Claim cites a missing or future message');}
   await eraseSourceFingerprints(tx,sourcePrefix(chat));
   await captureSourceFingerprints(tx,chat,(summary?.covered_through??0)+1,sequence,sourcePrefix(chat),[...new Set([...(summary?.source_message_ids??[]),...historical])]);
-  s.source_layout='chunks-v1';delete s.source_hashes;
+  s.source_layout='chunks-v1';s.source_projection=CHAT_TRANSCRIPT_PROJECTION;delete s.source_hashes;
   await updateStatus(tx,chat,s,'running','正在维护上下文');
  }else{
   if(s.state!=='running'||s.writer!==writer.id||s.lease_until<=Date.now())fail('maintenance_lease_invalid','Claim a current maintenance request first');

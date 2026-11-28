@@ -25,7 +25,7 @@ class Command:
 
 # Conversation actions first, then setup/account management and exit.
 COMMANDS = (
-    Command("/quote", "[消息 ID | cancel]", "引用 dot 消息或取消引用"),
+    Command("/quote", "[消息 ID | cancel]", "引用消息或取消引用"),
     Command("/resume", "[对话 ID]", "按名称选择历史对话"),
     Command("/new", "[标题]", "选择 Chat / Super Agent 并新建对话"),
     Command("/goal", "[目标 | edit 目标 | pause | resume | clear]", "查看或管理当前目标", modes=frozenset({"chat"})),
@@ -38,9 +38,9 @@ COMMANDS = (
     Command("/pause", "", "Super Agent：暂停调度", modes=frozenset({"super_agent"})),
     Command("/task-resume", "", "Super Agent：恢复调度", modes=frozenset({"super_agent"})),
     Command("/read", "附件 ID", "查看文本附件，例如 a1", True),
-    Command("/download", "附件 ID [路径]", "下载附件并校验 SHA256", True),
+    Command("/download", "附件 ID [0|1|路径]", "下载附件：0 系统下载（默认），1 启动目录，或自选路径", True),
     Command("/math", "[消息 ID]", "选择科研公式并打开本机完整排版"),
-    Command("/export", "", "下载完整会话与附件为 ZIP"),
+    Command("/export", "[0|1|路径]", "导出 ZIP：0 系统下载（默认），1 启动目录，或自选路径"),
     Command("/title", "新标题", "修改当前对话标题", True),
     Command("/help", "", "显示命令帮助"),
     Command("/connect", "", "通知 Dot 连接当前对话"),
@@ -49,6 +49,7 @@ COMMANDS = (
     Command("/workspaces", "", "管理这台电脑的工作区"),
     Command("/permissions", "", "管理这台电脑的完全访问和工具权限"),
     Command("/theme", "", "选择终端主题"),
+    Command("/render", "", "选择增强渲染或原文显示"),
     Command("/login", "", "登录账号，访问账号授权的电脑"),
     Command("/logout", "", "返回本机身份"),
     Command("/status", "", "查看当前对话、待审阅与连接详细状态"),

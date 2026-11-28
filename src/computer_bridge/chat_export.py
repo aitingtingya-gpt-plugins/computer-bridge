@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import tempfile
 import zipfile
@@ -15,6 +14,7 @@ from urllib.parse import quote, unquote, urlsplit
 from markdown_it import MarkdownIt
 
 from .chat_client import ChatClient
+from .chat_downloads import publish_download
 from .common import Error, Json
 
 
@@ -89,12 +89,14 @@ def _sender(message: Json) -> str:
         return '任务 · ' + title
     if message.get('sender_role') == 'master':
         return 'Master'
-    return 'Super Agent' if message.get('source') == 'module' else 'GPT / Dot'
+    return 'GPT / Dot'
 
 
 def _message(message: Json, chat_id: str, paths: dict[str, str], server: str) -> str:
     sender = _sender(message)
     result = ['## ' + sender + ' · ' + str(message['id']) + ' · ' + str(message.get('created_at', '')), '']
+    if reply_to := message.get('reply_to'):
+        result.extend(['> 引用 ' + str(reply_to), ''])
     if message.get('text'):
         result.extend([_rewrite_links(str(message['text']), chat_id, paths, server), ''])
     approval = message.get('approval')
@@ -184,9 +186,5 @@ async def export_chat(client: ChatClient, chat_id: str, destination: Path,
         update('压缩会话…')
         packed = stage / 'complete.zip'
         await _compress(folder, packed)
-        # Exclusive creation also preserves another export that finishes first.
-        try:
-            os.link(packed, destination)
-        except FileExistsError:
-            raise Error('file_exists', '目标文件已存在，请指定新文件名：' + str(destination)) from None
+        publish_download(packed, destination)
     return {'path': str(destination), 'messages': count, 'attachments': len(attachments)}

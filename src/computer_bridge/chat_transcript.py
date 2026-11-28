@@ -22,14 +22,14 @@ from .chat_status import clipped
 from .common import Json
 
 
-def format_sender(message: Json, user_name: str = "我") -> str:
+def format_sender(message: Json) -> str:
     if message.get("role") != "assistant":
-        return user_name
+        return "用户"
     if title := str(message.get("task_title") or "").strip():
         return f"任务 · {clipped(title, 32)}"
     if message.get("sender_role") == "master":
         return "Master"
-    return "Super Agent" if message.get("source") == "module" else "GPT / Dot"
+    return "GPT / Dot"
 
 Fragment = tuple[str, str, tuple[str, str] | None]
 Row = list[Fragment]
@@ -165,7 +165,6 @@ class ChatTranscript(UIControl):
     def __init__(self, status: Callable[[Json], str], open_review: Callable[[str, str], None]):
         self.status, self.open_review = status, open_review
         self.messages: dict[int, Json] = {}
-        self.user_name = "本机"
         self.maintenance_statuses: dict[str, Json] = {}
         self.plan_reviews: dict[str, Json] = {}
         self.plans_at: dict[int, set[str]] = {}
@@ -216,6 +215,32 @@ class ChatTranscript(UIControl):
         self.ready_documents: dict[RenderKey,tuple[int,Body]] = {}
         self.pending_documents: dict[int,RenderKey] = {}
         self.document_flush: asyncio.TimerHandle | None = None
+
+    def _forget_documents(self) -> None:
+        self.generation += 1
+        if self.markdown:
+            for task in self.markdown.tasks.values():
+                task.cancel()
+            self.markdown.tasks.clear()
+        self.documents.clear()
+        self.plan_documents.clear()
+        self.pending_documents.clear()
+        self.ready_documents.clear()
+        if self.document_flush:
+            self.document_flush.cancel()
+            self.document_flush = None
+
+    def set_markdown(self, worker: MarkdownWorker | None) -> None:
+        if self.markdown is worker:
+            return
+        anchor = self._anchor()
+        self._forget_documents()
+        self.markdown = worker
+        self.clear_selection()
+        self.bodies.clear()
+        for sequence in self.order:
+            self._refresh_segment(sequence)
+        self._index(anchor)
 
     def _apply_documents(self) -> None:
         self.document_flush=None
@@ -312,11 +337,9 @@ class ChatTranscript(UIControl):
                 positions = list(document[2].sources)
                 if document[1] != self.format_width:
                     self._prepare_plan(identifier, markdown)
-            elif self.markdown:
-                self._prepare_plan(identifier, markdown)
-                rows.append(self.row('正在排版方案…', 'class:hint'))
-                positions = [0]
             else:
+                if self.markdown:
+                    self._prepare_plan(identifier, markdown)
                 source = list(source_lines(markdown))
                 rows.extend(self.row(line.expandtabs(8)) for _, line in source)
                 positions = [offset for offset, _ in source]
@@ -405,7 +428,7 @@ class ChatTranscript(UIControl):
             if pending and identifier in self.approval_errors:
                 rows.append(self.row('│ ' + self.approval_errors[identifier], 'class:hint'))
             return [*rows, self.row("└"), self.row("")]
-        sender = "▐ " + format_sender(message, self.user_name) + " ▌"
+        sender = "▐ " + format_sender(message) + " ▌"
         signature = (message["text"], tuple((file["id"], file["name"], file["size"]) for file in message.get("attachments", [])))
         sequence = int(message["sequence"])
         previous = self.bodies.get(sequence)
@@ -432,22 +455,16 @@ class ChatTranscript(UIControl):
 
     def update(self, messages: Iterable[Json] = (), *, reset: bool = False,
                older: bool = False, history_state: str = "", history_complete: bool = False,
-               user_name: str | None = None, maintenance_statuses: Iterable[Json] | None = None,
+               maintenance_statuses: Iterable[Json] | None = None,
                plan_reviews: Iterable[Json] = ()) -> None:
         anchor = self._anchor()
         changed = reset
         if reset:
-            self.generation += 1
-            if self.markdown:
-                for task in tuple(self.markdown.tasks.values()):task.cancel()
-                self.markdown.tasks.clear()
-            self.documents.clear();self.source_positions.clear()
-            self.pending_documents.clear()
-            self.ready_documents.clear()
-            if self.document_flush:self.document_flush.cancel();self.document_flush=None
+            self._forget_documents()
+            self.source_positions.clear()
             self.messages.clear(); self.order.clear(); self.lines.clear()
             self.maintenance_statuses.clear()
-            self.plan_reviews.clear(); self.plans_at.clear(); self.plan_documents.clear()
+            self.plan_reviews.clear(); self.plans_at.clear()
             self.review_offsets.clear(); self.review_positions.clear()
             self.approval_sequences.clear()
             self.approval_errors.clear()
@@ -457,9 +474,6 @@ class ChatTranscript(UIControl):
             self.clear_selection()
             self.following = True
         refresh: set[int] = set()
-        if user_name is not None and user_name != self.user_name:
-            self.user_name = user_name
-            refresh.update(self.order)
         if maintenance_statuses is not None:
             for item in maintenance_statuses:
                 identifier = str(item["id"])

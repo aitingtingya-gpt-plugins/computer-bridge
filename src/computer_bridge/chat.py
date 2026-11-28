@@ -60,6 +60,7 @@ from .chat_dashboard import render_dashboard
 from .chat_dashboard_update import read_dashboard_update
 from .chat_delivery import DeliveryQueue
 from .chat_dialogs import ChatDialogs, bind_keys, text_navigation
+from .chat_downloads import save_destination
 from .chat_export import export_chat, export_filename
 from .chat_input import InputNavigator, KeyboardInput
 from .chat_markdown import MarkdownWorker, has_math, preview
@@ -73,7 +74,14 @@ from .chat_status import (
     format_status_line,
     latency_status,
 )
-from .chat_themes import load_theme, save_theme, theme_style
+from .chat_themes import (
+    load_render_mode,
+    load_theme,
+    render_modes,
+    save_render_mode,
+    save_theme,
+    theme_style,
+)
 from .chat_themes import names as THEMES
 from .chat_transcript import (
     ChatTranscript,
@@ -81,6 +89,7 @@ from .chat_transcript import (
     approval_kind,
     beijing_message_time,
 )
+from .chat_unread import ChatUnread
 from .common import Error, Json
 
 LIVE_RECONCILE_SECONDS = 15.0
@@ -189,6 +198,8 @@ class ChatTerminal:
         self.startup_device_status = "正在读取账户设备…"
         self.messages: dict[int, Json] = {}
         self.sync_cursor = 0
+        self.unread_through = 0
+        self.read_intent = 0
         self.first_cursor = 0
         self.has_older = False
         self.view_generation = 0
@@ -210,6 +221,7 @@ class ChatTerminal:
         self.notice = "正在连接…"
         self.errors: list[str] = []
         self.theme = load_theme(client.config)
+        self.render_mode = load_render_mode(client.config)
         self.manual_disconnect: tuple[str, float] | None = None
         self.channel_watch_seq = 0
         self.channel_watch: Json | None = None
@@ -252,7 +264,8 @@ class ChatTerminal:
         self.transcript.selection_finished = self.selection_finished
         self.native_selecting = self.native_frozen = False
         self.markdown = MarkdownWorker(client.settings)
-        self.transcript.markdown = self.markdown
+        if self.render_mode == "enhanced":
+            self.transcript.markdown = self.markdown
         self.previews = tempfile.TemporaryDirectory(prefix='computer-bridge-formulas-')
         self.clipboard_files = tempfile.TemporaryDirectory(prefix='computer-bridge-clipboard-')
         self.clipboard_task: asyncio.Task[None] | None = None
@@ -517,6 +530,7 @@ class ChatTerminal:
                 self.history_viewport = viewport
                 self.maybe_load_history()
             self.schedule_review_arrivals()
+            self.confirm_rendered_read()
 
         self.layout = FloatContainer(content=body, floats=[Float(xcursor=True, ycursor=True,
             content=CompletionsMenu(max_height=8, display_arrows=True, extra_filter=input_focused))])
@@ -524,6 +538,9 @@ class ChatTerminal:
         self.application: Application[None] = Application(layout=Layout(self.layout, focused_element=self.input), input=self.keyboard.input,
             key_bindings=keys, full_screen=True, mouse_support=~native, min_redraw_interval=1/30, after_render=after_render, style=DynamicStyle(lambda: theme_style(self.theme)))
         self.keyboard.bind_output(self.application.output)
+        self.unread = ChatUnread(client, self.application.invalidate)
+        self.keyboard.focus_changed = self.application.invalidate
+        self.keyboard.human_input = self.arm_read
         self.bind_copy_controls()
         self.application.ttimeoutlen = 0.1
         self.status_notice.invalidate = self.application.invalidate
@@ -925,7 +942,7 @@ class ChatTerminal:
             account_device_status = self.startup_device_status
         chats = [
             (
-                str(item.get("title") or "未命名会话"),
+                self.unread.title(str(item["id"]), str(item.get("title") or "未命名会话")),
                 str(item.get("id") or ""),
                 self._chat_mode_label(item, with_prefix=True),
                 STATES.get(str(item.get("state") or ""), ""),
@@ -1002,7 +1019,6 @@ class ChatTerminal:
                maintenance_statuses: list[Json] | None = None, plan_reviews: list[Json] | None = None) -> None:
         self.transcript.update(messages or (), reset=reset, older=self.has_older, history_state=self.history_state,
             history_complete=bool(self.messages) and self.first_cursor == 1 and not self.has_older,
-            user_name=str(self.client.device.get("name", "本机")),
             maintenance_statuses=maintenance_statuses, plan_reviews=plan_reviews or ())
         self.application.invalidate()
 
@@ -1101,6 +1117,24 @@ class ChatTerminal:
     def list_scope(self) -> Json:
         return {"device_id": self.client.device["id"]} if self.client.mode == "device" else {}
 
+    def arm_read(self) -> None:
+        if (self.keyboard.focused is not False and self.chat and not self.dialogs.active and not self.review.active
+                and not self.native_selecting and not self.menu_task and self.transcript.following
+                and not self.input.buffer.complete_state):
+            self.read_intent = self.unread_through
+
+    def confirm_rendered_read(self) -> None:
+        intent, self.read_intent = self.read_intent, 0
+        through = self.unread_through if self.keyboard.focused is True else intent
+        if (not through or not self.chat or self.keyboard.focused is False or not self.transcript.following
+                or self.dialogs.active or self.review.active or self.menu_task or self.native_selecting
+                or self.input.buffer.complete_state or self.application.is_done):
+            return
+        screen = self.application.renderer.last_rendered_screen
+        pos = screen.visible_windows_to_write_positions.get(self.transcript_window) if screen else None
+        if pos and pos.height and pos.width and self.transcript.top + pos.height >= self.transcript.display_count:
+            self.unread.seen(str(self.chat["id"]), through)
+
     async def refresh_list(self) -> None:
         identity = self.client.identity
         try:
@@ -1113,11 +1147,13 @@ class ChatTerminal:
         if identity != self.client.identity:
             return
         self.chats = result["chats"]
+        if not self.chat:
+            self.unread.watch(self.chats)
         self.startup_list_state = ""
         self.application.invalidate()
 
     async def choose(self, title: str, choices: list[tuple[str, str, str]], *,
-                     description: str = "", selected_id: str | None = None) -> str | None:
+                     description: str = "", selected_id: str | None = None, show_unread: bool = False) -> str | None:
         selected = next((index for index, entry in enumerate(choices) if entry[0] == selected_id), 0)
         decision: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
         keys = KeyBindings()
@@ -1166,7 +1202,9 @@ class ChatTerminal:
 
         def labels() -> FormattedText:
             rows: list[tuple[str, str]] = []
-            for index, (_, label, detail) in enumerate(choices):
+            for index, (cid, label, detail) in enumerate(choices):
+                if show_unread:
+                    label = self.unread.title(cid, label)
                 style = "class:chat-choice.selected" if index == selected else "class:chat-choice"
                 rows.append((style, ("› " if index == selected else "  ") + " ".join(label.splitlines())))
                 if detail:
@@ -1200,6 +1238,12 @@ class ChatTerminal:
         return await self.dialogs.present(Dialog(title=title, body=body, width=96), control, decision)
 
     async def choose_chat(self) -> None:
+        try:
+            await self._choose_chat()
+        finally:
+            self.unread.watch(self.chats if self.chat is None else ())
+
+    async def _choose_chat(self) -> None:
         self.notice = "正在读取历史对话…"
         self.application.invalidate()
         cursor: int | None = 0
@@ -1218,7 +1262,8 @@ class ChatTerminal:
                 + beijing_message_time(entry.get("created_at"))) for entry in chats]
             if cursor is not None:
                 choices.append(("more", "加载更多对话", ""))
-            chosen = await self.choose("选择历史对话", choices, selected_id=selected)
+            self.unread.watch(chats)
+            chosen = await self.choose("选择历史对话", choices, selected_id=selected, show_unread=True)
             if chosen == "more":
                 continue
             if chosen is None:
@@ -1234,6 +1279,7 @@ class ChatTerminal:
 
     async def reset_history(self) -> None:
         self.cancel_copy_menu()
+        self.unread_through = self.read_intent = 0
         await self.wait_copy_menu()
         self.view_generation += 1
         had_review = self.review.active
@@ -1271,6 +1317,7 @@ class ChatTerminal:
             self.history_interest = True
         elif self.transcript.following:
             self.history_interest = False
+            self.arm_read()
         self.maybe_load_history(recovered=amount < 0)
 
     def maybe_load_history(self, *, recovered: bool = False) -> None:
@@ -1401,6 +1448,7 @@ class ChatTerminal:
         await self.stop_live()
         self.selected_device = next(item for item in self.computers if item["id"] == chosen)
         self.chat, self.messages, self.attachments = None, {}, []
+        await self.refresh_list()
         self.has_older = False
         self.notice = "已选择「" + str(self.selected_device["name"]) + "」；/new 新建对话，/resume 打开历史对话。"
         self.render(reset=True)
@@ -1412,6 +1460,7 @@ class ChatTerminal:
         old_chat = str(self.chat["id"]) if self.chat else None
         await self.reset_history()
         await self.stop_live()
+        await self.unread.close()
         try:
             if login:
                 self.login_generation += 1
@@ -1427,6 +1476,8 @@ class ChatTerminal:
         except BaseException:
             if old_chat:
                 self.live_task = self.application.create_background_task(self.live(old_chat))
+            else:
+                self.unread.watch(self.chats)
             raise
         if self.chat:
             self.draft_attachments[str(self.chat["id"])] = self.attachments
@@ -1824,6 +1875,8 @@ class ChatTerminal:
             if self.chat:
                 self.draft_attachments[str(self.chat["id"])] = self.attachments
             self.chat = result["chat"]
+            self.unread.watch(())
+            self.unread.merge(self.chat)
             self.pending_approvals = result.get('pending_approvals')
             self.selected_device = {"id": self.chat["device_id"], "name": self.chat["device_name"]}
             self.messages = {int(m["sequence"]): m for m in result["messages"]}
@@ -1839,6 +1892,8 @@ class ChatTerminal:
             self.notice = "已打开 " + chat_id + "。/connect 可通知 Dot 接入。"
             self.render(result["messages"], reset=True, maintenance_statuses=result.get("maintenance_statuses"),
                         plan_reviews=self.review_projection(result, fallback_anchor=max(self.messages, default=0)))
+            self.unread_through = int(result.get("through_ai_seq", 0))
+            self.read_intent = self.unread_through
             self.reconcile_review_controls()
         try:
             await self.load_review_pages(self.view_key(), result)
@@ -1931,6 +1986,9 @@ class ChatTerminal:
                             self.render_notification_at = received_at
                         reviews = ChatTerminal.review_projection(self, result) if latest else result.get('plan_reviews')
                         self.render(applied, maintenance_statuses=result.get("maintenance_statuses"), plan_reviews=reviews)
+                    if from_cursor is None and latest and "through_ai_seq" in result:
+                        self.unread.merge(result["chat"])
+                        self.unread_through = max(self.unread_through, int(result["through_ai_seq"]))
                 if not result["more"]:
                     break
             if review_synced and own == self.view_key() and getattr(self, 'review', None):
@@ -2135,14 +2193,18 @@ class ChatTerminal:
             self.quote_drafts.pop(scope, None)
             self.notice = "已取消引用"
             return
+        def can_quote(item: Json) -> bool:
+            return (item.get("role") in {"user", "assistant"} and not item.get("kind")
+                    and not item.get("approval_id") and not item.get("command_processed"))
+
         identifier, _, remainder = argument.partition(" ")
         if not identifier:
             choices = [(str(item["id"]), str(item["id"]), str(item.get("text", ""))[:180] or "（附件消息）")
                        for _, item in sorted(self.messages.items(), reverse=True)
-                       if item.get("role") == "assistant" and item.get("kind") != "approval" and not item.get("approval_id")]
+                       if can_quote(item)]
             if not choices:
-                raise Error("quote_missing", "已加载记录中没有 dot 消息；可用 /quote m1 指定更早消息")
-            identifier = await self.choose("引用 dot 消息", choices)
+                raise Error("quote_missing", "已加载记录中没有可引用的消息；可用 /quote m1 指定更早消息")
+            identifier = await self.choose("引用消息", choices)
             if identifier is None:
                 return
         if not re.fullmatch(r"m[1-9][0-9]*", identifier):
@@ -2153,8 +2215,8 @@ class ChatTerminal:
             item = next((item for item in result.get("messages", []) if item.get("id") == identifier), None)
         if self.client.identity != identity or (self.chat or {}).get("id") != chat_id:
             return
-        if not item or item.get("role") != "assistant" or item.get("kind") == "approval" or item.get("approval_id"):
-            raise Error("quote_invalid", "只能引用当前对话中可读取的 dot 消息")
+        if not item or not can_quote(item):
+            raise Error("quote_invalid", "只能引用当前对话中已保存的普通发言")
         self.quote_drafts[scope] = {"id": identifier, "text": item.get("text", "")}
         self.notice = "引用 " + identifier + " · " + str(item.get("text", ""))[:120]
         if remainder:
@@ -2531,16 +2593,33 @@ class ChatTerminal:
                 save_theme(self.client.config, theme_choice)
                 self.theme = theme_choice
                 self.notice = "主题已切换：" + THEMES[theme_choice]
+        elif name == "/render":
+            mode = await self.choose("选择正文渲染方式", [
+                (key, label, "当前模式" if key == self.render_mode else "")
+                for key, label in render_modes.items()], selected_id=self.render_mode)
+            if mode:
+                save_render_mode(self.client.config, mode)
+                self.render_mode = mode
+                self.transcript.set_markdown(self.markdown if mode == "enhanced" else None)
+                self.notice = "正文显示：" + render_modes[mode]
         elif name == "/export":
             chat_id = self.require_chat()
-            destination = await self.dialogs.path("保存完整会话 ZIP", str(Path.cwd() / export_filename(self.chat or {})))
+            filename = export_filename(self.chat or {})
+            initial = await asyncio.to_thread(save_destination, filename, argument)
+            destination = await self.dialogs.path("保存完整会话 ZIP", str(initial))
             if destination is None:
                 return
-            await self.export_conversation(chat_id, Path(destination).expanduser())
+            if not destination.strip():
+                raise Error("chat_export_path", "请输入 ZIP 的保存路径，或按 Esc 取消。")
+            target = await asyncio.to_thread(save_destination, filename, destination)
+            try:
+                await self.export_conversation(chat_id, target)
+            except OSError as exc:
+                raise Error("download_write", f"无法将会话保存到 {target}：{exc}") from exc
         elif name == "/download":
             attachment_id, _, destination = argument.partition(" ")
             saved = await self.client.download(self.require_chat(), attachment_id,
-                Path(destination.strip('"')) if destination else None)
+                destination.strip() or None)
             self.note("附件已保存并通过 SHA256 校验：" + str(saved))
         elif name == "/read":
             result = await self.client.action("read-attachment", chat_id=self.require_chat(), attachment_id=argument,
@@ -2596,6 +2675,7 @@ class ChatTerminal:
             await asyncio.gather(*self.dialog_tasks, return_exceptions=True)
             await self.delivery.close()
             self.keyboard.close()
+            await self.unread.close()
             self.status_notice.close()
             await self.stop_live()
             if self.transcript.document_flush:self.transcript.document_flush.cancel()

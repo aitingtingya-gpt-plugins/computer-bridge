@@ -16,24 +16,36 @@ from pygments.styles import get_style_by_name  # type: ignore[import-untyped]
 from .common import save
 
 names = {"dark": "深色", "light": "浅色", "contrast": "高对比"}
+render_modes = {"enhanced": "增强渲染", "plain": "原文显示"}
 
 
 def preference_path(config: Path) -> Path:
     return config.with_name(config.stem + "-tui.json")
 
 
-def load_theme(config: Path) -> str:
+def _preferences(config: Path) -> dict[str, str]:
     path = preference_path(config)
-    if not path.exists():
-        return "dark"
-    name = json.loads(path.read_text(encoding="utf-8")).get("theme", "dark")
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def load_theme(config: Path) -> str:
+    name = _preferences(config).get("theme", "dark")
     return str(name) if name in names else "dark"
 
 
 def save_theme(config: Path, name: str) -> None:
     if name not in names:
         raise ValueError("未知主题")
-    save(preference_path(config), {"theme": name})
+    save(preference_path(config), {**_preferences(config), "theme": name})
+
+
+def load_render_mode(config: Path) -> str:
+    mode = _preferences(config).get("render", "enhanced")
+    return mode if mode in render_modes else "enhanced"
+
+
+def save_render_mode(config: Path, mode: str) -> None:
+    save(preference_path(config), {**_preferences(config), "render": mode})
 
 
 @lru_cache(maxsize=3)

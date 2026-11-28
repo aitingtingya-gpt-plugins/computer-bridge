@@ -13,7 +13,7 @@ import {ConnectionLatency} from './latency';
 import {RequestRecords} from './requests';
 import type {DeviceSocket, HubContext, KeyStore, ServiceEnv} from "./runtime";
 import {ChatService} from './chat';
-import {authorizeIdentity,type ChatIdentity} from './chat_identity';
+import {authorizeIdentity,principalScope,type ChatIdentity} from './chat_identity';
 import {HubScheduler} from './scheduler';
 import {hasToolPermission,permissionTools,toolPermission,toolPermissions,toolSummary} from './tool_permissions';
 import {FileTransferHttp,type FileTransferGrant} from './file_transfer_http';
@@ -64,6 +64,7 @@ export class ComputerHubCore {
       device:(id,identity)=>this.chatDevice(identity,id),webhookFetch:env.webhookFetch!,blobs:env.chatBlobs,
       equal:ctx.equal,schedule:time=>this.scheduler.schedule('chat',time),
       changed:id=>this.notifyChat(id),
+      unreadChanged:(id,device,reader)=>this.notifyUnread(id,device,reader),
       claimAvailability:(tx,device,id,actor)=>this.approvals.availability(tx,device,id,actor.kind==='account'?actor.actor.id:undefined),
       background:work=>{
         const observed=work.catch(error=>console.error('chat delivery',(error as Error).name));
@@ -115,13 +116,34 @@ export class ComputerHubCore {
 
   async acceptChat(socket:DeviceSocket,identity:Data):Promise<void> {
     const principal=await this.currentChatIdentity(identity.principal ?? {kind:'account',actor:{id:identity.account,epoch:identity.epoch}});
-    const {chat}=await this.chats.action('get',{chat_id:identity.chat_id},principal);
     if(identity.expires_at!==null && identity.expires_at<=Date.now())throw new Error('Chat login expired');
+    if(identity.scope==='list'){
+      const device=principal.kind==='device'?principal.device:identity.device_scope;
+      if(device)await authorizeIdentity(this.accounts,this.ctx.storage,principal,device);
+      socket.serializeAttachment({kind:'chat',scope:'list',principal,...(principal.kind==='account'?{account:principal.actor.id}:{}),
+        device_id:device,expires_at:identity.expires_at});
+      this.ctx.acceptWebSocket(socket,['chat-live','chat-list-live']);
+      if(identity.expires_at!==null)await this.scheduler.schedule('chat-live',identity.expires_at);
+      socket.send(JSON.stringify({type:'chat.list.ready'}));return;
+    }
+    const {chat}=await this.chats.action('get',{chat_id:identity.chat_id},principal);
     socket.serializeAttachment({kind:'chat',principal,...(principal.kind==='account'?{account:principal.actor.id}:{}),chat_id:chat.id,
       device_id:await this.refs.raw(chat.device_id),expires_at:identity.expires_at});
     this.ctx.acceptWebSocket(socket,['chat-live','chat-live:'+chat.id]);
     if(identity.expires_at!==null)await this.scheduler.schedule('chat-live',identity.expires_at);
     socket.send(JSON.stringify({type:'chat.ready',chat_id:chat.id}));
+  }
+
+  private async notifyUnread(id:string,device:string,reader?:string):Promise<void>{
+    await Promise.all(this.ctx.getWebSockets('chat-list-live').map(async socket=>{
+      const state=socket.deserializeAttachment() as Data;
+      if((state.device_id&&state.device_id!==device)||(reader&&reader!==principalScope(state.principal)))return;
+      try{
+        if(state.expires_at!==null&&state.expires_at<=Date.now())throw new Error('Login expired');
+        await authorizeIdentity(this.accounts,this.ctx.storage,state.principal,device);
+        socket.send(JSON.stringify({type:'chat.list.changed',chat_id:id}));
+      }catch(e){if(!['device_forbidden','device_missing'].includes((e as Data).code))socket.close(1008,'Chat access expired');}
+    }));
   }
 
   private async notifyChat(id:string):Promise<void> {
@@ -140,7 +162,7 @@ export class ComputerHubCore {
     const id=await this.refs.assign('c',device);
     await Promise.all(this.ctx.getWebSockets('chat-live').map(async socket=>{
       const state=socket.deserializeAttachment() as Data;
-      if(state.device_id!==device)return;
+      if(state.scope==='list'||state.device_id!==device)return;
       try {
         if(state.expires_at!==null && state.expires_at<=Date.now())throw new Error('Chat login expired');
         await this.chatDevice(state.principal ?? {kind:'account',actor:{id:state.account,epoch:state.epoch}},device);
@@ -168,7 +190,7 @@ export class ComputerHubCore {
   private closeChatSockets(account?:string,device?:string):void {
     for(const socket of this.ctx.getWebSockets('chat-live')) {
       const state=socket.deserializeAttachment() as Data;
-      if((!account||state.account===account)&&(!device||state.device_id===device))socket.close(1008,'Chat access expired');
+      if((!account||state.account===account)&&(!device||state.device_id===device||(state.scope==='list'&&!state.device_id)))socket.close(1008,'Chat access expired');
     }
   }
 
@@ -294,6 +316,8 @@ export class ComputerHubCore {
   /** Human chat routes return approval decisions, never another model's operation handles or output. */
   private async humanChat(action:string,args:Data,identity:ChatIdentity|Actor):Promise<Data> {
     const principal=await this.currentChatIdentity(identity);
+    if(action==='unread')return this.chats.unread(args,principal);
+    if(action==='read')return this.chats.markRead(args,principal);
     if(action==='device-access' || action==='device-access-save'){
       const device=await this.chatDevice(principal,args.device_id);
       let result:Data={};
@@ -413,6 +437,7 @@ export class ComputerHubCore {
         if(result.chat.device_id!==bound.device_id)return json({error:'对话属于另一台电脑',code:'device_forbidden'},403);
       }
       if(action==='chat-credential-download')return this.chats.download(args.chat_id,args.attachment_id,bound.actor,this.chatDownloadRequest(value));
+      if(value.action==='unread'&&bound.scope!=='account')return json(await this.chats.unread(args,bound.actor,bound.raw_device));
       if(bound.scope!=='account' && (value.action==='list'||value.action==='create'))args.device_id=bound.device_id;
       if(bound.scope!=='account' && ['device-access','device-access-save'].includes(value.action)){
         args.device_id=bound.device_id;
