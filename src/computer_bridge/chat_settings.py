@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
+import httpx2
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import HSplit
 from prompt_toolkit.widgets import Button, Dialog, Label, TextArea
 
 from .chat_client import ChatClient
 from .chat_dialogs import ChatDialogs, bind_keys, form_navigation
-from .common import Json
+from .common import Error, Json
 
 MODES = {"allow": "直接允许", "ask": "使用前确认", "deny": "禁止调用"}
 
@@ -34,6 +36,75 @@ class DeviceSettings:
     async def save(self, view: Json, action: str, **values: Any) -> Json:
         return await self.client.action("device-access-save", device_id=view["device_id"],
             expected_revision=view["access"]["revision"], action=action, **values)
+
+    async def cua(self, device: str) -> None:
+        async def request(action: str, **params: str) -> Json:
+            return await self.client.action("cua", device_id=device, cua_action=action, **params)
+
+        title = "CUA 驱动 · " + device
+        state = await request("status")
+        while True:
+            path = str(state.get("path") or "")
+            registered, managed = state.get("registered"), state.get("managed")
+            registered_status = {
+                "available": "已注册 · 可用", "permission_required": "已注册 · 缺少系统权限",
+                "unavailable": "已注册 · 驱动不可用", "missing": "已注册 · 找不到驱动",
+            }.get(state.get("state"), "已注册" if registered else "已安装 · 待注册" if managed else "未注册")
+            if missing := state.get("missing_permissions"):
+                registered_status += " · 请开启：" + "、".join(missing)
+            description = "\n".join(p for p in (registered_status, state.get("version", ""), path, state.get("error")) if p)
+            choices = [("detect", "查找驱动", "从目标电脑列出可用路径"),
+                       ("register", "注册驱动", "输入目标电脑上的绝对路径")]
+            if not (registered or managed):
+                choices.append(("install", "安装驱动", "安装 Bridge 支持的发行版"))
+            if registered:
+                choices.append(("unregister", "取消注册", "保留原程序"))
+            if managed:
+                choices.append(("uninstall", "卸载驱动", "仅卸载 Bridge 安装的驱动"))
+            choices.extend([("status", "刷新状态", ""), ("close", "关闭", "")])
+            action = await self.choose(title, choices, description=description)
+            if action in (None, "close"):
+                return
+            try:
+                if action == "detect":
+                    state = await request("detect")
+                    candidates = state.get("candidates", [])
+                    if not candidates:
+                        await self.dialogs.message(title, "没有在目标电脑找到可注册的驱动。")
+                        continue
+                    selected = await self.choose("选择要注册的驱动", [
+                        (str(i), candidate["path"], candidate.get("version", ""))
+                        for i, candidate in enumerate(candidates)])
+                    if selected is None:
+                        continue
+                    state = await request("register", path=candidates[int(selected)]["path"])
+                elif action == "register":
+                    value = await self.dialogs.path("目标电脑上的驱动绝对路径", path)
+                    if value is None:
+                        continue
+                    value = value.strip()
+                    if not (PurePosixPath(value).is_absolute() or PureWindowsPath(value).is_absolute()):
+                        await self.dialogs.message(title, "请输入目标电脑上的驱动绝对路径。")
+                        continue
+                    state = await request("register", path=value)
+                else:
+                    if action in {"install", "uninstall", "unregister"}:
+                        label, detail = {
+                            "install": ("安装驱动", "下载并安装 Bridge 支持的驱动。"),
+                            "uninstall": ("卸载驱动", "移除由 Bridge 安装的驱动。"),
+                            "unregister": ("取消注册", "保留原程序，只移除注册配置。"),
+                        }[action]
+                        if await self.choose(label, [("cancel", "取消", ""), ("confirm", label, detail)]) != "confirm":
+                            continue
+                        self.status("正在" + label + "…")
+                    state = await request(action)
+                if action == "install" and not state.get("registered"):
+                    self.status("驱动已安装，请注册后使用")
+                elif action != "status":
+                    self.status({"detect": "驱动已注册", "register": "驱动已注册", "install": "驱动已安装",
+                                 "uninstall": "驱动已卸载", "unregister": "已取消注册"}[action])
+            except (Error, OSError, httpx2.HTTPError) as error:
+                await self.dialogs.message(title, str(error))
 
     async def permissions(self, device: str) -> None:
         view = await self.view(device)

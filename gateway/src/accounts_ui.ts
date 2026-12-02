@@ -1,7 +1,9 @@
+import {workbenchNav} from './workbench';
 import {escape, type Data} from './types';
+import type {DeviceScopes} from './accounts';
 
 export function accountNavigation(actor:Data):string {
-  return `<nav class="account-navigation" aria-label="管理导航"><div class="account-identity"><strong title="${escape(actor.username)}">${escape(actor.username)}</strong> <code>${escape(actor.id)}</code> <span class="muted">${actor.role==='admin'?'管理员':'普通用户'}</span></div><div class="account-links"><a href="/manage">设备</a><a href="/chat">聊天</a><a href="/manage/profile">我的账号</a>${actor.role==='admin'?'<a href="/manage/accounts">账号管理</a>':''}</div></nav>`;
+  return workbenchNav(escape(actor.previewScope || String(actor.id)),Number(actor.expires_at)||0);
 }
 
 export function loginFields(username='admin',remember=false):string {
@@ -11,11 +13,14 @@ export function loginFields(username='admin',remember=false):string {
 }
 
 export function grantPanel(device:Data,users:Data[],nonce:string):string {
-  const grants:string[]=device.grants || [];
+  const grants=new Map<string,DeviceScopes>((device.grant_scopes as {user:string;scopes:DeviceScopes}[]|undefined)
+    ?.map(({user,scopes})=>[user,scopes]) ?? (device.grants as string[]|undefined)?.map(id=>[id,{chat:true,filesystem:false,terminal:false}]) ?? []);
   const ordinary=users.filter(u=>u.role==='user');
-  const hidden=`<input type="hidden" name="csrf" value="${escape(nonce)}"><input type="hidden" name="id" value="${escape(device.id)}">`;
-  return `<section class="access-panel"><h3>用户授权</h3><div class="grant-list">${ordinary.filter(u=>grants.includes(u.id)).map(u=>`<form method="post" class="grant-row">${hidden}<input type="hidden" name="user_id" value="${escape(u.id)}"><span>${escape(u.username)} <code>${escape(u.id)}</code>${u.enabled?'':' · 已停用'}</span><button name="action" value="revoke" class="text-button danger">撤销授权</button></form>`).join('') || '<p class="field-note">仅管理员管理</p>'}</div>
-    ${ordinary.some(u=>!grants.includes(u.id))?`<form method="post" class="grant-form">${hidden}<label>添加用户<select name="user_id">${ordinary.filter(u=>!grants.includes(u.id)).map(u=>`<option value="${escape(u.id)}">${escape(u.username)} · ${escape(u.id)}${u.enabled?'':' · 已停用'}</option>`).join('')}</select></label><button name="action" value="grant">授权</button></form>`:''}</section>`;
+  const hidden=`<input type="hidden" name="csrf" value="${escape(nonce)}"><input type="hidden" name="id" value="${escape(device.id)}"><input type="hidden" name="scoped_grant" value="1">`;
+  const scopes=(state:DeviceScopes)=>`<fieldset class="device-grant-scopes" aria-label="设备权限"><label><input type="checkbox" name="chat" value="1"${state.chat?' checked':''}>聊天</label><label><input type="checkbox" name="filesystem" value="1"${state.filesystem?' checked':''}>文件</label><label><input type="checkbox" name="terminal" value="1"${state.terminal?' checked':''}>终端／执行</label></fieldset>`;
+  const ungranted=ordinary.filter(u=>!grants.has(u.id));
+  return `<section class="access-panel"><h3>用户授权</h3><p class="field-note">终端以设备上运行 Bridge 的系统用户身份执行命令。</p><div class="grant-list">${ordinary.filter(u=>grants.has(u.id)).map(u=>`<form method="post" class="grant-row">${hidden}<input type="hidden" name="user_id" value="${escape(u.id)}"><span>${escape(u.username)} <code>${escape(u.id)}</code>${u.enabled?'':' · 已停用'}</span>${scopes(grants.get(u.id)!)}<button name="action" value="grant">保存权限</button><button name="action" value="revoke" class="text-button danger">撤销授权</button></form>`).join('') || '<p class="field-note">暂无用户授权。</p>'}</div>
+    ${ungranted.length?`<form method="post" class="grant-form">${hidden}<label>添加用户<select name="user_id">${ungranted.map(u=>`<option value="${escape(u.id)}">${escape(u.username)} · ${escape(u.id)}${u.enabled?'':' · 已停用'}</option>`).join('')}</select></label>${scopes({chat:true,filesystem:false,terminal:false})}<button name="action" value="grant">授权</button></form>`:''}</section>`;
 }
 
 export function accountsPage(actor:Data,users:Data[],nonce:string,result?:Data,error=''):string {
@@ -38,4 +43,5 @@ export function profilePage(actor:Data,nonce:string,error='',saved=false):string
 }
 
 export const accountStyles=`.account-navigation{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:18px 0 28px;padding:12px 0;border-bottom:1px solid var(--line);font-size:13px}.account-navigation>div:last-child{display:flex;gap:18px}.accounts-layout{display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:30px;align-items:start}.account-list>h2{margin:0 0 18px}.account-card{background:white;border:1px solid var(--line);border-radius:15px;padding:24px;margin-bottom:18px}.account-card h3{margin:0}.account-rename,.grant-form{display:flex;gap:10px;align-items:end}.account-rename label,.grant-form label{flex:1;margin:0}.account-password{margin-top:18px}.account-password form{display:flex;gap:10px;align-items:end;margin:14px 0}.account-password label{flex:1;margin:0}.account-actions{display:flex;align-items:center;justify-content:space-between;margin-top:18px}.grant-row{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:10px 0;font-size:12px}.grant-form{font-size:12px}.grant-form select{display:block;width:100%;margin-top:5px;padding:8px;font:inherit;background:white;border:1px solid var(--line);border-radius:8px}.grant-form button{padding:7px 12px}.credential-card textarea{display:block;width:100%;margin:14px 0;padding:12px;border:1px solid #bcd4c5;border-radius:8px;font:inherit;resize:none;background:white}.credential-card #copy-status{margin-left:12px}.auth-card input{margin-bottom:16px}.accounts-layout .pair-card{margin-top:0}.accounts-layout .pair-card label{margin-top:16px}@media(max-width:700px){.accounts-layout{grid-template-columns:1fr}.account-navigation{align-items:start;flex-wrap:wrap}.account-rename,.account-password form{flex-wrap:wrap}}
-.auth-card .remember-login{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}.auth-card .remember-login input[type=checkbox]{width:18px;height:18px;min-height:0;margin:0;padding:0}`;
+.auth-card .remember-login{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}.auth-card .remember-login input[type=checkbox]{width:18px;height:18px;min-height:0;margin:0;padding:0}
+.grant-row,.grant-form{flex-wrap:wrap}.device-grant-scopes{display:flex;align-items:center;gap:12px;border:0;padding:0;margin:0;min-width:0}.device-grant-scopes label{display:inline-flex;align-items:center;gap:6px;min-height:44px;white-space:nowrap;cursor:pointer}.device-grant-scopes input[type=checkbox]{width:18px;height:18px;min-height:0;margin:0;padding:0}`;

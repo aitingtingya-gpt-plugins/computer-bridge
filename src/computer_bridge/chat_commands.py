@@ -48,6 +48,7 @@ COMMANDS = (
     Command("/computers", "", "选择新对话使用的电脑"),
     Command("/workspaces", "", "管理这台电脑的工作区"),
     Command("/permissions", "", "管理这台电脑的完全访问和工具权限"),
+    Command("/cua", "", "查看、查找和管理这台电脑的 CUA 驱动"),
     Command("/theme", "", "选择终端主题"),
     Command("/render", "", "选择增强渲染或原文显示"),
     Command("/login", "", "登录账号，访问账号授权的电脑"),

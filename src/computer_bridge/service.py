@@ -16,6 +16,8 @@ from .access import Access, check_write, reclaim_grants, validate_access
 from .adapters import Registry
 from .common import Error, Json, save, uid
 from .files import LocalFiles
+from .cua import Cua
+from .human_files import HumanFiles
 from .guidance import instructions
 from .modules import Modules
 from .operations import Operations
@@ -47,6 +49,7 @@ class Computer:
         self.modules = Modules(self.settings.get("modules", []))
         self.updates = UpdateControl(self.directory)
         self.draining = False
+        self.human_file_inflight = 0
         self.operation_contexts: dict[str, Json] = {}
         self.access = Access(
             self.settings.get("access", {"full_access": True, "workspaces": [], "revision": 0})
@@ -55,6 +58,10 @@ class Computer:
                                    revision=lambda: self.access.value["revision"],
                                    permission=self.transfer_permission)
         self.transfers.reap()
+        from .human_terminals import HumanTerminals
+        self.terminals = HumanTerminals(self.operations.node_path)
+        self.human_files = HumanFiles(self.directory)
+        self.cua = Cua(self.directory, self.operations.node_path)
         self.access_lock = asyncio.Lock()
         self.power = Power(self.settings.get("lock_mode", {"enabled": True, "revision": 0}))
 
@@ -80,7 +87,7 @@ class Computer:
             "lock_mode": self.power.status(),
             "request_protocol": 1,
             "protocol": {"min": 1, "max": 1},
-            "capabilities": ["request_recovery", "module_registry", "transport_v2", "command_approval_v1", "tool_permissions_v1", "resumable_file_transfer_v1", "chat_auto_transfer_v1"]
+            "capabilities": ["request_recovery", "module_registry", "cua_external_v1", "human_terminal_v1", "transport_v2", "command_approval_v1", "tool_permissions_v1", "resumable_file_transfer_v1", "chat_auto_transfer_v1"]
             + (["updates_v1"] if self.updates.supported() else []),
             "module_versions": self.modules.status(),
             "install_id": os.environ.get("COMPUTER_BRIDGE_INSTALL_ID"),
@@ -111,6 +118,24 @@ class Computer:
         return self.modules.get(name)
 
     async def execute(self, method: str, args: Json, human_confirm: Any = None, *, _tool_approved: bool = False) -> Json:
+        if method == "computer.cua_manage":
+            return await self.cua.manage(args)
+        if method in {"computer.module_tools", "computer.module_call"} and args.get("module") == "cua":
+            async with self.access_lock:
+                await self.request_access(args)
+                self.root(args["session"])
+                if method == "computer.module_call" and not self.access.value["full_access"] and not _tool_approved:
+                    raise Error("cua_access", "桌面操作超出工作区范围，请设置工具逐次确认或启用完整访问")
+                return await self.cua.invoke(args["action"] if method == "computer.module_call" else None,
+                                             args.get("payload", {}))
+        if method == "bridge.human_files":
+            if self.draining and args["action"] not in {"job_cancel", "revoke_jobs", "upload_cancel", "download_cancel", "download_commit"}:
+                raise Error("update_busy", "电脑正在切换版本，请稍后重试")
+            self.human_file_inflight += 1
+            try:
+                return await asyncio.to_thread(self.human_files.call, args)
+            finally:
+                self.human_file_inflight -= 1
         if method == "computer.tool_prepare":
             return self.tool_approvals.prepare(args)
         if method == "computer.tool_decide":
@@ -311,7 +336,12 @@ class Computer:
                 return await asyncio.to_thread(export_chunk, root, args["path"], args["offset"])
             return {"files": [await asyncio.to_thread(export_info, root, p) for p in args["files"]]}
         if method == "computer.modules":
-            return {"modules": self.modules.status()}
+            states = self.modules.status()
+            if self.cua.status()["registered"]:
+                state = await self.cua.manage({"action":"status"})
+                states.append({"id":"cua","version":state["version"],"state":state["state"],
+                               "installed":True,"enabled":state["state"]=="available"})
+            return {"modules": states}
         if method == "computer.module_tools":
             return cast(Json, await self.module(args["module"]).tools(root, args.get("payload", {})))
         if method == "computer.module_call":
@@ -395,8 +425,10 @@ class Computer:
 
     async def close(self) -> None:
         self.tool_approvals.close()
+        await asyncio.to_thread(self.human_files.close)
         await self.requests.close()
         await self.power.close()
         await self.operations.close()
         await self.reclaim_grants()
+        await self.cua.close()
         await self.modules.close()

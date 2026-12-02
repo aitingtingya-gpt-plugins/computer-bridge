@@ -61,6 +61,7 @@ description: Operate an explicitly selected registered computer, or connect a sa
    Keep waiting on an existing operation. Released command outputs cannot be recovered or recreated.
 5. Ordinary computer work requires no Work Tree initialization, research scan or module activation.
    When research is explicitly requested, inspect `computer.modules` and use the research Skill.
+   Only when desktop interaction is needed, request the selected device's registered CUA catalogue with `computer.module_tools(session, module="cua")`. Then use `computer.module_call` with an action and parameters from that catalogue. Do not preload it during ordinary chat or carry actions across devices.
 6. Lock mode defaults on per computer. Query `computer.lock_mode(device_id="c1")`; set `enabled=false`
    to allow normal idle sleep, or true to keep the computer awake while its screen can lock/turn off.
    This is independent of file grants, persists after unlock/restart and never locks, unlocks or wakes

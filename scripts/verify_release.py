@@ -8,6 +8,7 @@ EXPECTED={
  f'computer-bridge-client-{VERSION}.zip',
  f'computer-bridge-server-node-{VERSION}.zip',
  f'computer-bridge-updater-{VERSION}.zip',
+ f'computer-bridge-web-static-{VERSION}.zip',
  f'computer-bridge-cloudflare-base-{VERSION}.mjs',
  f'computer-bridge-cloudflare-work-tree-{VERSION}.mjs',
  f'computer-bridge-work-tree-server-{VERSION}.mjs',

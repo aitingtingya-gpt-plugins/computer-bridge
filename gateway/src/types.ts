@@ -1,3 +1,5 @@
+import {workbenchBoot,workbenchCss} from './workbench';
+import {workbenchAppHead} from './workbench_app';
 export interface Env {
   HUB: DurableObjectNamespace;
   OAUTH_KV: KVNamespace;
@@ -24,6 +26,11 @@ export function page(title: string, body: string, headers?: HeadersInit, css = "
   h.set("Referrer-Policy", "no-referrer");
   const heading = `<h1>${escape(title)}</h1>`;
   const navigationEnd = pageClass.split(' ').includes('management-page') ? body.indexOf('</nav>') : -1;
+  if(navigationEnd>=0 && body.trimStart().startsWith('<nav class="wb-nav"')){
+    h.set('X-Frame-Options','SAMEORIGIN');
+    h.set('Content-Security-Policy',"frame-ancestors 'self'; object-src 'none'; base-uri 'self'");
+    return new Response(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">${workbenchAppHead}<title>${escape(title)}</title><style>${css}${workbenchCss}</style>${workbenchBoot}</head><body class="${escape(pageClass)}">${body.slice(0,navigationEnd+6)}<main class="wb-panel" aria-label="${escape(title)}"><script>bridgeWorkbenchInit()</script>${body.slice(navigationEnd+6)}</main></body></html>`,{headers:h});
+  }
   const content = navigationEnd < 0 ? heading + body : body.slice(0, navigationEnd + 6) + heading + body.slice(navigationEnd + 6);
-  return new Response(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>${escape(title)}</title><style>${css}</style></head><body class="${escape(pageClass)}"><header class="topbar"><a class="brand" href="/manage"><span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 16V9a3 3 0 0 1 3-3h3m4 0h3a3 3 0 0 1 3 3v7M8 13l4 4 4-4M12 4v13"/></svg></span>Computer Bridge</a></header><main>${content}</main></body></html>`, {headers: h});
+  return new Response(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">${pageClass==='workbench-entry'?workbenchAppHead:''}<title>${escape(title)}</title><style>${css}</style></head><body class="${escape(pageClass)}"><header class="topbar"><a class="brand" href="/manage"><span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 16V9a3 3 0 0 1 3-3h3m4 0h3a3 3 0 0 1 3 3v7M8 13l4 4 4-4M12 4v13"/></svg></span>Computer Bridge</a></header><main>${content}</main></body></html>`, {headers: h});
 }

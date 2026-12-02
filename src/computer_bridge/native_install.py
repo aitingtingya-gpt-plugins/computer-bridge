@@ -82,6 +82,7 @@ def install(config: Path) -> Json:
         env={**os.environ, "PATH": str(executable.parent) + os.pathsep + os.environ.get("PATH", "")},
         check=True,
     )
+    subprocess.run([str(executable), str(runtime / "verify-terminal.cjs")], cwd=runtime, check=True, timeout=25)
     import json
 
     settings = json.loads(config.read_text(encoding="utf-8"))

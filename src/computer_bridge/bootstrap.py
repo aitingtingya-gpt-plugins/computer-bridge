@@ -5,14 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
 
 from .common import Error, Json, home, save
-from .module_dependencies import pin
+from .module_dependencies import download_module_wheel, persist_module_wheels, pin
 from .network import http_client
 from .update_artifacts import download
 
@@ -42,8 +41,9 @@ async def main_async(args: argparse.Namespace) -> None:
             for artifact in response.json()["artifacts"]:
                 if artifact["module"] not in missing:
                     continue
-                wheel = args.release / artifact["file"]
-                await download(settings, artifact, wheel)
+                wheel = await download_module_wheel(
+                    home(), artifact, lambda item, file: download(settings, item, file),
+                )
                 modules[artifact["module"]] = {
                     "wheel": str(wheel),
                     "version": artifact["version"],
@@ -51,20 +51,18 @@ async def main_async(args: argparse.Namespace) -> None:
                 }
     for item in wheels:
         source = Path(item).expanduser().resolve()
-        target = args.release / source.name
-        shutil.copyfile(source, target)
-        subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", str(target)], check=True)
-        with zipfile.ZipFile(target) as archive:
+        with zipfile.ZipFile(source) as archive:
             metadata = next(name for name in archive.namelist() if name.endswith("/bridge-module.json"))
             definition = json.loads(archive.read(metadata))
             modules[definition["id"]] = {
-                "wheel": str(target),
+                "wheel": str(source),
                 "version": definition["version"],
                 "dependencies": definition["dependencies"],
             }
     absent = set(settings.get("modules", [])) - set(modules)
     if absent:
         raise Error("bootstrap_modules", "缺少已启用模块的安装包：" + ", ".join(sorted(absent)))
+    modules = persist_module_wheels(home(), modules)
     dependencies = {name for module in modules.values() for name in module.get("dependencies", [])}
     for name in dependencies:
         if name not in sources and Path(args.old_python).exists():

@@ -36,6 +36,8 @@ const plugin={name:'pinned-dsh-source',setup(b) {
     loader:'ts',resolveDir:here}));
   b.onResolve({filter:/^\.\/third_party\/dsh-tools\//},args=>({path:join(source,args.path.slice('./third_party/dsh-tools/'.length))}));
   b.onResolve({filter:/^@deepseek-ai\/dsh-/},args=>{
+    const terminalInputs={'@deepseek-ai/dsh-util-values':'util/values/src/index.ts','@deepseek-ai/dsh-deque':'util/deque/src/index.ts','@deepseek-ai/dsh-typert-protocol':'typert/protocol/src/remote-error.ts'};
+    if(args.path in terminalInputs && args.importer.includes('third_party/dsh-terminal/'))return {path:join(here,'third_party/dsh-terminal/packages',terminalInputs[args.path])};
     const parts=args.path.split('/');const name=parts.slice(0,2).join('/');const sub=parts.slice(2).join('/');
     if(name==='@deepseek-ai/dsh-tools' && !sub && !commandBuild)return {path:join(source,'packages/core/tools/src/schema.ts')};
     if(name==='@deepseek-ai/dsh-llm' && args.importer.endsWith('batch.ts'))return {path:join(source,'packages/llm/llm/src/message.ts')};
@@ -52,6 +54,7 @@ const plugin={name:'pinned-dsh-source',setup(b) {
   });
 }};
 const entries={
+  'terminal-runtime.mjs':join(here,'terminal-runtime.ts'),
   'command-runtime.mjs':join(here,'command-runtime.ts'),
   'files-runtime.mjs':join(here,'files-runtime.ts'),
   'media-runtime.mjs':join(here,'media-runtime.ts'),

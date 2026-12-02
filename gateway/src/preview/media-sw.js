@@ -1,0 +1,6 @@
+self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(u.origin!==location.origin||!u.pathname.startsWith('/preview/v1/stream/'))return;
+ e.respondWith((async()=>{const client=await self.clients.get(e.clientId),size=Number(u.searchParams.get('size')),token=u.pathname.split('/').pop();if(!client||!size)return new Response(null,{status:404});
+ const r=/^bytes=(\d+)-(\d*)$/.exec(e.request.headers.get('Range')||''),a=r?+r[1]:0,b=Math.min(size,r?.[2]?Number(r[2])+1:a+2*1024*1024);if(a>=b)return new Response(null,{status:416,headers:{'Content-Range':'bytes */'+size}});
+ const ch=new MessageChannel(), bytes=await new Promise((resolve,reject)=>{const t=setTimeout(()=>{ch.port1.close();reject(Error('timeout'));},45000);ch.port1.onmessage=m=>{clearTimeout(t);ch.port1.close();m.data.error?reject(Error('range')):resolve(m.data.bytes);};
+ client.postMessage({type:'range',token,a,b},[ch.port2]);});return new Response(bytes,{status:206,headers:{'Content-Type':u.searchParams.get('mime'),'Accept-Ranges':'bytes','Content-Length':String(b-a),'Content-Range':`bytes ${a}-${b-1}/${size}`,'Cache-Control':'no-store'}});})());});

@@ -1,3 +1,5 @@
+import {HumanTerminals} from './human_terminals';
+import {humanFileAction} from './human_files';
 import {CommandApprovals,type ApprovalOrigin} from './approvals';
 import {ServerModules} from "./modules";
 import {Updates} from "./updates";
@@ -36,6 +38,9 @@ export class ComputerHubCore {
   readonly chats:ChatService;
   private scheduler:HubScheduler;
   readonly fileTransfers:FileTransferHttp;
+  readonly terminals:HumanTerminals;
+  recheckTerminals(account?:string,device?:string){return this.terminals.recheck(account,device);}
+
 
   constructor(private ctx: HubContext, private env: ServiceEnv) {
     this.scheduler=new HubScheduler(ctx.storage);
@@ -54,9 +59,15 @@ export class ComputerHubCore {
     this.requests=new RequestRecords(ctx.storage,this.refs);
     this.guidance = new Guidance(ctx.storage);
     this.accounts = new Accounts(ctx.storage, env.BRIDGE_SECRET, ctx.equal);
+    this.terminals=new HumanTerminals(ctx,async(account,epoch,device,file)=>{
+      const actor=await this.identity(account,epoch);
+      await this.accounts.assertTerminalAccess(actor,device);
+      if(file)await this.accounts.assertAccess(actor,device,'filesystem');
+      if(!await ctx.storage.get('device:'+device))throw Error('设备不存在');
+    },id=>this.refs.raw(id),id=>this.transport.socket(id),t=>this.scheduler.schedule('human-terminal',t),()=>this.draining);
     this.fileTransfers=new FileTransferHttp(ctx.storage,env.BRIDGE_SECRET,env.PUBLIC_URL,
       grant=>this.authorizeFileTransfer(grant),
-      (grant,action,args,signal)=>this.rpc(grant.device,'computer.transfer',{
+      (grant,action,args,signal)=>this.rpc(grant.device,grant.human?'bridge.human_files':'computer.transfer',{
         ...args,session:grant.session,transfer_id:grant.transfer_id,action,_tool_revision:grant.revision,
         ...(grant.auto_tool_grant?{_auto_tool_grant:transferModeKey(grant.auto_tool_grant)}:{}),
       },false,signal,undefined,undefined,grant.auto_tool_grant?()=>this.authorizeFileTransfer(grant):undefined));
@@ -120,6 +131,7 @@ export class ComputerHubCore {
     if(identity.scope==='list'){
       const device=principal.kind==='device'?principal.device:identity.device_scope;
       if(device)await authorizeIdentity(this.accounts,this.ctx.storage,principal,device);
+      else if(principal.kind==='account')await this.accounts.assertChatEntry(principal.actor);
       socket.serializeAttachment({kind:'chat',scope:'list',principal,...(principal.kind==='account'?{account:principal.actor.id}:{}),
         device_id:device,expires_at:identity.expires_at});
       this.ctx.acceptWebSocket(socket,['chat-live','chat-list-live']);
@@ -207,6 +219,12 @@ export class ComputerHubCore {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if(this.draining && (url.pathname.startsWith('/manage/files/data/')||url.pathname.startsWith('/transfers/')))return json({error:'服务正在切换，请稍后继续传输'},503);
+    if(url.pathname.startsWith('/manage/files/data/')){
+      const id=request.headers.get('x-computer-bridge-account'),epoch=request.headers.get('x-computer-bridge-epoch');
+      if(!id||!epoch)return json({error:'login_required'},401);
+      return this.fileTransfers.fetch(request,{id,epoch:Number(epoch)});
+    }
     if(url.pathname.startsWith('/transfers/'))return this.fileTransfers.fetch(request);
     if(url.pathname.startsWith('/chat/uploads/'))return this.chatUpload(request);
     if (url.pathname.startsWith("/internal/")) {
@@ -316,6 +334,22 @@ export class ComputerHubCore {
   /** Human chat routes return approval decisions, never another model's operation handles or output. */
   private async humanChat(action:string,args:Data,identity:ChatIdentity|Actor):Promise<Data> {
     const principal=await this.currentChatIdentity(identity);
+    if(action==='cua'){
+      if(principal.kind==='account')this.adminOnly(principal.actor);
+      const device=await this.chatDevice(principal,args.device_id);
+      const settings=await this.ctx.storage.get<Data>('device:'+device.raw);
+      if(!this.transport.socket(device.raw))throw new Error('这台电脑当前离线');
+      if(!settings?.capabilities?.includes('cua_external_v1'))throw new Error('请先更新这台电脑的 Bridge 客户端');
+      if(!['status','detect','register','unregister','install','uninstall'].includes(args.cua_action))
+        throw new Error('未知的 CUA 管理操作');
+      const params:Data={action:args.cua_action};
+      if(params.action==='register'){
+        if(typeof args.path!=='string'||!args.path.trim())throw new Error('请选择目标电脑上的驱动路径');
+        params.path=args.path;
+      }
+      const timeout=['install','uninstall'].includes(params.action)?600_000:30_000;
+      return this.rpc(device.raw,'computer.cua_manage',params,false,AbortSignal.timeout(timeout),undefined,Date.now()+timeout);
+    }
     if(action==='unread')return this.chats.unread(args,principal);
     if(action==='read')return this.chats.markRead(args,principal);
     if(action==='device-access' || action==='device-access-save'){
@@ -439,6 +473,7 @@ export class ComputerHubCore {
       if(action==='chat-credential-download')return this.chats.download(args.chat_id,args.attachment_id,bound.actor,this.chatDownloadRequest(value));
       if(value.action==='unread'&&bound.scope!=='account')return json(await this.chats.unread(args,bound.actor,bound.raw_device));
       if(bound.scope!=='account' && (value.action==='list'||value.action==='create'))args.device_id=bound.device_id;
+      if(bound.scope!=='account' && value.action==='cua')throw Object.assign(new Error('请使用账号身份或本机身份管理 CUA'),{code:'device_forbidden'});
       if(bound.scope!=='account' && ['device-access','device-access-save'].includes(value.action)){
         args.device_id=bound.device_id;
       }
@@ -454,11 +489,46 @@ export class ComputerHubCore {
       return json(await this.humanChat(value.action,args,bound.actor));
     }
     // These routes are invoked only by the private deployment binding / local updater.
-    if(action==='busy') return json({busy:this.transport.active,version:VERSION,modules:await this.modules.list()});
+    if(action==='busy') return json({busy:this.transport.active+this.fileTransfers.activeCount,version:VERSION,modules:await this.modules.list()});
     if(action==='drain') return json({ready:this.drain(),version:VERSION,modules:await this.modules.list()});
     if(action==='resume') {this.draining=false;return json({ready:true});}
     const actor=await this.accounts.authenticate(value.actor || {});
     if(!actor) throw Object.assign(new Error('请重新登录'),{code:'account_unavailable'});
+    if(action==='human-terminal-logout'){await this.terminals.recheck(actor.id,undefined,value.login);return json({closed:true});}
+    if(action==='chat-list-access'){await this.accounts.assertChatEntry(actor);return json({allowed:true});}
+    if(action==='human-file-devices'){
+      const allowed=await this.accounts.authorizedDeviceScopes(actor);
+      const records=await this.ctx.storage.list<Data>({prefix:'device:'});
+      const computers=await Promise.all([...records.values()].filter(d=>!allowed||allowed.get(d.id)?.filesystem||allowed.get(d.id)?.terminal)
+        .sort((a,b)=>a.registered_at-b.registered_at||a.id.localeCompare(b.id))
+        .map(async d=>({id:await this.refs.assign('c',d.id),name:d.display_name??d.name,system:d.system,online:!!this.transport.socket(d.id),
+          filesystem:!allowed||allowed.get(d.id)?.filesystem===true,terminal:!allowed||allowed.get(d.id)?.terminal===true,
+          revision:await this.ctx.storage.get<number>('fs-epoch:'+actor.id+':'+d.id)??0})));
+      return json({computers});
+    }
+    if(action==='human-files'){
+      if(this.draining)return json({error:'服务正在切换，请稍后继续操作'},503);
+      const device=await this.refs.raw(value.device);
+      const authorize=()=>this.accounts.assertAccess(actor,device,'filesystem');
+      await authorize();
+      const revision=await this.ctx.storage.get<number>('fs-epoch:'+actor.id+':'+device)??0;
+      if(['bookmarks','bookmark_add','bookmark_remove'].includes(value.action)){
+        const paths=await this.ctx.storage.transaction(async tx=>{
+          await this.accounts.assertAccessIn(tx,actor,device,'filesystem');
+          const key='file-bookmarks:'+actor.id+':'+device,items=await tx.get<string[]>(key)??[];
+          if(value.action==='bookmarks')return items;
+          if(typeof value.path!=='string'||!value.path||value.path.length>4096)throw Object.assign(new Error('目录无效'),{code:'invalid_path'});
+          const next=items.filter(path=>path!==value.path);
+          if(value.action==='bookmark_add'){if(next.length>=200)throw Object.assign(new Error('收藏夹最多保存 200 个目录'),{code:'bookmark_limit'});next.push(value.path);}
+          await tx.put(key,next);return next;
+        });
+        return json({paths});
+      }
+      if(value.action!=='open'&&!this.transport.socket(device))throw Object.assign(new Error('这台电脑已离线'),{code:'device_offline'});
+      if(['find','copy_items','move_items'].includes(value.action))await this.ctx.storage.put('human-file-worker:'+actor.id+':'+device,true);
+      return humanFileAction(device,value,actor,revision,this.fileTransfers,(id,method,args,signal)=>
+        this.rpc(id,method,args,false,signal,undefined,Date.now()+120_000,authorize),authorize);
+    }
     if(action==='chat-link-details')return json(await this.chats.linkDetails(value.code,actor));
     if(action==='chat-link-approve')return json(await this.chats.approveLink(value.code,actor));
     if(action==='chat-link-deny')return json(await this.chats.denyLink(value.code,actor));
@@ -466,7 +536,7 @@ export class ComputerHubCore {
     if(action.startsWith('chat-'))return json(await this.humanChat(action.slice(5),value,actor));
     if(action==='accounts-profile') {
       const updated=await this.accounts.update(actor.id,{username:value.username,password:value.password});
-      if(updated.epoch!==actor.epoch) {this.closeChatSockets(actor.id);await this.approvals.revoke(actor.id);await this.chats.revoke(actor.id);}
+      if(updated.epoch!==actor.epoch) {await this.stopHumanFileJobs(actor.id);await this.recheckTerminals(actor.id);this.closeChatSockets(actor.id);await this.approvals.revoke(actor.id);await this.chats.revoke(actor.id);}
       return json({actor:updated});
     }
     if(['accounts-list','accounts-create','accounts-update','accounts-delete','accounts-grant','accounts-revoke'].includes(action)) {
@@ -476,18 +546,36 @@ export class ComputerHubCore {
       if(action==='accounts-update') {
         const previous=(await this.accounts.list()).find(u=>u.id===value.id);
         const updated=await this.accounts.update(value.id,{username:value.username,enabled:value.enabled,password:value.password});
-        if(updated.epoch!==previous?.epoch) {this.closeChatSockets(value.id);await this.approvals.revoke(value.id);await this.chats.revoke(value.id);}
+        if(updated.epoch!==previous?.epoch) {await this.stopHumanFileJobs(value.id);await this.recheckTerminals(value.id);this.closeChatSockets(value.id);await this.approvals.revoke(value.id);await this.chats.revoke(value.id);}
         return json({user:updated});
       }
       if(action==='accounts-delete') {
-        await this.accounts.delete(value.id);this.closeChatSockets(value.id);await this.approvals.revoke(value.id);await this.chats.revoke(value.id);return json({deleted:true});
+        await this.accounts.delete(value.id);await this.stopHumanFileJobs(value.id);await this.recheckTerminals(value.id);this.closeChatSockets(value.id);await this.approvals.revoke(value.id);await this.chats.revoke(value.id);return json({deleted:true});
       }
       const device=await this.refs.raw(value.id);
-      if(action==='accounts-grant') await this.accounts.grant(value.user_id,device);
-      else {await this.accounts.revoke(value.user_id,device);this.closeChatSockets(value.user_id,device);await this.approvals.revoke(value.user_id,device);await this.chats.revoke(value.user_id,device);}
+      if(action==='accounts-grant'&&value.scopes===undefined)await this.accounts.grant(value.user_id,device);
+      else {
+        const wanted=action==='accounts-revoke'?{chat:false,filesystem:false,terminal:false}:value.scopes;
+        if(typeof wanted?.chat!=='boolean'||typeof wanted.filesystem!=='boolean'||(wanted.terminal!==undefined&&typeof wanted.terminal!=='boolean'))
+          throw Object.assign(new Error('请选择有效的设备授权'),{code:'invalid_device_scopes'});
+        const {previous,scopes}=await this.accounts.setScopes(value.user_id,device,{chat:wanted.chat,filesystem:wanted.filesystem,terminal:wanted.terminal===true});
+        if(previous.filesystem&&!scopes.filesystem)await this.stopHumanFileJobs(value.user_id,device);
+        if(previous.chat&&!scopes.chat){
+          this.closeChatSockets(value.user_id,device);
+          await this.approvals.revoke(value.user_id,device);await this.chats.revoke(value.user_id,device);
+        }else if(!scopes.chat&&(scopes.filesystem||scopes.terminal)&&!previous.filesystem&&!previous.terminal){
+          const user=await this.accounts.require(value.user_id).catch(error=>{if((error as Data).code!=='account_unavailable')throw error;});
+          if(user)try{await this.accounts.assertChatEntry(user);}
+          catch(error){
+            if((error as Data).code!=='device_forbidden')throw error;
+            this.closeChatSockets(user.id);await this.chats.revoke(user.id,device);
+          }
+        }
+      }
+      await this.recheckTerminals(value.user_id,device);
       return json({saved:true});
     }
-    if(action==='list') return json(await this.list(actor));
+    if(action==='list') return json(await this.list(actor,true));
     if(action==='connections') return json(await this.connections(actor,value.device_id,value.force===true));
     if(action==='approve') return json(await this.approve(value.code,actor));
     if(action==='command-approval') {
@@ -495,16 +583,16 @@ export class ComputerHubCore {
       this.requireHostApproval(await this.approvals.record(value.id));
       if(value.decision) {
         const outcome=await this.approvals.decide(value.id,value.decision,undefined,undefined,
-          async(_tx,record)=>this.requireHostApproval(record));
+          async(tx,record)=>{await this.accounts.assertAccessIn(tx,actor,record.device);this.requireHostApproval(record);});
         return json(await this.project(outcome.result,outcome.record.projection,actor));
       }
       return json(await this.approvals.details(value.id));
     }
     if(['remove','rename','lock-mode','access'].includes(action)) {
-      const device=await this.refs.raw(value.id);await this.accounts.assertAccess(actor,device);
+      const device=await this.refs.raw(value.id);await this.accounts.assertAccess(actor,device,action==='remove'?'any':'chat');
       if(action==='remove') {
         if(actor.role==='admin') return json(await this.remove(value.id));
-        await this.accounts.revoke(actor.id,device);this.closeChatSockets(actor.id,device);await this.approvals.revoke(actor.id,device);await this.chats.revoke(actor.id,device);return json({removed:true});
+        await this.accounts.revoke(actor.id,device);await this.stopHumanFileJobs(actor.id,device);await this.recheckTerminals(actor.id,device);this.closeChatSockets(actor.id,device);await this.approvals.revoke(actor.id,device);await this.chats.revoke(actor.id,device);return json({removed:true});
       }
       if(action==='rename') return json(await this.rename(value.id,value.name));
       if(action==='lock-mode') return json(await this.lockMode(value.id,value.enabled));
@@ -558,7 +646,7 @@ export class ComputerHubCore {
   }
 
   drain():boolean {
-    if(this.transport.active) return false;
+    if(this.transport.active||this.fileTransfers.activeCount) return false;
     this.draining=true;return true;
   }
 
@@ -593,19 +681,24 @@ export class ComputerHubCore {
     return {registered: true, device_id: await this.refs.assign("c", result.device_id), name: result.name};
   }
 
-  async list(actor:Actor): Promise<Data> {
+  async list(actor:Actor,human=false): Promise<Data> {
     const records = await this.ctx.storage.list<Data>({prefix: "device:"});
-    const allowed=await this.accounts.devices(actor);
-    const ordered=[...records.values()].filter(d=>!allowed || allowed.has(d.id)).sort((a,b)=>a.registered_at-b.registered_at || a.id.localeCompare(b.id));
-    const computers=await Promise.all(ordered.map(async d=>({
-        ...(actor.role==='admin'?{grants:await this.accounts.grants(d.id)}:{}),
-        ...await this.connectionStatus(d.id),name: d.display_name ?? d.name,
-        system: d.system, version:d.version, modules: d.modules || [],
+    const allowed=await this.accounts.authorizedDeviceScopes(actor);
+    const ordered=[...records.values()].filter(d=>!allowed || allowed.get(d.id)?.chat || human&&(allowed.get(d.id)?.filesystem||allowed.get(d.id)?.terminal))
+      .sort((a,b)=>a.registered_at-b.registered_at || a.id.localeCompare(b.id));
+    const computers=await Promise.all(ordered.map(async d=>{
+      const scopes=allowed?.get(d.id)??{chat:true,filesystem:true,terminal:true};
+      const common={...await this.connectionStatus(d.id),name:d.display_name??d.name,system:d.system,...(human?{scopes}:{})};
+      if(!scopes.chat)return common;
+      const grant_scopes=actor.role==='admin'?await this.accounts.deviceGrants(d.id):undefined;
+      return {...common,...(grant_scopes?{grants:grant_scopes.map(grant=>grant.user),...(human?{grant_scopes}:{})}:{}),
+        version:d.version, modules: d.modules || [],
         protocol:d.protocol || {min:1,max:1},capabilities:d.capabilities || [],module_versions:d.module_versions || [],
         access:d.access || {full_access:true,workspaces:[],revision:0},
         ...(Object.values(d.access?.tool_permissions??{}).includes('deny')
           ?{available_tools:permissionTools.filter(tool=>toolPermission(d.access,tool)!=='deny')}:{}),
-        access_applied:d.access_applied ?? 0,access_error:d.access_error || '',lock_mode:this.powerView(d)})));
+        access_applied:d.access_applied ?? 0,access_error:d.access_error || '',lock_mode:this.powerView(d)};
+    }));
     return {computers};
   }
 
@@ -619,9 +712,9 @@ export class ComputerHubCore {
   }
 
   async connections(actor:Actor,id?:string,force=false):Promise<Data> {
-    if(id) {const device=await this.refs.raw(id);await this.accounts.assertAccess(actor,device);return {computers:[await this.connectionStatus(device,force)]};}
+    if(id) {const device=await this.refs.raw(id);await this.accounts.assertAccess(actor,device,'any');return {computers:[await this.connectionStatus(device,force)]};}
     const records=await this.ctx.storage.list<Data>({prefix:'device:'});
-    const allowed=await this.accounts.devices(actor);
+    const allowed=await this.accounts.authorizedDeviceScopes(actor);
     return {computers:await Promise.all([...records.keys()].map(key=>key.slice(7)).filter(id=>!allowed || allowed.has(id)).map(id=>this.connectionStatus(id)))};
   }
 
@@ -782,6 +875,7 @@ export class ComputerHubCore {
 
   async remove(id: string): Promise<Data> {
     id = await this.refs.raw(id);
+    await this.terminals.removeDevice(id);
     this.closeChatSockets(undefined,id);
     for (const ws of this.ctx.getWebSockets(id)) ws.close(1000, "Device removed by operator");
     for(const user of await this.accounts.grants(id)) await this.accounts.revoke(user,id);
@@ -856,6 +950,13 @@ export class ComputerHubCore {
 
   private async authorizeFileTransfer(grant:FileTransferGrant):Promise<void>{
     const actor=await this.identity(grant.account,grant.epoch);
+    if(grant.human){
+      if(grant.human.session_expires<=Date.now())throw Object.assign(new Error('登录已过期'),{code:'transfer_unauthorized'});
+      await this.accounts.assertAccess(actor,grant.device,'filesystem');
+      if(grant.revision!==(await this.ctx.storage.get<number>('fs-epoch:'+actor.id+':'+grant.device)??0))
+        throw Object.assign(new Error('文件授权已更新'),{code:'approval_invalidated'});
+      return;
+    }
     await this.accounts.assertAccess(actor,grant.device);
     await this.accessUpdates.get(grant.device);
     const settings=await this.ctx.storage.get<Data>('device:'+grant.device);
@@ -1023,7 +1124,7 @@ export class ComputerHubCore {
       for (const field of ["operation", "research_session"]) {
         if (args[field]) args[field] = await this.refs.raw(args[field], scope);
       }
-      if (method === "computer.module_call" || method === "computer.module_tools") {
+      if ((method === "computer.module_call" || method === "computer.module_tools") && args.module!=="cua") {
         args.payload = await this.refs.input(args.payload || {}, scope);
       }
       if (method === "computer.files" && args.payload?.file_ref) {
@@ -1191,7 +1292,7 @@ export class ComputerHubCore {
     await this.checkApproval(id,actor);
     if(decision!==undefined) {
       const outcome=await this.approvals.decide(id,decision,caller,undefined,
-        async(_tx,record)=>this.requireHostApproval(record));
+        async(tx,record)=>{await this.accounts.assertAccessIn(tx,actor,record.device);this.requireHostApproval(record);});
       return this.project(outcome.result,outcome.record.projection,actor);
     }
     const record=await this.approvals.record(id,caller);
@@ -1230,6 +1331,7 @@ export class ComputerHubCore {
       ...(Object.values(result.tool_permissions??{}).includes('deny')
         ?{available_tools:permissionTools.filter(tool=>toolPermission(result,tool)!=='deny')}:{}),
     });
+    if(args.module==='cua' && (method==='computer.module_tools'||method==='computer.module_call'))return result;
     if(method==='computer.modules') return decorate({...result,server_modules:await this.modules.list()});
     if(method==='computer.skills' || method==='computer.agents') {
       if(args.operation==='list') return decorate(await definitionList(this.refs,method,result,scope));
@@ -1292,6 +1394,22 @@ export class ComputerHubCore {
     return method==='computer.image' ? projected : decorate(projected);
   }
 
+  /** Stop device-local jobs on lost human authorization; idle devices need no broadcast. */
+  private async stopHumanFileJobs(account:string,device?:string):Promise<void>{
+    const prefix='human-file-worker:'+account+':';
+    const keys=device?[prefix+device]:[...(await this.ctx.storage.list({prefix})).keys()];
+    await Promise.all(keys.map(async key=>{
+      if(device&&!await this.ctx.storage.get(key))return;
+      const id=key.slice(prefix.length);
+      if(this.transport.socket(id)){
+        const signal=AbortSignal.timeout(5_000);
+        try{await this.rpc(id,'bridge.human_files',{action:'revoke_jobs',session:'human-files:'+account},false,signal);}
+        catch{ /* Disconnected work cannot renew its device-side lease. */ }
+      }
+      await this.ctx.storage.delete(key);
+    }));
+  }
+
   async rpc(device:string,method:string,params:Data,confirmed:boolean,signal:AbortSignal,receipt?:Data,
     deadline?:number,beforeSend?:()=>Promise<void>):Promise<any> {
     return this.transport.rpc(device,method,params,confirmed,signal,receipt,deadline,beforeSend);
@@ -1301,6 +1419,7 @@ export class ComputerHubCore {
   }
 
   async webSocketMessage(ws: DeviceSocket, message: string | ArrayBuffer): Promise<void> {
+    if((ws.deserializeAttachment() as Data)?.kind==='terminal')return this.terminals.message(ws,message);
     if(typeof message!=='string'&&message.byteLength>MAX_DEVICE_WIRE_BYTES){this.transport.invalidate(ws,'wire_message_too_large');return;}
     if((ws.deserializeAttachment() as Data)?.kind==='chat') {
       ws.close(1008,'Chat notifications are receive-only');return;
@@ -1318,6 +1437,7 @@ export class ComputerHubCore {
       });
       if(status) void this.syncPower(device,new AbortController().signal);
       this.transport.ready(ws,info);
+      if(info.capabilities?.includes('human_terminal_v1'))await this.terminals.reconnect(device);
       void this.approvals.flush(device);
       if(info.capabilities?.includes('updates_v1')) void this.updates.connected(device);
       if(record?.access) {
@@ -1329,6 +1449,8 @@ export class ComputerHubCore {
           .catch(async error=>{const latest=await this.ctx.storage.get<Data>('device:'+device);
             if(latest) await this.ctx.storage.put('device:'+device,{...latest,access_error:error.message});});
       }
+    } else if (value.type==='terminal_event'){
+      if(this.transport.socket(device)===ws)this.terminals.event(device,value);
     } else if (value.type === 'update_status') {
       await this.updates.report(device,value.jobs);
     } else if (value.type === "power_status") {
@@ -1340,15 +1462,19 @@ export class ComputerHubCore {
   }
 
   async webSocketClose(ws: DeviceSocket, code: number, reason: string): Promise<void> {
-    if((ws.deserializeAttachment() as Data)?.kind==='chat')return;
+    const state=ws.deserializeAttachment() as Data;
+    if(state?.kind==='terminal'){this.terminals.detached(ws);return;}
+    if(state?.kind==='chat')return;
+    if(state?.device_id&&!this.transport.socket(state.device_id))this.terminals.disconnected(state.device_id);
     this.latency.clear(ws);
     this.transport.close(ws);
   }
   async webSocketError(ws: DeviceSocket): Promise<void> {await this.webSocketClose(ws, 1011, "Device transport error");}
 
   async alarm(): Promise<void> {
-    await this.scheduler.fired();
+    const due=await this.scheduler.fired();
     await this.expireChatSockets();
+    if(due.has('human-terminal'))await this.terminals.recheck();
     await this.chats.alarm();
     await this.approvals.expire();
     await this.fileTransfers.cleanup();

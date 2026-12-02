@@ -28,6 +28,10 @@ export class ServerModules {
       state:module.api!==1 || !satisfies(VERSION,module.core,{includePrerelease:true})?'incompatible':disabled.includes(module.id)?'disabled':'available'}));
   }
   async require(name:string):Promise<GatewayModule> {
+    // The server-side CUA adapter contains no driver or desktop actions. The target
+    // computer validates its local registration on every catalogue read and call.
+    if(name==='cua')return {id:'cua',version:VERSION,api:1,core:'*',kinds:{},identityFields:[],
+      ownsFile:()=>false,confirmation:()=>undefined};
     const status=(await this.list()).find(m=>m.id===name);
     if(!status || status.state!=='available') throw Object.assign(new Error('中转端模块尚未安装、启用或版本不兼容：'+name),{code:'server_module_unavailable'});
     return installedModules.find(m=>m.id===name)!;

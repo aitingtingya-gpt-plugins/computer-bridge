@@ -20,10 +20,11 @@ import secrets
 import stat
 import threading
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Callable
+from typing import Never
 
 from .common import Error, Json
 
@@ -48,7 +49,7 @@ _HASH = re.compile(r"[a-f0-9]{64}\Z")
 _TERMINAL = {"completed", "cancelled", "expired", "revoked"}
 
 
-def _fail(code: str, message: str) -> None:
+def _fail(code: str, message: str) -> Never:
     raise Error(code, message)
 
 
@@ -298,7 +299,10 @@ class Transfers:
 
     def validate_receipt(self, result: Json):
         """A cached body is not permission to read after revocation."""
-        value = self._record(result.get("transfer_id"))
+        identity = result.get("transfer_id")
+        if not isinstance(identity, str):
+            _fail("transfer_missing", "Unknown transfer")
+        value = self._record(identity)
         self._check(value, cancel=False)
 
     @staticmethod
@@ -336,6 +340,24 @@ class Transfers:
         active = [r for r in records if r["state"] not in _TERMINAL]
         if len(active) >= self.max_transfers or sum(r["size"] for r in active if r["kind"] == "upload") + size > self.max_temp_bytes:
             _fail("transfer_limit", "Transfer quota exceeded; cancel unused transfers")
+
+    def pending(self) -> bool:
+        """An idle network connection is not proof that a paused transfer has ended."""
+        with self.lock:
+            for entry in self.entries.values():
+                if not entry.lock.acquire(blocking=False):
+                    return True
+                entry.lock.release()
+            for path in self.directory.glob("*.json"):
+                try:
+                    value = json.loads(path.read_bytes())
+                except FileNotFoundError:  # A completed receipt was reaped.
+                    continue
+                except (ValueError, OSError):
+                    return True
+                if value["state"] not in _TERMINAL and value["expires_at"] > self.clock():
+                    return True
+        return False
 
     def reap(self):
         """Clean only our verified staging inode, including after revoked access.
@@ -642,6 +664,17 @@ class Transfers:
                 self._touch(value)
             return {"transfer_id": transfer_id, "offset": offset, "data_base64": base64.b64encode(data).decode("ascii"),
                     "size": value["size"], "etag": value["etag"]}
+
+    def download_commit(self, session: str, transfer_id: str) -> Json:
+        """The authenticated recipient has verified all bytes; only close its receipt."""
+        with self._locked(transfer_id, io=False):
+            value = self._load(session, transfer_id, "download")
+            if value["state"] == "active":
+                value.update(state="completed", offset=value["size"])
+                self._touch(value)
+            elif value["state"] != "completed":
+                _fail("transfer_changed", "Download is not active")
+            return self._status(value)
 
     def download_cancel(self, session: str, transfer_id: str) -> Json:
         return self._cancel(session, transfer_id, "download")

@@ -46,7 +46,7 @@ export const connectionPresentationScript=`<script>
 /** Refresh only connection text. No card replacement, form writes or background-page polling. */
 export const connectionsScript=connectionPresentationScript+`<script>
 (()=>{
-  let timer=null,request=null,stopped=false;const manual=new Map();
+  let timer=null,request=null,stopped=false,last=Date.now();const manual=new Map();
   const render=window.bridgeConnection.render;
   function unavailable(text){
     document.querySelectorAll('[data-connection]').forEach(node=>{
@@ -67,7 +67,7 @@ export const connectionsScript=connectionPresentationScript+`<script>
     finally{manual.delete(id);button.disabled=false;button.textContent='测速';}
   }));
   async function update(){
-    if(stopped||document.hidden||request)return;
+    if(stopped||document.hidden||window.bridgeWorkbenchActive===false||request)return;last=Date.now();
     const active=new AbortController();request=active;
     try{
       const reply=await fetch('/manage/connections',{signal:active.signal,cache:'no-store'});
@@ -91,10 +91,10 @@ export const connectionsScript=connectionPresentationScript+`<script>
     }finally{if(request===active)request=null;}
   }
   function pause(){for(const active of manual.values())active.abort();clearInterval(timer);timer=null;if(request){request.abort();request=null;}}
-  function start(){if(stopped||document.hidden)return;update();timer=setInterval(update,5000);}
+  function start(){pause();if(stopped||document.hidden||window.bridgeWorkbenchActive===false)return;timer=setTimeout(async function tick(){await update();if(!stopped&&!document.hidden&&window.bridgeWorkbenchActive!==false)timer=setTimeout(tick,60000);},Math.max(0,60000-(Date.now()-last)));}
   function stop(){stopped=true;pause();}
   document.addEventListener('visibilitychange',()=>{pause();if(!document.hidden)start();});
-  window.addEventListener('pagehide',stop);
+  window.addEventListener('workbench:activate',start);window.addEventListener('workbench:deactivate',pause);window.addEventListener('pagehide',stop);
   window.addEventListener('pageshow',event=>{if(event.persisted){stopped=false;start();}});
   start();
 })();

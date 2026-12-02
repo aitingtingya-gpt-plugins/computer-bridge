@@ -125,8 +125,12 @@ class UpdateControl:
                         len(computer.requests.tasks)
                         + sum(op.state == "running" for op in computer.operations.entries.values())
                         + computer.modules.busy()
+                        + computer.terminals.busy()
+                        + computer.human_files.jobs.busy()
+                        + computer.human_file_inflight
                     )
-                    if not busy and not computer.access_lock.locked():
+                    if (not busy and not computer.access_lock.locked()
+                            and not computer.transfers.pending() and not computer.human_files.transfers.pending()):
                         computer.draining = True
                         path.with_suffix(".ready").touch()
                 if path.with_suffix(".go").exists():

@@ -2,11 +2,11 @@ import {compare,valid,satisfies} from 'semver';
 import type {Store} from './runtime';
 import type {Data} from './types';
 
-export const VERSION='0.2.7-alpha';
+export const VERSION='0.2.7-beta';
 export const DEFAULT_REPOSITORY='aitingtingya-gpt-plugins/computer-bridge';
 export interface Artifact {
   id:string;
-  target:'client'|'server-node'|'server-cloudflare'|'module-client'|'module-server'|'updater';
+  target:'client'|'server-node'|'server-cloudflare'|'server-static'|'module-client'|'module-server'|'updater';
   version:string;
   file:string;
   sha256:string;

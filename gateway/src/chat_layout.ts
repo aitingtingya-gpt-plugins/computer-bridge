@@ -24,6 +24,7 @@ export const chatLayoutStyles=String.raw`
 .chat-message{width:fit-content;max-width:94%}.chat-message-body{line-height:1.7}
 .chat-compose{height:var(--compose-height);flex:0 0 var(--compose-height);min-height:0;padding:8px 20px 12px;display:flex;flex-direction:column;gap:8px}
 .chat-compose textarea{width:100%;flex:1;min-height:30px;height:0;resize:none;padding:4px 0;border:0;background:transparent;outline:none;color:var(--ink);font:inherit;font-size:14px;line-height:1.7}
+.chat-compose .chat-compose-measure{position:absolute;top:0;left:0;flex:none;min-height:0;visibility:hidden;pointer-events:none;overflow:hidden}
 .chat-compose-actions{display:grid;grid-template-columns:minmax(0,1fr) auto;flex-shrink:0;align-items:center;gap:4px 8px}.chat-compose-tools{display:flex;align-items:center;gap:4px;min-width:0;flex-shrink:0;overflow-x:auto;scrollbar-width:thin;white-space:nowrap}.chat-compose-actions button{white-space:nowrap}
 .chat-mode-button{display:inline-flex;align-items:center;gap:4px;flex:none;min-height:29px;min-width:29px;padding:4px 7px;font-size:12px;color:var(--muted);background:transparent;border:1px solid transparent;border-radius:8px}
 .chat-mode-button[hidden]{display:none}.chat-mode-button:hover{color:var(--accent);background:var(--soft,#eff5f1);border-color:var(--line)}.chat-mode-button svg{width:16px;height:16px;flex:none}#chat-interaction{border-color:var(--line)}#chat-interaction[data-mode=plan]{color:#335887;background:#edf3fb;border-color:#d7e3f3}#chat-interaction[data-mode=auto]{color:#844807;background:#fff0dc;border-color:#efdaba}
@@ -50,7 +51,10 @@ export const chatLayoutStyles=String.raw`
  .chat-icon-button{width:44px;height:44px} .chat-messages{padding:12px 10px}.chat-message{max-width:100%}.chat-compose{padding:6px 10px 8px;gap:6px}.chat-compose textarea{line-height:1.5}
  .chat-compose-tools{gap:2px}.chat-compose-tools .chat-mode-button{display:inline-flex;justify-content:center;min-height:40px;min-width:38px;padding:4px 5px}.chat-compose-tools .chat-mode-button[hidden]{display:none}.chat-compose-actions #chat-send{min-height:40px;min-width:54px;padding-inline:7px}.chat-message-action{min-height:44px;min-width:44px}.chat-maintenance-status summary{min-height:28px;min-width:0}
  .chat-attachments{max-height:var(--chat-attachment-height,64px)}
- .chat-resize-compose{height:12px}.chat-resize-compose::after{top:4px}.chat-sidebar-heading label{font-size:14px}.chat-resume button,.chat-list-heading button{min-height:44px}
+ .chat-resize-compose{height:1px;z-index:1;border:0;background:var(--line)}
+ .chat-resize-compose::after{display:none}.chat-resize-compose::before{content:'';position:absolute;inset:-6px 0}
+ .chat-resize-compose:is(:hover,:focus-visible,[data-dragging]){background:var(--accent)}
+ .chat-sidebar-heading label{font-size:14px}.chat-resume button,.chat-list-heading button{min-height:44px}
  .chat-sidebar-backdrop{min-width:0;min-height:0}
 }
 `;
@@ -58,6 +62,8 @@ export const chatLayoutStyles=String.raw`
 export const chatLayoutScript=String.raw`<script>
 (()=>{
  const $=id=>document.getElementById(id),layout=document.querySelector('.chat-layout'),sidebar=$('chat-sidebar'),messages=$('chat-messages'),composer=$('chat-compose'),thread=document.querySelector('.chat-thread');
+ const editor=$('chat-text'),measure=document.createElement('textarea');
+ measure.className='chat-compose-measure';measure.tabIndex=-1;measure.setAttribute('aria-hidden','true');composer.append(measure);
  const composerRows=['chat-compose-tools','chat-quote-preview','chat-goal-state','chat-compose-actions'].map($);
  const open=$('chat-sidebar-open'),close=$('chat-sidebar-close'),backdrop=$('chat-sidebar-backdrop'),sideHandle=$('chat-sidebar-resize'),composeHandle=$('chat-compose-resize');
  const initial=JSON.parse($('chat-initial').textContent),key='computer-bridge:chat-layout:'+initial.account_id;
@@ -80,14 +86,14 @@ export const chatLayoutScript=String.raw`<script>
   reading={...anchor,top:messages.scrollTop};
  }
  // Browser image decode, font layout and expandable approvals can resize earlier rows after insertion.
- const contentObserver=new ResizeObserver(()=>{if(!restoring && !stopped && reading && Math.abs(reading.top-messages.scrollTop)<1)restore(reading);});
+ const contentObserver=new ResizeObserver(()=>{if(window.bridgeWorkbenchActive!==false && !restoring && !stopped && reading && Math.abs(reading.top-messages.scrollTop)<1)restore(reading);});
  function watch(node){contentObserver.observe(node);}
  function capture(){if(reading?.generation===window.bridgeChatView.generation() && Math.abs(reading.top-messages.scrollTop)<1){restore(reading);return reading;}return remember();}
- window.bridgeChatLayout={capture,restore,isCompact:()=>narrow.matches,watch,unwatch:()=>contentObserver.disconnect()};
+ window.bridgeChatLayout={capture,restore,isCompact:()=>narrow.matches,resizeComposer:schedule,watch,unwatch:()=>contentObserver.disconnect()};
  function attr(node,name,value){value=String(value);if(node.getAttribute(name)!==value)node.setAttribute(name,value);}
  function style(name,value){if(layout.style.getPropertyValue(name)!==value)layout.style.setProperty(name,value);}
  function apply(){
-  applyFrame=0;if(stopped)return;const anchor=reading&&Math.abs(reading.top-messages.scrollTop)>1?remember():reading;restoring=true;
+  applyFrame=0;if(stopped||window.bridgeWorkbenchActive===false)return;const anchor=!reading||reading.generation!==window.bridgeChatView.generation()||Math.abs(reading.top-messages.scrollTop)>1?remember():reading;restoring=true;
   if(narrow.matches&&viewport&&Math.abs(viewport.scale-1)>=.01){restoring=false;return;}
   // Read current geometry before updating the two resizable panes.
   const compact=narrow.matches,editable=document.activeElement?.matches('input,textarea,[contenteditable=true]');
@@ -101,13 +107,20 @@ export const chatLayoutScript=String.raw`<script>
   const gap=parseFloat(computed.gap),minHeight=Math.ceil(parseFloat(computed.paddingTop)+parseFloat(computed.paddingBottom)+30+
     rows.reduce((height,node)=>height+node.offsetHeight+gap,0)+(hasAttachments?Math.min(attached.scrollHeight,attachmentHeight)+gap:0));
   const readingRoom=compact?Math.min(96,Math.max(24,thread.clientHeight-fixed-minHeight)):120;
-  const maxHeight=Math.max(minHeight,Math.min(thread.clientHeight*.6,thread.clientHeight-fixed-readingRoom)),height=clamp(compact?prefs.mobileHeight:prefs.height,minHeight,maxHeight);
+  const presetHeight=compact?defaults.mobileHeight:defaults.height;
+  const maxHeight=Math.max(minHeight,Math.min(presetHeight*2,thread.clientHeight*.6,thread.clientHeight-fixed-readingRoom));
+  const measureWidth=editor.clientWidth+'px';if(measure.style.width!==measureWidth)measure.style.width=measureWidth;
+  if(measure.value!==editor.value)measure.value=editor.value;
+  const autoHeight=minHeight+Math.max(0,measure.scrollHeight-30);
+  const height=clamp(Math.max(compact?prefs.mobileHeight:prefs.height,autoHeight),minHeight,maxHeight);
   if(!viewport||Math.abs(viewport.scale-1)<.01){for(const [name,value] of [['--chat-visible-height',compact?visibleHeight+'px':''],['--chat-visible-top',compact?(viewport?.offsetTop || 0)+'px':'']])if(document.body.style.getPropertyValue(name)!==value)document.body.style.setProperty(name,value);}
   attr(document.body,'data-keyboard',!!keyboard);
   style('--chat-attachment-height',attachmentHeight+'px');
   style('--sidebar-width',width+'px');style('--compose-height',height+'px');attr(layout,'data-collapsed',prefs.collapsed);attr(layout,'data-drawer',drawer&&narrow.matches);
   const inert=narrow.matches?!drawer:prefs.collapsed;if(sidebar.inert!==inert)sidebar.inert=inert;attr(sidebar,'aria-hidden',inert);backdrop.hidden=!narrow.matches||!drawer;attr(open,'aria-expanded',!inert);
   for(const [handle,value,min,max] of [[sideHandle,width,200,maxWidth],[composeHandle,height,minHeight,maxHeight]]){attr(handle,'aria-valuenow',Math.round(value));attr(handle,'aria-valuemin',min);attr(handle,'aria-valuemax',Math.round(max));}
+  // Apply the reading anchor now, before a live message can observe the resized pane.
+  restore(anchor);
   const layoutTop=messages.scrollTop;cancelAnimationFrame(restoreFrame);restoreFrame=requestAnimationFrame(()=>{restoreFrame=0;if(anchor&&Math.abs(messages.scrollTop-layoutTop)<1)restore(anchor);else remember();restoring=false;});
  }
  function schedule(){if(!stopped&&!applyFrame)applyFrame=requestAnimationFrame(apply);}
@@ -135,8 +148,9 @@ export const chatLayoutScript=String.raw`<script>
  narrow.addEventListener('change',()=>{drawer=false;schedule();});
  window.addEventListener('bridge-chat-opened',()=>{if(narrow.matches&&drawer)toggle(false);});
  viewport?.addEventListener('resize',schedule);viewport?.addEventListener('scroll',schedule);
- window.addEventListener('resize',schedule);document.addEventListener('focusin',schedule);document.addEventListener('focusout',schedule);
- const observed=[layout,$('chat-attachments'),...composerRows];
+ window.addEventListener('workbench:activate',schedule);window.addEventListener('resize',schedule);document.addEventListener('focusin',schedule);document.addEventListener('focusout',schedule);
+ editor.addEventListener('input',schedule);
+ const observed=[layout,editor,$('chat-attachments'),...composerRows];
  const observer=new ResizeObserver(schedule);for(const node of observed)observer.observe(node);
  window.addEventListener('pagehide',()=>{stopped=true;observer.disconnect();contentObserver.disconnect();cancelAnimationFrame(applyFrame);cancelAnimationFrame(restoreFrame);cancelAnimationFrame(scrollFrame);applyFrame=restoreFrame=scrollFrame=0;});
  window.addEventListener('pageshow',event=>{if(event.persisted){stopped=false;for(const node of window.bridgeChatView.nodes())watch(node);for(const node of observed)observer.observe(node);schedule();}});

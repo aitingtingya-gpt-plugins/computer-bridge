@@ -1,0 +1,29 @@
+{
+  "repository": "https://github.com/deepseek-ai/deepseek-harness",
+  "commit": "b830ec950faba0a46dda564be3e2d854afed94f1",
+  "release": "dsh-v0.2.1-rc.5",
+  "license": "MIT",
+  "files": {
+    "packages/attachment/attachment/src/error.ts": "ee24eb3fd7538212e7c95b4a4167ad28637df58b2f70549661630ae71eca2517",
+    "packages/computer-use/computer-use/src/brand.ts": "eda1c763c3443dbcc6490a7cdc65b740faac370e452194572c2a09f47fd5906b",
+    "packages/computer-use/computer-use/src/index.ts": "cdab7238f2f9c9bce4a0bf1e458e1f5bf42346bd3f18d3f1cc276a9e3de0b1eb",
+    "packages/core/scope/src/index.ts": "074b8f0c3fa2e240effd0a7e65c54be7c14debc1e53bb712334ce20d15affe4a",
+    "packages/core/scope/src/store.ts": "e2f6c98e271cbae483393ccd1e5212a255def165a8a591d308efbd827af67278",
+    "packages/core/tools/src/json-schema.ts": "13deffdfd34539e23706b0fde235991da45b2f07c5c18dbbf3ca734c1da0c788",
+    "packages/experimental/computer-use-cua-driver-mcp/src/index.ts": "ea02b511f7711de93ee0163b666f7f0e860801de844d783f37cbc3f3030cd2f3",
+    "packages/llm/llm/src/error.ts": "cd8657420bb84060ee45b1e72fa668df26b090532afd8afd2a96da983a74f792",
+    "packages/mcp/mcp-client/src/connection.ts": "827303c343936818914ccfae6b5d5eafc7e55bb9a1e100c831c8c40df44306af",
+    "packages/mcp/mcp-client/src/index.ts": "f279bd88743ca73b0d9834915d1bb31e455e21c87f4990808cfd55b273db4d1c",
+    "packages/mcp/mcp-client/src/server-context.ts": "02ca9fe759891788572385a00f0cc7b6e92d6e98e103c1d00dd99ccec0d6319a",
+    "packages/mcp/mcp-client/src/tools.ts": "59203150bda479a990afcdaf60483a35a836887926892e1074e02d0294c01af9",
+    "packages/mcp/mcp-client/src/transport.ts": "6f3fca685af3d5654c476e95db24e1245dc1fa021a0bd7f477ce4ad997e1c8f6",
+    "packages/subprocess/subprocess/src/index.ts": "19e3fde571d0cd1f76e95696477a7d38677529aaf51b07c429965f2e4330065f",
+    "packages/subprocess/subprocess/src/types.ts": "e65166444ff791994a7198a86ac4a821e8329120bd551f342913623c87e5a715",
+    "packages/util/http-proxy/src/install.ts": "acf606d8cdbee7364c3c55dbae025e3fa1c2a4d81b708d071e57562546894427",
+    "packages/util/http-proxy/src/policy.ts": "4827eabf9fac440298fa38e1bdc4189bafa9a7d98852a25848d62b03ecc6aacf",
+    "packages/util/timeout/src/index.ts": "cadc1aea5b85854f59ca68cee8b7d08c4ebdd378d1c8e081e0031423c262e6b1",
+    "packages/util/values/src/index.ts": "b550a5db58f714197e49c3a5bfb4c241f33b859c95f772957a50d89c3b917fd8",
+    "packages/util/values/src/partial-json.ts": "d06228f26e0c670dc18615082b5be283f72a1562220c977c3c5d54edc0b5971e",
+    "LICENSE": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be"
+  }
+}

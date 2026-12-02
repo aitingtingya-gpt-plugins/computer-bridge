@@ -5,7 +5,7 @@ import json
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / 'src/computer_bridge/native'
-for manifest, folder in [('UPSTREAM.json', 'dsh'), ('DSH_TOOLS.json', 'dsh-tools')]:
+for manifest, folder in [('UPSTREAM.json', 'dsh'), ('DSH_TOOLS.json', 'dsh-tools'), ('DSH_CUA.json', 'dsh-cua'), ('DSH_TERMINAL.json', 'dsh-terminal')]:
     value = json.loads((NATIVE / manifest).read_text(encoding='utf-8'))
     for path, digest in value['files'].items():
         data = (NATIVE / 'third_party' / folder / path).read_bytes()

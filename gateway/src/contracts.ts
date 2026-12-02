@@ -78,7 +78,7 @@ export const toolSpecs = [
   ['computer.stop','Stop only this existing command on its original computer. Use wait for its settled result, then release.',z.object(operation)],
   ['computer.release','Delete this completed operation and its local result files; its file IDs can no longer be read. Stop a running command first.',z.object(operation)],
   ['computer.modules','List optional modules and their installed/enabled state. Does not activate modules.',z.object(session)],
-  ['computer.module_tools','Read an enabled module action catalogue. Use only parameters returned by the selected module.',z.object({...session,module:z.string().describe('Module ID from computer.modules.'),payload:payload.optional().describe('Module-specific catalogue parameters from its instructions.')})],
+  ['computer.module_tools','Read an enabled module action catalogue for this device. For desktop use, request module=cua on demand to see its actions; ordinary chats need no catalogue. Use only the returned parameters.',z.object({...session,module:z.string().describe('Module ID from computer.modules.'),payload:payload.optional().describe('Module-specific catalogue parameters from its instructions.')})],
   ['computer.module_call','Call a discovered optional module action. Use module_tools for its exact payload. Ordinary files and commands do not activate Work Tree.',z.object({...session,module:z.string().describe('Enabled module ID.'),action:z.string().describe('Action name from computer.module_tools.'),payload:payload.optional().describe('The chosen action parameters; IDs and permissions follow the module catalogue.')})],
 ] as const;
 

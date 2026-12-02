@@ -39,6 +39,13 @@ export class ComputerHub extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if(url.pathname==='/manage/terminal/live'){
+      if(this.core.draining)return json({error:'服务正在切换'},503);
+      const identity=JSON.parse(decodeURIComponent(request.headers.get('x-computer-bridge-terminal')!));
+      const pair=new WebSocketPair();
+      try{await this.core.terminals.accept(pair[1],identity);}catch(error){return json({error:(error as Error).message},403);}
+      return new Response(null,{status:101,webSocket:pair[0]});
+    }
     if(url.pathname==='/chat/live') {
       const identity=JSON.parse(request.headers.get('x-computer-bridge-chat')!);
       const pair=new WebSocketPair();

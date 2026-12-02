@@ -1,8 +1,9 @@
 import {escape, type Data} from "./types";
 import {accessPanel, accessStyles, workspaceFeedbackStyles, workspaceStatus} from './access_ui';
 import {connectionBadge,connectionsScript,connectionStyles} from './connections_ui';
-import {updatesPanel,deviceUpdates,updatesScript,updateStyles} from './updates_ui';
+import {deviceUpdates,updatesScript,updateStyles} from './updates_ui';
 import {accountNavigation,grantPanel} from './accounts_ui';
+import {cuaPanel,cuaScript,cuaStyles} from './cua_ui';
 
 const monitor = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 21h8m-4-5v5"/></svg>';
 const laptop = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="5" y="3" width="14" height="13" rx="2"/><path d="m5 16-3 4h20l-3-4M9 20h6"/></svg>';
@@ -31,33 +32,35 @@ export function devicesPage(computers: Data[], nonce: string, code: string, noti
     <div class="device-top"><span class="device-icon">${d.system === "Windows" ? monitor : laptop}</span>
       ${connectionBadge(d)}</div>
     <h2 class="device-name">${escape(d.name)}</h2><div class="device-meta"><code>${escape(d.id)}</code><span>${escape(d.system === "Darwin" ? "macOS" : d.system || "电脑")}</span></div>
-    <a class="chat-device-link" href="/chat?device=${encodeURIComponent(d.id)}" onclick="event.stopPropagation()">打开聊天 ↗</a>
-    ${d.access.workspaces.some((w:Data)=>workspaceStatus(w))?'<div class="field-note">工作区有待核实或异常路径</div>':''}
-    </summary><div class="device-body"><div class="modules">${d.modules?.length ? d.modules.map((m: string) => `<span class="module-tag">${escape(m === "work-tree" ? "Work Tree" : m)}</span>`).join("") : '<span>文件与终端</span>'}</div>
+    ${d.scopes?.chat!==false?`<a class="chat-device-link" aria-label="打开该设备的聊天" title="打开聊天" href="/chat?device=${encodeURIComponent(d.id)}" onclick="event.stopPropagation()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M4 5h16v12H9l-5 4z"/><path d="M7 9h10m-10 4h6"/></svg>聊天</a>`:''}
+    ${(d.scopes?.filesystem||d.scopes?.terminal)?`<a class="chat-device-link" href="/manage/files?device=${encodeURIComponent(d.id)}" onclick="event.stopPropagation()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M3 6h7l2 2h9v12H3z"/></svg>远控</a>`:''}
+    ${d.access?.workspaces.some((w:Data)=>workspaceStatus(w))?'<div class="field-note">工作区有待核实或异常路径</div>':''}
+    </summary>${d.scopes?.chat!==false?`<div class="device-body"><div class="modules">${d.modules?.length ? d.modules.map((m: string) => `<span class="module-tag">${escape(m === "work-tree" ? "Work Tree" : m)}</span>`).join("") : '<span>文件与终端</span>'}</div>
     <div class="device-actions"><details class="rename"><summary>修改名称</summary><form method="post" class="rename-form">
       <input type="hidden" name="csrf" value="${nonce}"><input type="hidden" name="id" value="${escape(d.id)}">
       <label for="name-${d.id}">显示名称</label><input id="name-${d.id}" name="name" value="${escape(d.name)}" autocomplete="off">
 <button name="action" value="rename">保存名称</button></form></details>
       <form method="post"><input type="hidden" name="csrf" value="${nonce}"><input type="hidden" name="id" value="${escape(d.id)}">
       <button class="text-button danger" name="action" value="remove">${administrator?"注销设备":"从我的列表移除"}</button></form></div>
-    ${administrator?grantPanel(d,view.users || [],nonce):''}${deviceUpdates(d,available)}${lockModePanel(d,nonce)}${accessPanel(d,nonce,view)}</div></details>`).join("");
+    ${administrator?grantPanel(d,view.users || [],nonce)+cuaPanel(d,nonce):''}${deviceUpdates(d,available)}${lockModePanel(d,nonce)}${accessPanel(d,nonce,view)}</div>`:''}</details>`).join("");
   return `
     ${accountNavigation(view.actor)}
     ${error && !computers.some(d=>d.id===view.device) ? `<p class="notice error" role="alert">${escape(error)}</p>` : ''}
     ${notices[notice] ? `<div class="notice" role="status">${notices[notice]}</div>` : ""}
-    ${updatesPanel(updateView,nonce)}
+
+    <div class="fleet-toolbar"><div><span class="fleet-active-dot"></span><span data-online-count>${online} 台在线</span><span class="fleet-divider">/</span><span>${computers.length} 台设备</span></div><button type="button" id="pair-open" aria-haspopup="dialog" class="fleet-add"><b aria-hidden="true">＋</b> 添加电脑</button></div>
     <div class="dashboard"><section class="devices-section" aria-labelledby="devices-title">
-      <div class="section-heading"><h2 id="devices-title">已注册设备 <span class="count">${computers.length}</span></h2><span class="muted" data-online-count>${online} 台在线</span></div>
+      <h2 id="devices-title" class="wb-sr">已注册设备</h2>
       <div class="device-grid">${cards || `<div class="empty-state">${monitor}<h3>连接第一台电脑</h3><p>在电脑上运行注册命令，再填写配对码。</p></div>`}</div></section>
-      <aside class="pair-card"><h2>添加电脑</h2>
+    </div><dialog id="device-pair-dialog" class="fleet-pair"><div class="fleet-heading"><h2>添加电脑</h2><button type="button" aria-label="关闭" id="pair-close">×</button></div>
       <form method="post"><input type="hidden" name="csrf" value="${nonce}"><label for="pair-code">配对码</label>
       <input id="pair-code" class="pair-code" name="code" required value="${escape(code)}" placeholder="例如 A1B2C3D4" autocomplete="off" spellcheck="false">
       <button class="full-width" name="action" value="approve">注册这台电脑 <span aria-hidden="true">→</span></button></form>
-</aside></div>
-    <footer class="page-footer"><form method="post"><input type="hidden" name="csrf" value="${nonce}"><button class="text-button" name="action" value="logout">退出管理</button></form></footer>${connectionsScript}${updatesScript}`;
+</dialog><script>(()=>{const d=document.getElementById('device-pair-dialog');document.getElementById('pair-open').onclick=()=>d.showModal();document.getElementById('pair-close').onclick=()=>d.close();if(document.getElementById('pair-code').value)d.showModal();})();</script>
+    <aside class="device-update-tools" data-updates data-csrf="${escape(nonce)}"><button type="button" data-update-selected>更新所选电脑</button><span data-update-message role="status"></span><div data-update-jobs></div></aside>${connectionsScript}${updatesScript}${administrator?cuaScript:''}`;
 }
 
-export const styles = accessStyles + workspaceFeedbackStyles + updateStyles + connectionStyles + `
+export const styles = accessStyles + workspaceFeedbackStyles + updateStyles + connectionStyles + cuaStyles + `
 .connection-controls{display:flex;align-items:center;gap:7px;flex-wrap:wrap}.measure-connection{border:1px solid #a6c4ba;background:white;color:#286c59;padding:3px 9px;font-size:12px}.measure-connection:disabled{opacity:.65;cursor:wait}.status.degraded{background:#fff2da;color:#92600c}.notice.warning{background:#fff2da;color:#80570e}:root{color-scheme:light;--bg:#f5f6f8;--card:#fff;--ink:#1d2639;--muted:#758096;--line:#e6e9ef;--accent:#286c59;--hover:#205847;--soft:#eaf4ef}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
 a{color:var(--accent);text-decoration:none}button,input{font:inherit}button,summary{cursor:pointer}button{border:1px solid transparent;border-radius:9px;background:var(--accent);color:white;padding:10px 17px;font-weight:600;transition:background .15s}button:hover{background:var(--hover)}button:focus-visible,summary:focus-visible,a:focus-visible{outline:3px solid #a5cabb;outline-offset:3px}button[value=deny]{background:#eef0f4;color:var(--ink);margin-left:8px}

@@ -1,3 +1,6 @@
+import {updatesPanel,updatesScript} from './updates_ui';
+import {accountNavigation} from './accounts_ui';
+import {filesPage} from "./files_web";
 import OAuthProvider, {type OAuthHelpers} from "@cloudflare/workers-oauth-provider";
 import {escape, hash, json, opaque, page as renderPage, type Data} from "./types";
 import {devicesPage, styles, cardStyles} from "./ui";
@@ -8,6 +11,7 @@ import {installedModules} from './modules';
 import {chatPage,chatBindingPage,chatStyles} from './chat_ui';
 import {markdownAsset} from './chat_assets';
 import {mobileStyles} from './mobile_ui';
+import {workbenchAppAsset} from './workbench_app';
 
 type AuthEnv = ApplicationEnv & {OAUTH_PROVIDER: OAuthHelpers};
 const page = (title: string, body: string, headers?: HeadersInit, pageClass = '') => renderPage(title, body, headers, styles+cardStyles+accountStyles+chatStyles+mobileStyles,pageClass);
@@ -36,7 +40,7 @@ async function identity(request: Request, env: ApplicationEnv): Promise<Data | n
   if(value.expires_at<=Date.now()) return null;
   const response=await control(env,'accounts-auth',value.id?{id:value.id,epoch:value.epoch}:{legacy:true});
   const {actor}=await response.json<Data>();
-  return actor?{...actor,nonce:value.nonce,expires_at:value.expires_at}:null;
+  return actor?{...actor,nonce:value.nonce,previewScope:await hash(value.id+':'+value.epoch+':'+value.nonce),expires_at:value.expires_at}:null;
 }
 async function sessionCookie(env: ApplicationEnv,actor:Data,remember:boolean): Promise<string> {
   const seconds=remember?rememberedSessionSeconds:3600;
@@ -48,8 +52,8 @@ async function login(form: FormData, env: ApplicationEnv): Promise<Data|null> {
     password:String(form.get('password') || form.get('key') || '')});
   return (await response.json<Data>()).actor || null;
 }
-function loginPage(title:string,form:FormData|null,extra=''):Response {
-  return page(title,`<section class="auth-card">${form?'<div class="notice error" role="alert">用户名或密码不正确。</div>':''}<form method="post">${loginFields(String(form?.get('username') || 'admin'),rememberLogin(form))}${extra}<button class="full-width">登录 <span aria-hidden="true">→</span></button></form></section>`);
+function loginPage(title:string,form:FormData|null,extra='',workbench=false):Response {
+  return page(title,`<section class="auth-card">${form?'<div class="notice error" role="alert">用户名或密码不正确。</div>':''}<form method="post">${loginFields(String(form?.get('username') || 'admin'),rememberLogin(form))}${extra}<button class="full-width">登录 <span aria-hidden="true">→</span></button></form></section>`,undefined,workbench?'workbench-entry':'');
 }
 
 async function management(request: Request, env: ApplicationEnv): Promise<Response> {
@@ -60,7 +64,7 @@ async function management(request: Request, env: ApplicationEnv): Promise<Respon
     const logged=form && await login(form,env);
     if(logged) return new Response(null,{status:303,headers:{Location:'/manage?code='+encodeURIComponent(String(form!.get('code') || '')),
       'Set-Cookie':await sessionCookie(env,logged,rememberLogin(form)),'Cache-Control':'no-store'}});
-    return loginPage('设备管理',form,`<input type="hidden" name="code" value="${escape(url.searchParams.get('code') || '')}">${url.searchParams.get('notice')==='password_changed'?'<p class="notice">密码已更新，请重新登录。</p>':''}`);
+    return loginPage('设备管理',form,`<input type="hidden" name="code" value="${escape(url.searchParams.get('code') || '')}">${url.searchParams.get('notice')==='password_changed'?'<p class="notice">密码已更新，请重新登录。</p>':''}`,true);
   }
   let error = "", errorStatus=400;
   const view:Data={device:url.searchParams.get('device') || '',actor};
@@ -73,7 +77,10 @@ async function management(request: Request, env: ApplicationEnv): Promise<Respon
       additional:String(form.get('additional') || '').split(/\r?\n/).map(p=>p.trim()).filter(Boolean)};
     let response:Response|undefined;
     const action=String(form.get('action') || '');
-    if(action==='logout') return new Response(null,{status:303,headers:{Location:'/manage','Set-Cookie':expiredCookie}});
+    if(action==='logout'){
+      await control(env,'human-terminal-logout',{login:actor.previewScope},actor);
+      return new Response(null,{status:303,headers:{Location:'/manage','Set-Cookie':expiredCookie}});
+    }
     if(action==='password') {
       response=await control(env,'accounts-profile',{password:String(form.get('password') || '')},actor);
       if(response.ok) return new Response(null,{status:303,headers:{Location:'/manage?notice=password_changed','Set-Cookie':expiredCookie}});
@@ -82,7 +89,8 @@ async function management(request: Request, env: ApplicationEnv): Promise<Respon
     else if(action==='rename') response=await control(env,'rename',{id:String(form.get('id')),name:String(form.get('name') || '')},actor);
     else if(action==='grant' || action==='revoke') {
       if(actor.role!=='admin') return json({error:'admin_required'},403);
-      response=await control(env,'accounts-'+action,{id:String(form.get('id')),user_id:String(form.get('user_id'))},actor);
+      response=await control(env,'accounts-'+action,{id:String(form.get('id')),user_id:String(form.get('user_id')),
+        ...(form.get('scoped_grant')==='1'?{scopes:{chat:form.get('chat')==='1',filesystem:form.get('filesystem')==='1',terminal:form.get('terminal')==='1'}}:{})},actor);
     } else if(action==='lock_mode') response=await control(env,'lock-mode',{id:String(form.get('id')),enabled:form.get('enabled')==='on'},actor);
     else if(['access','workspace_save','workspace_remove'].includes(action)) {
       response=await control(env,'access',{action,id:String(form.get('id')),full_access:form.get('full_access')==='on',
@@ -101,10 +109,9 @@ async function management(request: Request, env: ApplicationEnv): Promise<Respon
       env.PUBLIC_URL + '/manage?notice=' + encodeURIComponent(view.notice || action)+'&device='+encodeURIComponent(view.device),303);
   }
   view.error=error;
-  view.updates=await (await control(env,'update-view',{},actor)).json<Data>();
   if(actor.role==='admin') view.users=(await (await control(env,'accounts-list',{},actor)).json<Data>()).users;
   const list = await (await control(env, "list",{},actor)).json<Data>();
-  const response = page("设备管理", devicesPage(list.computers, actor.nonce,
+  const response = page("设备", devicesPage(list.computers, actor.nonce,
     url.searchParams.get("code") || "", url.searchParams.get("notice") || "", error,view),undefined,'management-page');
   return error ? new Response(response.body, {status:errorStatus, headers: response.headers}) : response;
 }
@@ -129,9 +136,8 @@ async function accountManagement(request:Request,env:ApplicationEnv):Promise<Res
     const value=await response.json<Data>();
     if(response.ok) result=value;else error=value.error;
   }
-  const {users}=await (await control(env,'accounts-list',{},actor)).json<Data>();
-  const response=page('账号管理',accountsPage(actor,users,actor.nonce,result,error),undefined,'management-page');
-  return error?new Response(response.body,{status:400,headers:response.headers}):response;
+  return settingsPage(env,actor,'accounts',result,error);
+
 }
 
 async function profile(request:Request,env:ApplicationEnv):Promise<Response> {
@@ -149,10 +155,23 @@ async function profile(request:Request,env:ApplicationEnv):Promise<Response> {
     else if(password) return new Response(null,{status:303,headers:{Location:'/manage?notice=password_changed','Set-Cookie':expiredCookie}});
     else {actor={...actor,...(value.user || value.actor)};saved=true;}
   }
-  const response=page('我的账号',profilePage(actor,actor.nonce,error,saved),undefined,'management-page');
-  return error?new Response(response.body,{status:400,headers:response.headers}):response;
+  return settingsPage(env,actor,'profile',undefined,error,saved);
+
 }
 
+async function settingsPage(env:ApplicationEnv,actor:Data,focus='profile',result?:Data,error='',saved=false):Promise<Response>{
+  const admin=actor.role==='admin';
+  const [people,update]=await Promise.all([admin?control(env,'accounts-list',{},actor).then(r=>r.json<Data>()):null,
+    admin?control(env,'update-view',{},actor).then(r=>r.json<Data>()):null]);
+  const section=(id:string,title:string,inner:string)=>`<details class="wb-group" id="${id}" ${focus===id?'open':''}><summary>${title}</summary><div>${inner}</div></details>`;
+  const form=(html:string,target:string)=>html.slice(html.indexOf('</nav>')+6).replaceAll('<form method="post"','<form method="post" action="'+target+'"');
+  const contents=section('profile','我的账号',form(profilePage(actor,actor.nonce,focus==='profile'?error:'',saved),'/manage/profile')+
+    `<form method="post" action="/manage"><input type="hidden" name="csrf" value="${escape(actor.nonce)}"><button class="text-button" name="action" value="logout">退出登录</button></form>`)+
+    (admin?section('accounts','账号管理',form(accountsPage(actor,people?.users||[],actor.nonce,result,focus==='accounts'?error:''),'/manage/accounts'))+
+    section('server','服务器版本与更新',updatesPanel(update!,actor.nonce))+updatesScript:'');
+  const response=page('设置',accountNavigation(actor)+contents,undefined,'management-page settings-page');
+  return error?new Response(response.body,{status:400,headers:response.headers}):response;
+}
 async function commandApproval(request: Request, env: ApplicationEnv): Promise<Response> {
   const url=new URL(request.url);
   const id=url.searchParams.get('id') || '';
@@ -209,7 +228,7 @@ async function download(request:Request,env:ApplicationEnv):Promise<Response> {
 }
 
 const chatActions=new Set(['unread','read','list','create','connect','disconnect','channel','get','history','context','repository','task','interaction','goal','plan','sync','timing','send','rename','delete','upload-start','upload-chunk',
-  'upload-complete','attachment','read-attachment','devices','approvals','approval-details','approval-decide','approval-claim','device-access','device-access-save']);
+  'upload-complete','attachment','read-attachment','devices','approvals','approval-details','approval-decide','approval-claim','device-access','device-access-save','cua']);
 
 /** Native device credentials are supplied in headers, never in a URL or browser cookie. */
 function nativeChatCredentials(request:Request):Data|null {
@@ -220,6 +239,15 @@ function nativeChatCredentials(request:Request):Data|null {
 }
 
 /** Authenticate human-only live notifications using the same account/device checks as HTTP. */
+export async function authorizeTerminalLive(request:Request,env:ApplicationEnv):Promise<Data|Response>{
+  if(request.method!=='GET'||request.headers.get('origin')!==new URL(env.PUBLIC_URL).origin)return json({error:'invalid_origin'},403);
+  const actor=await identity(request,env);if(!actor)return json({error:'login_required'},401);
+  const q=new URL(request.url).searchParams;
+  return {account:actor.id,epoch:actor.epoch,nonce:actor.nonce,login:actor.previewScope,expires_at:actor.expires_at,
+    device:q.get('device'),session:q.get('session'),cwd:q.get('cwd')||'',side:q.get('side'),resume:q.get('resume')==='1',
+    cols:Number(q.get('cols')),rows:Number(q.get('rows'))};
+}
+
 export async function authorizeChatLive(request:Request,env:ApplicationEnv):Promise<Data|Response> {
   const url=new URL(request.url),chat_id=url.searchParams.get('chat_id') || '';
   const list=url.searchParams.get('scope')==='list'&&!chat_id;
@@ -248,6 +276,7 @@ export async function authorizeChatLive(request:Request,env:ApplicationEnv):Prom
     actor=logged;expires_at=logged.expires_at;
     if(!list){const selected=await control(env,'chat-get',{chat_id},actor);if(!selected.ok)return selected;}
   }
+  if(list&&!device_scope){const access=await control(env,'chat-list-access',{},actor);if(!access.ok)return access;}
   return {...(list?{scope:'list',device_scope}:{chat_id}),principal:{kind:'account',actor:{id:actor.id,epoch:actor.epoch}},expires_at};
 }
 
@@ -276,7 +305,7 @@ async function chat(request:Request,env:ApplicationEnv):Promise<Response> {
     const logged=form && await login(form,env);
     if(logged) return new Response(null,{status:303,headers:{Location:url.pathname+url.search,
       'Set-Cookie':await sessionCookie(env,logged,rememberLogin(form)),'Cache-Control':'no-store'}});
-    return loginPage(url.pathname==='/chat/connect'?'连接终端聊天':'聊天',form);
+    return loginPage(url.pathname==='/chat/connect'?'连接终端聊天':'聊天',form,'',url.pathname==='/chat');
   }
   if(url.pathname==='/chat/connect') {
     const code=url.searchParams.get('code') || '';
@@ -342,6 +371,7 @@ async function chatDownload(request:Request,env:ApplicationEnv):Promise<Response
 
 async function defaults(request: Request, env: AuthEnv): Promise<Response> {
   const url = new URL(request.url);
+  const appAsset=workbenchAppAsset(request);if(appAsset)return appAsset;
   const asset=markdownAsset(url.pathname);if(asset && request.method==='GET')return asset;
   if (url.pathname === "/authorize") {
     const oauth = env.OAUTH_PROVIDER;
@@ -371,11 +401,21 @@ async function defaults(request: Request, env: AuthEnv): Promise<Response> {
     if(!existing && rememberLogin(form))approved.headers.append('Set-Cookie',await sessionCookie(env,actor,true));
     return new Response(null, {status: 302, headers: approved.headers});
   }
+  if(url.pathname==="/manage/files"||url.pathname.startsWith("/manage/files/"))return filesPage(request,env,await identity(request,env),control,page);
   if (url.pathname === "/manage/command-approval") return commandApproval(request,env);
   if (url.pathname === "/manage") return management(request, env);
+  if(url.pathname==='/manage/settings'&&request.method==='GET'){
+    const actor=await identity(request,env);return actor?settingsPage(env,actor):Response.redirect(env.PUBLIC_URL+'/manage',303);
+  }
   if (url.pathname === "/manage/accounts") return accountManagement(request,env);
   if (url.pathname === "/manage/profile") return profile(request,env);
   if(url.pathname==='/chat' || url.pathname==='/chat/connect') return chat(request,env);
+  if(url.pathname==='/manage/terminal/live'){
+    if(request.headers.get('upgrade')?.toLowerCase()!=='websocket')return json({error:'websocket_required'},426);
+    const identity=await authorizeTerminalLive(request,env);if(identity instanceof Response)return identity;
+    const headers=new Headers({'Upgrade':'websocket','x-computer-bridge-terminal':encodeURIComponent(JSON.stringify(identity))});
+    return env.service(new Request('https://internal/manage/terminal/live',{headers}));
+  }
   if(url.pathname==='/chat/live') {
     if(request.headers.get('upgrade')?.toLowerCase()!=='websocket')return json({error:'websocket_required'},426);
     const identity=await authorizeChatLive(request,env);
@@ -395,6 +435,17 @@ async function defaults(request: Request, env: AuthEnv): Promise<Response> {
   if((url.pathname==='/chat/device/start' || url.pathname==='/chat/device/poll') && request.method==='POST') {
     const body=await request.json<Data>();
     return control(env,url.pathname.endsWith('/start')?'chat-link-start':'chat-link-poll',body);
+  }
+  if(url.pathname==='/manage/api/cua') {
+    if(request.method!=='POST')return json({error:'method_not_allowed'},405);
+    const actor=await identity(request,env);
+    if(!actor)return json({error:'login_required'},401);
+    if(actor.role!=='admin')return json({error:'admin_required'},403);
+    if(request.headers.get('x-csrf-token')!==actor.nonce ||
+       (request.headers.has('origin') && request.headers.get('origin')!==new URL(env.PUBLIC_URL).origin))
+      return json({error:'invalid_form'},403);
+    const {device_id,cua_action,path}=await request.json<Data>();
+    return control(env,'chat-cua',{device_id,cua_action,path},actor);
   }
   if(url.pathname==='/manage/updates') {
     const actor=await identity(request,env);
@@ -420,7 +471,7 @@ async function defaults(request: Request, env: AuthEnv): Promise<Response> {
   if(url.pathname.startsWith('/transfers/'))return env.service(request);
   if (url.pathname.startsWith('/download/')) return download(request,env);
   if (url.pathname === "/health") return json({service: "computer-bridge", version: VERSION,modules:installedModules.map(module=>({id:module.id,version:module.version}))});
-  if (url.pathname === "/") return page("Computer Bridge", '<a href="/manage">设备管理</a> · <a href="/chat">聊天</a>');
+  if (url.pathname === "/") return page("Computer Bridge", '<a href="/manage">设备管理</a> · <a href="/chat">聊天</a>',undefined,'workbench-entry');
   return json({error: "not_found"}, 404);
 }
 

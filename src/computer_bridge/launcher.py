@@ -14,6 +14,8 @@ import os
 import signal
 import subprocess
 import time
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -183,6 +185,24 @@ class WindowsProcess:
             self.handle = None
 
 
+@contextmanager
+def selected_install(home: Path):
+    """Publish this supervisor's selection before starting its child."""
+    directory = home / "release-pins"
+    directory.mkdir(exist_ok=True)
+    pin = directory / f"{os.getpid()}.{uuid.uuid4().hex}"
+    active_file = home / "active.json"
+    try:
+        while True:
+            active = json.loads(active_file.read_text(encoding="utf-8"))
+            pin.write_text(active["id"], encoding="utf-8")
+            if json.loads(active_file.read_text(encoding="utf-8"))["id"] == active["id"]:
+                break
+        yield active
+    finally:
+        pin.unlink(missing_ok=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--home", type=Path, required=True)
@@ -192,11 +212,11 @@ def main() -> None:
     if os.name == "nt":
         os.environ["PYTHONUTF8"] = "1"
     if args.command is not None:
-        active = json.loads((args.home / "active.json").read_text(encoding="utf-8"))
-        result = subprocess.run(
-            [active["python"], "-m", "computer_bridge", *args.command],
-            env={**os.environ, "COMPUTER_BRIDGE_HOME": str(args.home)},
-        )
+        with selected_install(args.home) as active:
+            result = subprocess.run(
+                [active["python"], "-m", "computer_bridge", *args.command],
+                env={**os.environ, "COMPUTER_BRIDGE_HOME": str(args.home)},
+            )
         raise SystemExit(result.returncode)
     stopping = False
     child: subprocess.Popen[bytes] | WindowsProcess | None = None
@@ -214,16 +234,16 @@ def main() -> None:
     signal.signal(signal.SIGINT, stop)
     try:
         while not stopping:
-            active = json.loads((args.home / "active.json").read_text(encoding="utf-8"))
-            environment = {
-                **os.environ,
-                "COMPUTER_BRIDGE_HOME": str(args.home),
-                "COMPUTER_BRIDGE_LAUNCHED": "1",
-                "COMPUTER_BRIDGE_INSTALL_ID": active["id"],
-            }
-            argv = [active["python"], "-m", "computer_bridge", "serve", "--config", str(args.home / "device.json")]
-            child = job.spawn(argv, environment, args.home) if job else subprocess.Popen(argv, env=environment)
-            child.wait()
+            with selected_install(args.home) as active:
+                environment = {
+                    **os.environ,
+                    "COMPUTER_BRIDGE_HOME": str(args.home),
+                    "COMPUTER_BRIDGE_LAUNCHED": "1",
+                    "COMPUTER_BRIDGE_INSTALL_ID": active["id"],
+                }
+                argv = [active["python"], "-m", "computer_bridge", "serve", "--config", str(args.home / "device.json")]
+                child = job.spawn(argv, environment, args.home) if job else subprocess.Popen(argv, env=environment)
+                child.wait()
             if isinstance(child, WindowsProcess):
                 child.close()
             if not stopping:

@@ -40,6 +40,7 @@ def main() -> None:
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
+    subprocess.run(["node", "build-files.mjs"], cwd=ROOT / "gateway", check=True)
     subprocess.run(["node", "build-chat.mjs"], cwd=ROOT / "gateway", check=True)
     subprocess.run(["npm", "run", "build"], cwd=ROOT / "src/computer_bridge/native", check=True)
     subprocess.run([sys.executable, str(ROOT / "scripts/source_integrity.py")], check=True)
@@ -134,6 +135,7 @@ def main() -> None:
     for label, entry in (("base", "index.ts"), ("work-tree", "index-work-tree.ts")):
         config = json.loads((ROOT / "gateway/wrangler.example.jsonc").read_text(encoding="utf-8"))
         config.update(main=str(ROOT / "gateway/src" / entry))
+        config["assets"]["directory"] = str(ROOT / "gateway/public")
         config["kv_namespaces"][0]["id"] = "0" * 32
         path = stage / (label + ".json")
         path.write_text(json.dumps(config), encoding="utf-8")
@@ -203,6 +205,9 @@ def main() -> None:
             record["dependencies"] = ["work-tree"]
         artifacts.append(record)
 
+    static_zip = output / f"computer-bridge-web-static-{version}.zip"
+    subprocess.run(["node","build-cf-assets.mjs",str(static_zip)],cwd=ROOT / "gateway",check=True)
+    add(static_zip, "web-static", "server-static", [])
     add(client_zip, "client", "client", [])
     add(server_zip, "server-node", "server-node", [])
     add(updater_zip, "updater", "updater", [])

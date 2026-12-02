@@ -23,3 +23,5 @@ gateway/data/
 scripts/check_*.py
 scripts/lock_screen_probe.py
 docs/*验收记录.md
+
+/gateway/public/

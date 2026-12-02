@@ -30,7 +30,7 @@ export function updatesPanel(value:Data,nonce:string):string {
       <button>保存来源</button></form>`:''}
     <div class="update-actions"><button type="button" data-update-check>检查更新</button>
       ${server?`<button type="button" data-update-target="server" data-update-kind="core" ${server.update_supported?'':'disabled'}>更新中转服务</button>`:''}
-      <button type="button" data-update-selected>更新所选电脑</button></div>
+    </div>
     ${server && !server.update_supported?'<p class="field-note">服务端需要先安装更新执行器。</p>':''}
     <p data-update-message role="status"></p><div data-release-summary></div>
     ${server?modulePanel('server',server.modules,available,server.update_supported):''}
@@ -43,6 +43,8 @@ export const updatesScript=`<script>(()=>{
  const message=panel.querySelector('[data-update-message]');let timer,controller,reading=false,expired=false;
  async function request(body){const response=await fetch('/manage/updates',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,csrf:panel.dataset.csrf})});const data=await response.json();if(!response.ok)throw Error(data.error || '操作失败');return data;}
  function show(value){
+  clearTimeout(timer);
+  if((value.jobs||[]).some(job=>!['completed','failed','cancelled','rolled_back'].includes(job.state))&&!document.hidden&&window.bridgeWorkbenchActive!==false)timer=setTimeout(refresh,5000);
   const serverVersion=panel.querySelector('[data-server-version]');if(serverVersion && value.server)serverVersion.textContent=value.server.version;
   for(const device of value.devices || []){
    const version=[...document.querySelectorAll('[data-device-version]')].find(e=>e.dataset.deviceVersion===device.id);
@@ -51,7 +53,7 @@ export const updatesScript=`<script>(()=>{
    if(selected)selected.disabled=!device.update_supported;
   }
   const summary=panel.querySelector('[data-release-summary]');
-  if(value.catalogue){const newest=value.catalogue.releases[0];summary.textContent=newest?'最新发布 '+newest.version+' · '+new Date(newest.published_at).toLocaleString()+'\\n'+newest.notes:'所选渠道暂无发布版本';}
+  if(summary && value.catalogue){const newest=value.catalogue.releases[0];summary.textContent=newest?'最新发布 '+newest.version+' · '+new Date(newest.published_at).toLocaleString()+'\\n'+newest.notes:'所选渠道暂无发布版本';}
   const jobs=panel.querySelector('[data-update-jobs]');const fragment=document.createDocumentFragment();
   for(const job of value.jobs || []){const row=document.createElement('div');row.className='update-job';const text=document.createElement('span');text.textContent=job.id+' · '+(job.target==='server'?'中转服务':job.target)+' · '+job.version+' · '+(labels[job.state] || job.state)+' · '+job.message;row.append(text);
    if(['preparing','installing','waiting_idle'].includes(job.state)){const cancel=document.createElement('button');cancel.type='button';cancel.dataset.updateCancel=job.id;cancel.textContent='取消';row.append(cancel);}fragment.append(row);}
@@ -72,7 +74,7 @@ export const updatesScript=`<script>(()=>{
    }
   }
  }
- async function refresh(){if(document.hidden || reading || expired)return;reading=true;controller=new AbortController();try{const r=await fetch('/manage/updates',{signal:controller.signal});if(r.ok)show(await r.json());else if(r.status===401){expired=true;clearInterval(timer);message.textContent='登录已过期';}}catch(e){if(e.name!=='AbortError')message.textContent='等待恢复更新状态';}finally{reading=false;}}
+ async function refresh(){if(document.hidden || window.bridgeWorkbenchActive===false || reading || expired)return;reading=true;controller=new AbortController();try{const r=await fetch('/manage/updates',{signal:controller.signal});if(r.ok)show(await r.json());else if(r.status===401){expired=true;clearInterval(timer);message.textContent='登录已过期';}}catch(e){if(e.name!=='AbortError')message.textContent='等待恢复更新状态';}finally{reading=false;}}
  document.addEventListener('click',async event=>{const button=event.target.closest('button');if(!button)return;let body;
   if(button.hasAttribute('data-update-check'))body={action:'update-view',force:true};
   else if(button.hasAttribute('data-update-target'))body={action:'update-start',targets:[button.dataset.updateTarget],kind:button.dataset.updateKind,module:button.dataset.module};
@@ -81,8 +83,10 @@ export const updatesScript=`<script>(()=>{
   event.preventDefault();event.stopPropagation();button.disabled=true;message.textContent='正在处理…';try{const value=await request(body);if(body.action==='update-view')show(value);message.textContent=value.outcomes?value.outcomes.map(r=>r.target+'：'+(r.error || r.job.message)).join('；'):'操作完成';await refresh();}catch(e){message.textContent=e.message;}finally{button.disabled=false;}
  });
  panel.querySelector('[data-update-source]')?.addEventListener('submit',async event=>{event.preventDefault();const form=new FormData(event.target);try{await request({action:'update-source',repository:form.get('repository'),channel:form.get('channel')});message.textContent='来源已保存';}catch(e){message.textContent=e.message;}});
- function start(){clearInterval(timer);if(!document.hidden && !expired){refresh();timer=setInterval(refresh,5000);}else controller?.abort();}
- document.addEventListener('visibilitychange',start);addEventListener('pagehide',()=>{clearInterval(timer);controller?.abort();});start();
+ function pause(){clearTimeout(timer);controller?.abort();}
+ function start(){pause();if(!document.hidden && window.bridgeWorkbenchActive!==false && !expired)void refresh();}
+ document.addEventListener('visibilitychange',()=>document.hidden?pause():start());addEventListener('workbench:deactivate',pause);addEventListener('workbench:activate',()=>{if(panel.querySelector('.update-job'))start();});addEventListener('pagehide',pause);
+ const group=panel.closest('details');if(group){group.addEventListener('toggle',()=>{if(group.open)start();else pause();});}else{document.querySelectorAll('.device-card').forEach(card=>card.addEventListener('toggle',()=>{if(card.open && !panel.dataset.loaded){panel.dataset.loaded='1';start();}}));}
 })()</script>`;
 
 export const updateStyles=`.updates-panel{background:white;border:1px solid var(--line);border-radius:15px;padding:24px;margin-bottom:26px}.update-heading{display:flex;justify-content:space-between;gap:14px;align-items:center}.update-source{display:flex;gap:12px;align-items:end;margin:20px 0}.update-source label:first-child{flex:1}.update-source label{font-size:12px;margin:0}.update-source select{font:inherit;padding:12px;border:1px solid var(--line);border-radius:8px;background:white}.update-actions{display:flex;gap:8px;flex-wrap:wrap}.update-actions button{font-size:12px;padding:6px 11px}.update-actions button:disabled{opacity:.45;cursor:default}.update-job{display:flex;justify-content:space-between;gap:12px;border-top:1px solid var(--line);padding:12px 0;font-size:13px}.update-job button{padding:4px 10px}.device-updates{border-top:1px solid var(--line);margin-top:18px;padding-top:18px}.update-select{display:flex;align-items:center;font-size:12px;font-weight:400;margin:0}.update-select input{width:auto;margin-right:6px}.module-management h3{font-size:13px;margin:18px 0 8px}.module-row{padding:8px 0}.module-row .update-actions{margin-top:8px}[data-release-summary]{white-space:pre-wrap;font-size:13px;color:var(--muted);max-height:220px;overflow:auto}@media(max-width:700px){.update-source{flex-wrap:wrap}.update-source label:first-child{flex-basis:100%}.update-heading{flex-wrap:wrap}}`;

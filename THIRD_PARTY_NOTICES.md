@@ -67,3 +67,23 @@ planning instructions reuse DeepSeek Harness preview
 license and source paths, excerpt boundaries, and hashes are preserved in
 `gateway/src/chat_module/interaction/vendor/`. Computer Bridge provides its own
 persistence, event delivery, and human review; the DSH runtime is not imported.
+
+## Optional external Cua Driver
+
+The device adapter uses unmodified DeepSeek Harness MIT sources from
+`b830ec950faba0a46dda564be3e2d854afed94f1`. The checked-in source inventory
+and license accompany the local Node entry point in `native/DSH_CUA.json` and
+`native/third_party/dsh-cua/LICENSE`. The Cua Driver executable is not distributed.
+
+The optional in-browser PDF reader uses Mozilla PDF.js (pdfjs-dist 6.5.438, Apache-2.0). Its distribution and the notices for its character maps, fonts, color profiles, and decoders are installed alongside the reader in preview/v1/pdf-6.5.438/LICENSE.txt. The viewer loads these resources from the same Bridge origin.
+
+The human remote terminal reuses the unmodified DeepSeek Harness
+BrowserTerminal, TerminalFollower and TerminalRetention sources. Provenance,
+hashes and the MIT license are in `native/DSH_TERMINAL.json` and
+`native/third_party/dsh-terminal/LICENSE` under `src/computer_bridge`.
+The pinned node-pty package supplies the platform PTY bindings and bundled
+Windows ConPTY/OpenConsole components; its licenses accompany the npm package.
+The headless xterm emulator and serialize addon use the xterm.js MIT license.
+
+The web terminal loads xterm.js 6.0.0 and its fit addon 0.11.0 from the local
+server assets. Their MIT license notices are included in the browser bundle.

@@ -16,6 +16,7 @@ from websockets.exceptions import WebSocketException
 from .common import Json, save, uid
 from .network import failure_kind, proxy_for
 from .network_events import NetworkEvents
+from .release_retention import retry_deferred
 from .service import Computer
 from .transfers import transfer_auto_grant
 from .wire import MAX_REQUEST_BYTES, Frames, Sender
@@ -108,6 +109,7 @@ class Connection:
     async def run(self) -> None:
         await self.send({"type": "hello", "info": self.computer.info()})
         await self.send({"type": "update_status", "jobs": self.computer.updates.states()})
+        self.computer.terminals.send = self.send
         frames = Frames()
         changed = asyncio.Event()
         self.computer.power.changed = changed.set
@@ -182,6 +184,14 @@ class Connection:
                     task = asyncio.create_task(self.execute(value))
                     self.tasks.add(task)
                     task.add_done_callback(self.tasks.discard)
+                elif value["type"] == "terminal_control":
+                    try:
+                        if self.computer.draining and value["action"] == "open":
+                            raise RuntimeError("设备正在更新，暂时无法打开终端")
+                        await self.computer.terminals.command(value)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        await self.send({"type": "terminal_event", "id": value.get("id"),
+                                         "channel": value.get("channel"), "frame": {"type": "error", "message": str(exc)}})
                 elif value["type"] == "human_response" and value["id"] in self.answers:
                     self.answers[value["id"]].set_result(value["accepted"])
                 elif value["type"] == "receipt_ack":
@@ -213,6 +223,7 @@ class Connection:
             )
             self.computer.power.changed = lambda: None
             self.computer.updates.report = lambda: None
+            await self.computer.terminals.detached()
             self.sender.close()
             monitoring.cancel()
             reporting.cancel()
@@ -250,6 +261,7 @@ async def serve(config: Path) -> None:
     current = asyncio.current_task()
     if sys.platform != "win32" and current:
         loop.add_signal_handler(signal.SIGTERM, current.cancel)
+    release_cleanup = asyncio.create_task(retry_deferred(computer.directory))
     update_watch = asyncio.create_task(computer.updates.watch(computer, current.cancel)) if current else None
 
     async def resumed() -> None:
@@ -330,11 +342,14 @@ async def serve(config: Path) -> None:
         pass
     finally:
         log.info("device stopping device=%s", settings["device_id"])
+        release_cleanup.cancel()
+        await asyncio.gather(release_cleanup, return_exceptions=True)
         if update_watch:
             update_watch.cancel()
             await asyncio.gather(update_watch, return_exceptions=True)
         await asyncio.to_thread(network.close)
         await computer.close()
+        await computer.terminals.close()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

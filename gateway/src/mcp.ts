@@ -54,6 +54,15 @@ export function handler(hub: ComputerHubCore) {
           try{receipt=await hub.chats.finishToolObservation(observation,output,actor,caller);}catch{/* The original result remains authoritative; capture is unavailable. */}
           return withToolObservationReceipt(response,receipt);
         };
+        const finishResult=(result:Data)=>{
+          if(name==='computer.module_call' && args.module==='cua' && result._cua_result) {
+            const r=result._cua_result;
+            // Direct and approval-resumed calls preserve ordered blocks and driver-issued IDs.
+            return finish({content:r.content,...(r.structuredContent?{structuredContent:r.structuredContent}:{})},
+              {module:'cua',action:args.action,content_types:r.content.map((b:Data)=>b.type)});
+          }
+          return finish(toolResult(result),result);
+        };
         try {
           caller=String(ctx.http?.authInfo?.extra?.bridgeCaller || '');
           actor=await hub.identity(String(ctx.http?.authInfo?.extra?.bridgeAccount || ''),Number(ctx.http?.authInfo?.extra?.bridgeEpoch));
@@ -73,7 +82,7 @@ export function handler(hub: ComputerHubCore) {
               const decision=commandDecision(answer.action==='accept'&&record.projection.module_confirmation&&answer.content?.start!==true
                 ?'decline':answer.action);
               const result=await hub.approvalResult(record.id,decision,caller,actor);
-              return finish(toolResult(result),result);
+              return finishResult(result);
             }
           }
           await hub.checkToolPermission(name,args,actor,observation);
@@ -111,11 +120,11 @@ export function handler(hub: ComputerHubCore) {
               const decision=commandDecision(answer.action==='accept'&&details.module_confirmation&&answer.content?.start!==true
                 ?'decline':answer.action);
               const completed=await hub.approvalResult(result.approval.id,decision,caller,actor);
-              return finish(toolResult(completed),completed);
+              return finishResult(completed);
             }
           }
           if(name==='chat.context'||name==='chat.resume')result.host_capabilities={sampling:observeSamplingCapabilities(era,capabilities)};
-          return finish(toolResult(result),result);
+          return finishResult(result);
         } catch (error) {
           const detail={error: {
             code: (error as any).code || "computer_error", message: String((error as Error).message),

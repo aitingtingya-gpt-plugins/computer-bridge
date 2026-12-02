@@ -585,6 +585,31 @@ async def install_client_release(
     connection_timeout: float = 90.0,
     token: str | None = None,
 ) -> Json:
+    from .release_retention import cleanup_after_install, maintenance_lock
+
+    base = home_dir.expanduser().resolve()
+    with maintenance_lock(base):
+        try:
+            return await _install_client_release(home_dir, release_info, progress=progress, cancelled=cancelled,
+                on_switching=on_switching, verify_connection=verify_connection, command_user_home=command_user_home,
+                command_zdotdir=command_zdotdir, connection_timeout=connection_timeout, token=token)
+        finally:
+            await asyncio.to_thread(cleanup_after_install, base)
+
+
+async def _install_client_release(
+    home_dir: Path,
+    release_info: Json,
+    *,
+    progress: Callable[[str], None] | None = None,
+    cancelled: Callable[[], None] | None = None,
+    on_switching: Callable[[], None] | None = None,
+    verify_connection: bool = True,
+    command_user_home: Path | None = None,
+    command_zdotdir: Path | None = None,
+    connection_timeout: float = 90.0,
+    token: str | None = None,
+) -> Json:
     def report(text: str) -> None:
         if progress:
             progress(text)

@@ -54,9 +54,24 @@ def main(*, connection_timeout: float = 90) -> None:
     args = parser.parse_args()
     source = Path(__file__).resolve().parent
     destination = Path(os.environ.get("COMPUTER_BRIDGE_HOME", str(Path.home() / ".computer-bridge")))
+    # The source-only installer runs before there is an installed Python package.
+    sys.path.insert(0, str(source / "src"))
+    from computer_bridge.release_retention import (
+        cleanup_after_install,
+        maintenance_lock,
+    )
+
+    with maintenance_lock(destination):
+        release = destination / "releases" / ("bootstrap-" + uuid.uuid4().hex[:12])
+        try:
+            install(args, source, destination, release, connection_timeout)
+        finally:
+            cleanup_after_install(destination, failed_candidate=release)
+
+
+def install(args: argparse.Namespace, source: Path, destination: Path, release: Path, connection_timeout: float) -> None:
     env = {**os.environ, "COMPUTER_BRIDGE_HOME": str(destination), "PYTHONUTF8": "1"}
-    identity = "bootstrap-" + uuid.uuid4().hex[:12]
-    release = destination / "releases" / identity
+    identity = release.name
     local_source = release / "source"
     local_source.mkdir(parents=True)
     for name in ("pyproject.toml", "constraints.txt", "LICENSE", "THIRD_PARTY_NOTICES.md"):

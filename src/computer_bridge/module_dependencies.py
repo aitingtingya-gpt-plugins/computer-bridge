@@ -7,14 +7,53 @@ import hashlib
 import os
 import shutil
 import tempfile
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-
-from packaging.utils import canonicalize_name, parse_wheel_filename
 
 from .common import Error, Json
 
 
+def persist_wheel(root: Path, source: Path) -> Path:
+    """Keep the pip-compatible filename, independently of any installed core version."""
+    with source.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        target = root / digest / source.name
+        if target.is_file():
+            return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        stream.seek(0)
+        stage = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
+                stage = Path(out.name)
+                shutil.copyfileobj(stream, out)
+            os.replace(stage, target)
+        finally:
+            if stage is not None:
+                stage.unlink(missing_ok=True)
+        return target
+
+
+def persist_module_wheels(directory: Path, modules: Json) -> Json:
+    """Rebase old modules mappings without changing the caller's rollback record."""
+    return {
+        name: {**value, "wheel": str(persist_wheel(directory / "module-wheels", Path(value["wheel"])))}
+        for name, value in modules.items()
+    }
+
+
+async def download_module_wheel(
+    directory: Path, artifact: Json, fetch: Callable[[Json, Path], Awaitable[None]],
+) -> Path:
+    with tempfile.TemporaryDirectory(prefix="bridge-module-wheel-") as tmp:
+        wheel = Path(tmp) / Path(artifact["file"]).name
+        await fetch(artifact, wheel)
+        return persist_wheel(directory / "module-wheels", wheel)
+
+
 async def pin(python: Path, directory: Path, name: str, source: str) -> str:
+    from packaging.utils import canonicalize_name, parse_wheel_filename
+
     root = directory / "module-dependencies"
     path = Path(source).expanduser()
     if path.is_file() and path.resolve().is_relative_to(root.resolve()):
@@ -31,11 +70,6 @@ async def pin(python: Path, directory: Path, name: str, source: str) -> str:
         wheel = next(
             p for p in stage.glob("*.whl") if parse_wheel_filename(p.name)[0] == canonicalize_name(name)
         )
-        with wheel.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        target = root / canonicalize_name(name) / digest / wheel.name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(wheel, target)
-        return str(target)
+        return str(persist_wheel(root / canonicalize_name(name), wheel))
     finally:
         shutil.rmtree(stage)

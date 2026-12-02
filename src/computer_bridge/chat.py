@@ -2470,12 +2470,14 @@ class ChatTerminal:
             await self.switch_identity(login=False)
         elif name == "/computers":
             await self.choose_computer()
-        elif name in {"/permissions", "/workspaces"}:
+        elif name in {"/permissions", "/workspaces", "/cua"}:
             device = (self.chat or {}).get("device_id") or self.selected_device.get("id")
             if not device:
                 raise Error("chat_device_required", "请先用 /computers 选择电脑")
             if name == "/permissions":
                 await self.device_settings.permissions(device)
+            elif name == "/cua":
+                await self.device_settings.cua(device)
             else:
                 await self.device_settings.workspaces(device)
         elif name == "/new":

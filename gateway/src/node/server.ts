@@ -1,3 +1,4 @@
+import {staticPreview} from './preview_static';
 import {pathToFileURL} from "node:url";
 import {installModules,type GatewayModule} from "../modules";
 import {VERSION} from '../releases';
@@ -9,7 +10,7 @@ import {Readable} from "node:stream";
 import {pipeline} from "node:stream/promises";
 import {WebSocketServer, WebSocket} from "ws";
 import {ComputerHubCore} from "../hub";
-import {serveApplication,authorizeChatLive} from "../application";
+import {serveApplication,authorizeChatLive,authorizeTerminalLive} from "../application";
 import {Database, SQLiteStore, OAuthKV} from "./storage";
 import {chatBlobs} from './chat_blobs';
 import {nodeWebhookFetch} from './webhook';
@@ -84,7 +85,7 @@ const server = createServer(async (incoming,outgoing) => {
     const body = ["GET","HEAD"].includes(incoming.method!) ? undefined : Readable.toWeb(incoming);
     const request = new Request(new URL(incoming.url!,publicUrl),{
       method:incoming.method,headers,body,duplex:"half",signal:abort.signal} as RequestInit);
-    const response = await serveApplication(request,env,context);
+    const response = await staticPreview(request) ?? await serveApplication(request,env,context);
     outgoing.statusCode = response.status;
     for (const [key,value] of response.headers) if (key !== "set-cookie") outgoing.setHeader(key,value);
     const cookies = response.headers.getSetCookie();
@@ -105,14 +106,16 @@ const websocket = new WebSocketServer({noServer:true,maxPayload:MAX_DEVICE_WIRE_
 server.on("upgrade",(request,connection,head) => {
   void (async () => {
     const url = new URL(request.url!,publicUrl);
+    if(core.draining&&url.pathname==='/manage/terminal/live'){connection.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');return;}
     const id = url.searchParams.get("id") || "";
     const key = request.headers.authorization?.replace(/^Bearer /,"") || "";
     let chatIdentity:Record<string,any>|undefined;
-    if(url.pathname==='/chat/live') {
+    const terminal=url.pathname==='/manage/terminal/live';
+    if(terminal||url.pathname==='/chat/live') {
       const headers=new Headers();
       for(const [name,value] of Object.entries(request.headers))if(value!==undefined)
         headers.set(name,Array.isArray(value)?value.join(','):value);
-      const result=await authorizeChatLive(new Request(url,{headers}),env);
+      const result=await (terminal?authorizeTerminalLive:authorizeChatLive)(new Request(url,{headers}),env);
       if(result instanceof Response) {
         connection.end(`HTTP/1.1 ${result.status} Unauthorized\r\nConnection: close\r\n\r\n`);return;
       }
@@ -122,7 +125,7 @@ server.on("upgrade",(request,connection,head) => {
     }
     websocket.handleUpgrade(request,connection,head,ws => {
       const socket = new Socket(ws);
-      let messages = chatIdentity?core.acceptChat(socket,chatIdentity):core.acceptDevice(socket,id);
+      let messages = terminal?core.terminals.accept(socket,chatIdentity!):chatIdentity?core.acceptChat(socket,chatIdentity):core.acceptDevice(socket,id);
       messages=messages.catch(error=>{console.error('websocket accept',error.message);socket.close(1008,'Chat access expired');});
       ws.on("message",data => {messages = messages.then(() => core.webSocketMessage(socket,data.toString()))
         .catch(error => {console.error("device",error.message);socket.close(1011,"Device transport error");});});

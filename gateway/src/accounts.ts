@@ -16,12 +16,16 @@ export interface AccountInfo extends Actor {
 }
 
 interface Account extends AccountInfo {password: PasswordRecord}
-interface Grant {user: string; device: string}
+export type DeviceScope = 'chat' | 'filesystem' | 'terminal';
+export type DeviceScopes = Record<DeviceScope, boolean>;
+interface Grant {user: string; device: string; scopes?: DeviceScopes}
+const scopesOf = (grant?: Grant): DeviceScopes => ({chat:grant?.scopes?.chat ?? !!grant,filesystem:grant?.scopes?.filesystem === true,terminal:grant?.scopes?.terminal === true});
 export interface Credentials {id?: string; epoch?: number; legacy?: boolean}
 
 const accountKey = (id: string) => 'account:' + id;
 const nameKey = (username: string) => 'account-name:' + username.toLowerCase();
 const grantKey = (user: string, device: string) => 'account-grant:' + user + ':' + device;
+const fileEpochKey = (user:string,device:string) => 'fs-epoch:'+user+':'+device;
 const failure = (code: string, message: string) => Object.assign(new Error(message), {code});
 const actor = ({id, username, role, epoch}: AccountInfo): Actor => ({id, username, role, epoch});
 const info = ({password: _, ...value}: Account): AccountInfo => value;
@@ -145,24 +149,35 @@ export class Accounts {
   }
 
   async canAccess(identity: Actor, device: string): Promise<boolean> {
+    return this.checkByScope(identity,device,'chat');
+  }
+
+  async checkByScope(identity: Actor, device: string, scope: DeviceScope|'any'): Promise<boolean> {
     await this.ensure();
     return this.storage.transaction(async tx => {
       const current = await tx.get<Account>(accountKey(identity.id));
       if (!current?.enabled || current.epoch !== identity.epoch) return false;
-      return current.role === 'admin' || !!await tx.get(grantKey(current.id, device));
+      if (current.role === 'admin') return true;
+      const scopeState=scopesOf(await tx.get<Grant>(grantKey(current.id,device)));
+      return scope==='any'?Object.values(scopeState).some(Boolean):scopeState[scope];
     });
   }
 
   /** The same permission check inside an existing atomic mutation, without nesting transactions. */
-  async assertAccessIn(tx: KeyStore, identity: Actor, device: string): Promise<void> {
+  async assertAccessIn(tx: KeyStore, identity: Actor, device: string, scope:DeviceScope|'any'='chat'): Promise<void> {
     const current = await tx.get<Account>(accountKey(identity.id));
     if (!current?.enabled || current.epoch !== identity.epoch) throw failure('account_unavailable', '账号已失效，请重新登录');
-    if (current.role !== 'admin' && !await tx.get(grantKey(current.id, device))) throw failure('device_forbidden', '无权访问这台电脑');
+    if (current.role !== 'admin') {
+      const state=scopesOf(await tx.get<Grant>(grantKey(current.id,device)));
+      if (!(scope==='any'?Object.values(state).some(Boolean):state[scope])) throw failure('device_forbidden', '无权访问这台电脑');
+    }
     if (!await tx.get('device:' + device)) throw failure('device_missing', '电脑不存在');
   }
 
-  async assertAccess(identity: Actor, device: string): Promise<void> {
-    if (!await this.canAccess(identity, device)) throw failure('device_forbidden', '无权访问这台电脑');
+  assertTerminalAccess(identity:Actor,device:string):Promise<void> { return this.assertAccess(identity,device,'terminal'); }
+
+  async assertAccess(identity: Actor, device: string, scope:DeviceScope|'any'='chat'): Promise<void> {
+    if (!await this.checkByScope(identity,device,scope)) throw failure('device_forbidden', '无权访问这台电脑');
   }
 
   private async grantUser(tx: KeyStore, id: string): Promise<Account> {
@@ -171,12 +186,26 @@ export class Accounts {
     return user;
   }
 
-  async grant(user: string, device: string): Promise<void> {
+  async setScopes(user: string, device: string, scopes: DeviceScopes): Promise<{previous:DeviceScopes;scopes:DeviceScopes}> {
+    await this.ensure();
+    return this.storage.transaction(async tx => {
+      await this.grantUser(tx,user);
+      if (!await tx.get('device:'+device)) throw failure('device_missing','电脑不存在');
+      const key=grantKey(user,device),previous=scopesOf(await tx.get<Grant>(key));
+      if(Object.values(scopes).some(Boolean))await tx.put(key,{user,device,scopes} satisfies Grant);
+      else await tx.delete(key);
+      if(previous.filesystem&&!scopes.filesystem)await this.advanceFileEpoch(tx,user,device);
+      return {previous,scopes};
+    });
+  }
+
+  async grant(user: string, device: string, scope:DeviceScope='chat'): Promise<void> {
     await this.ensure();
     await this.storage.transaction(async tx => {
       await this.grantUser(tx, user);
       if (!await tx.get('device:' + device)) throw failure('device_missing', '电脑不存在');
-      await tx.put(grantKey(user, device), {user, device} satisfies Grant);
+      const key=grantKey(user,device),scopes=scopesOf(await tx.get<Grant>(key));
+      await tx.put(key,{user,device,scopes:{...scopes,[scope]:true}} satisfies Grant);
     });
   }
 
@@ -184,8 +213,15 @@ export class Accounts {
     await this.ensure();
     await this.storage.transaction(async tx => {
       await this.grantUser(tx, user);
-      await tx.delete(grantKey(user, device));
+      const key=grantKey(user,device);
+      if(scopesOf(await tx.get<Grant>(key)).filesystem)await this.advanceFileEpoch(tx,user,device);
+      await tx.delete(key);
     });
+  }
+
+  private async advanceFileEpoch(tx:KeyStore,user:string,device:string):Promise<void> {
+    const key=fileEpochKey(user,device);
+    await tx.put(key,(await tx.get<number>(key)??0)+1);
   }
 
   /** Claiming a pairing code and granting its computer are one authorization transaction. */
@@ -204,7 +240,8 @@ export class Accounts {
         throw failure('pair_expired', '配对码不存在或已经过期');
       }
       const previous = await tx.get<Data>('device:' + record.device_id);
-      const permitted = current.role === 'admin' || !!await tx.get(grantKey(current.id, record.device_id));
+      const grant=grantKey(current.id,record.device_id),scopes=scopesOf(await tx.get<Grant>(grant));
+      const permitted = current.role === 'admin' || scopes.chat;
       if (record.status === 'approved') {
         if (current.role !== 'admin' && ((record.approved_by || 'u1') !== current.id || !permitted)) {
           throw failure('device_forbidden', '这次配对已由其他账号批准');
@@ -219,7 +256,7 @@ export class Accounts {
         key_hash: keyHash, registered_at: Date.now(),
         access: previous?.access || {full_access: !!previous, workspaces: [], revision: 1}});
       if (current.role === 'user') {
-        await tx.put(grantKey(current.id, record.device_id), {user: current.id, device: record.device_id} satisfies Grant);
+        await tx.put(grant, {user:current.id,device:record.device_id,scopes:{...scopes,chat:true}} satisfies Grant);
       }
       await tx.put('pair:' + id, {...record, status: 'approved', device_key: key, approved_by: current.id});
       return {device_id: record.device_id, name: previous?.display_name ?? record.name};
@@ -227,13 +264,36 @@ export class Accounts {
   }
 
   async grants(device: string): Promise<string[]> {
+    return (await this.deviceGrants(device)).map(grant=>grant.user);
+  }
+
+  async deviceGrants(device:string): Promise<{user:string;scopes:DeviceScopes}[]> {
     await this.ensure();
     return [...(await this.storage.list<Grant>({prefix: 'account-grant:'})).values()]
-      .filter(value => value.device === device).map(value => value.user)
-      .sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
+      .filter(value=>value.device===device).map(value=>({user:value.user,scopes:scopesOf(value)}))
+      .sort((a,b)=>Number(a.user.slice(1))-Number(b.user.slice(1)));
   }
 
   async devices(identity: Actor): Promise<Set<string> | null> {
+    return this.authorizedDevices(identity,'chat');
+  }
+
+  async authorizedDevices(identity: Actor, scope:DeviceScope): Promise<Set<string>|null> {
+    const devices=await this.authorizedDeviceScopes(identity);
+    return devices===null?null:new Set([...devices].filter(([,scopes])=>scopes[scope]).map(([device])=>device));
+  }
+
+  async assertChatEntry(identity:Actor, tx:KeyStore = this.storage):Promise<void> {
+    const current=await tx.get<Account>(accountKey(identity.id));
+    if(!current?.enabled||current.epoch!==identity.epoch)throw failure('account_unavailable','账号已失效，请重新登录');
+    if(current.role==='admin')return;
+    // An unassigned account can enrol its chat entry before receiving its first device.
+    const grants=await tx.list<Grant>({prefix:'account-grant:'+identity.id+':'});
+    if(grants.size&&![...grants.values()].some(grant=>scopesOf(grant).chat))
+      throw failure('device_forbidden','没有获授权的聊天电脑');
+  }
+
+  async authorizedDeviceScopes(identity: Actor): Promise<Map<string,DeviceScopes>|null> {
     await this.ensure();
     return this.storage.transaction(async tx => {
       const current = await tx.get<Account>(accountKey(identity.id));
@@ -242,7 +302,7 @@ export class Accounts {
       }
       if (current.role === 'admin') return null;
       const values = await tx.list<Grant>({prefix: 'account-grant:' + current.id + ':'});
-      return new Set([...values.values()].map(value => value.device));
+      return new Map([...values.values()].map(value=>[value.device,scopesOf(value)]));
     });
   }
 }

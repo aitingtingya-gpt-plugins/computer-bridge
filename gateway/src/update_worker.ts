@@ -1,5 +1,6 @@
 /** Independently deployed release executor. Only the private service binding exposes it. */
 import {DurableObject} from 'cloudflare:workers';
+import {updateStatic} from './update_static';
 import type {Data} from './types';
 
 interface UpdateEnv {
@@ -71,8 +72,10 @@ export class ReleaseUpdate extends DurableObject<UpdateEnv> {
         const previous=await this.env.TARGET.status(false);
         const settings=(await this.api('/settings')).result;
         const bindings=settings.bindings.map((binding:Data)=>['secret_text','secret_key'].includes(binding.type)?{name:binding.name,type:'inherit'}:binding);
+        const assets=job.web_assets?await updateStatic(this.env.CF_ACCOUNT_ID,job.web_assets,headers,async manifest=>
+          (await this.api('/assets-upload-session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({manifest})})).result):undefined;
         const body=new FormData();
-        body.set('metadata',JSON.stringify({main_module:'worker.mjs',bindings,keep_bindings:['secret_text','secret_key'],
+        body.set('metadata',JSON.stringify({main_module:'worker.mjs',...(assets?{assets}:{keep_assets:true}),bindings,keep_bindings:['secret_text','secret_key'],
           compatibility_date:settings.compatibility_date,compatibility_flags:settings.compatibility_flags,
           annotations:{'workers/message':'Computer Bridge '+job.version+' '+job.id}}));
         body.set('worker.mjs',new File([code],'worker.mjs',{type:'application/javascript+module'}));

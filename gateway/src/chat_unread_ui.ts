@@ -10,7 +10,7 @@ export const chatUnreadScript = String.raw`
   const badges=new Map(), dirtyBadges=new Set();
   let listSocket=null,listReconnect=null,listBackoff=0,badgeTimer=null,fetchingBadges=false;
   let visibleTail=0,tailGeneration=-1,readFrame=0,readSending=false,readRetry=null;
-  const inactive=()=>document.hidden||stopped||authExpired;
+  const inactive=()=>document.hidden||window.bridgeWorkbenchActive===false||stopped||authExpired;
   function applyCounts(row){
     const id=row.chat_id??row.id;if(!Number.isSafeInteger(row.ai_seq)||!Number.isSafeInteger(row.read_ai_seq))return;
     const old=badges.get(id);

@@ -8,7 +8,7 @@ import {transferModeKey,type AutoToolGrant} from './chat_module/interaction/stat
 export interface FileTransferGrant {
   id:string; device:string; session:string; account:string; epoch:number; revision:number;
   transfer_id:string; direction:'upload'|'download'; size:number; sha256:string; etag?:string;
-  expires_at:number; auto_tool_grant?:AutoToolGrant;
+  expires_at:number; human?:{name:string;mime:string;preview:boolean;session_expires:number}; auto_tool_grant?:AutoToolGrant;
 }
 const CHUNK=256*1024,TTL=3600_000;
 const fail=(code:string,message:string)=>Object.assign(new Error(message),{code});
@@ -18,6 +18,7 @@ const hex=(value:ArrayBuffer)=>[...new Uint8Array(value)].map(b=>b.toString(16).
 
 export class FileTransferHttp {
   private active=new Set<string>();
+  get activeCount():number{return this.active.size;}
   private signingKey:Promise<CryptoKey>;
   constructor(private store:Store,secret:string,private publicUrl:string,
     private authorize:(grant:FileTransferGrant)=>Promise<void>,
@@ -37,11 +38,12 @@ export class FileTransferHttp {
       const grant:FileTransferGrant={id:opaque(),device:projection.device,session:projection.args.session,
         account:projection.account,epoch,revision:projection.transfer_revision,transfer_id:result.transfer_id,
         direction,size:result.size,sha256:result.sha256,...(result.etag?{etag:result.etag}:{}),expires_at:Date.now()+TTL,
-        ...(scope?{auto_tool_grant:scope}:{})};
+        ...(scope?{auto_tool_grant:scope}:{}),...(projection.human?{human:projection.human}:{})};
       await tx.put('file-transfer:'+grant.id,grant);await tx.put(index,grant.id);return grant;
     });
     await this.authorize(grant);
     await this.store.setAlarm(grant.expires_at);
+    if(grant.human)return {url:'/manage/files/data/'+grant.id,max_patch_size:MAX_PATCH_SIZE};
     const signature=hex(await crypto.subtle.sign('HMAC',await this.signingKey,this.message(grant)));
     return {url:this.publicUrl+'/transfers/'+grant.id,headers:{Authorization:'Bearer '+signature},
       expires_at:new Date(grant.expires_at).toISOString(),direction,max_patch_size:MAX_PATCH_SIZE,
@@ -57,15 +59,18 @@ export class FileTransferHttp {
     if(result.transfer_id!==grant.transfer_id||result.size!==grant.size||result.sha256&&result.sha256!==grant.sha256)throw fail('transfer_changed','Computer transfer identity changed');
     return result;
   }
-  async fetch(request:Request):Promise<Response>{
-    const match=/^\/transfers\/([a-f0-9]{64})(\/(?:commit|client))?$/.exec(new URL(request.url).pathname);
+  async fetch(request:Request,browser?:{id:string;epoch:number}):Promise<Response>{
+    const path=new URL(request.url).pathname;
+    const match=browser ? /^\/manage\/files\/data\/([a-f0-9]{64})(\/commit)?$/.exec(path) : /^\/transfers\/([a-f0-9]{64})(\/(?:commit|client))?$/.exec(path);
     if(!match)return json({error:'transfer_missing'},404);
     let held:string|undefined;
     try{
       const grant=await this.store.get<FileTransferGrant>('file-transfer:'+match[1]);
       if(!grant||grant.expires_at<=Date.now())throw fail('transfer_expired','Transfer credential expired');
       const token=/^Bearer ([a-f0-9]{64})$/.exec(request.headers.get('Authorization')||'');
-      if(!token||!await crypto.subtle.verify('HMAC',await this.signingKey,Uint8Array.from(token[1].match(/../g)!,b=>parseInt(b,16)),this.message(grant)))throw fail('transfer_unauthorized','Invalid transfer credential');
+      if(grant.human || browser){
+        if(!grant.human||!browser||grant.account!==browser.id||grant.epoch!==browser.epoch)throw fail('transfer_unauthorized','Login required');
+      }else if(!token||!await crypto.subtle.verify('HMAC',await this.signingKey,Uint8Array.from(token[1].match(/../g)!,b=>parseInt(b,16)),this.message(grant)))throw fail('transfer_unauthorized','Invalid transfer credential');
       await this.authorize(grant);
       if(match[2]==='/client'){
         if(!['GET','HEAD'].includes(request.method))return new Response(null,{status:405});
@@ -142,6 +147,11 @@ export class FileTransferHttp {
           return new Response(null,{status:204,headers});
         }finally{await cancelBody(reader);}
       }
+      if(browser&&grant.human&&grant.direction==='download'&&match[2]==='/commit'&&request.method==='POST'){
+        if(this.active.has(grant.id))throw fail('transfer_conflict','A transfer request is still active');
+        held=grant.id;this.active.add(held);
+        return json(await action('download_commit'));
+      }
       if(match[2]||!['GET','HEAD'].includes(request.method))return new Response(null,{status:405,headers});
       const status=await action('download_status');
       if(status.state!=='active')throw fail('transfer_expired','Transfer was cancelled');
@@ -152,6 +162,14 @@ export class FileTransferHttp {
       if(range===false){headers.set('Content-Range','bytes */'+grant.size);return new Response(null,{status:416,headers});}
       const start=range?range.start:0,end=range?range.end:grant.size-1;let offset=start;
       headers.set('Content-Length',String(Math.max(0,end-start+1)));
+      if(grant.human){
+        const {name,mime,preview}=grant.human;
+        const inline=preview&&['image/png','image/jpeg','image/gif','image/webp','application/pdf'].includes(mime);
+        if(inline)headers.set('Content-Type',mime);
+        headers.set('Content-Disposition',(inline?'inline':'attachment')+"; filename*=UTF-8''"+encodeURIComponent(name).replace(/[!'()*]/g,c=>'%'+c.charCodeAt(0).toString(16)));
+        headers.set('Content-Security-Policy',"sandbox; default-src 'none'; frame-ancestors 'self'");
+        headers.set('Cross-Origin-Resource-Policy','same-origin');
+      }
       if(range)headers.set('Content-Range',`bytes ${start}-${end}/${grant.size}`);
       if(request.method==='GET'){
         if(this.active.has(grant.id))return new Response(null,{status:409,headers:{'Cache-Control':'no-store'}});

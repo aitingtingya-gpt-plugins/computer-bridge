@@ -69,7 +69,11 @@ class ChatClient:
                     headers: dict[str, str] | None = None, auth_identity: str | None = None) -> Json:
         request_identity = (auth_identity or self.identity) if authenticated else None
         headers = headers if headers is not None else self.headers() if authenticated else {}
-        response = await self.http.post(self.server + path, json=body, headers=headers)
+        if path == "/chat/api/cua" and body.get("cua_action") in {"install", "uninstall"}:
+            response = await self.http.post(self.server + path, json=body, headers=headers,
+                                            timeout=httpx2.Timeout(610, connect=30))
+        else:
+            response = await self.http.post(self.server + path, json=body, headers=headers)
         if response.status_code >= 500 or response.status_code == 429:
             response.raise_for_status()
         if response.headers.get("content-type", "").startswith("application/json"):

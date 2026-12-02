@@ -17,6 +17,8 @@ OUT = ROOT / f"dist/computer-bridge-{VERSION}-install.zip"
 
 def main() -> None:
     subprocess.run(["node", "build-transfer-client.mjs"], cwd=ROOT / "gateway", check=True)
+    if not (ROOT / "gateway/public/preview/v1/viewer.js").exists():
+        subprocess.run(["node","build-preview.mjs"],cwd=ROOT / "gateway",check=True)
     if STAGE.exists():
         shutil.rmtree(STAGE)
     folder = STAGE / f"computer-bridge-{VERSION}"
@@ -56,12 +58,15 @@ def main() -> None:
                 (client / name).chmod(0o755)
     server = folder / "server"
     shutil.copytree(ROOT / "gateway/src", server / "src", ignore=shutil.ignore_patterns("index-work-tree.ts", "tests", "__tests__"))
+    shutil.copytree(ROOT / "gateway/public", server / "public")
     shutil.copytree(ROOT / "gateway/licenses", server / "licenses")
     shutil.copyfile(ROOT / 'scripts/transfer_file.py', server / 'transfer_file.py')
     for name in (
         "build.mjs",
         "licenses.mjs",
         "build-chat.mjs",
+        "build-files.mjs",
+        "build-preview.mjs",
         "build-transfer-client.mjs",
         "LICENSE",
         "tsconfig.json",

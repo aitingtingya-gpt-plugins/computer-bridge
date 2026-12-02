@@ -14,3 +14,6 @@ await appendLicenses('build/launcher.mjs',launcher.metafile);
 const host=await build({entryPoints:["src/chat_module/host.ts"],outfile:"build/super-agent-host.mjs",bundle:true,platform:"node",metafile:true,
   target:"node24",format:"esm"});
 await appendLicenses('build/super-agent-host.mjs',host.metafile);
+
+// The runtime ZIP contains its own static browser resources beside server.mjs.
+await (await import('node:fs/promises')).cp('public','build/public',{recursive:true});

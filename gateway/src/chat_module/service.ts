@@ -515,9 +515,16 @@ export class ChatService {
         availability:await this.env.claimAvailability?.(tx,chat.device,chat.id,normalizeIdentity(actor))};
     });
     const first=snapshot.messages[0]?.sequence??0;
+    // Browser already holds these immutable bodies. Keep delivery, reply, processing and
+    // role metadata in the delta; don't echo its text or attachment catalogue on every receipt.
+    const held=new Set(after && Array.isArray(args.cached_messages)?args.cached_messages.slice(-100):[]);
+    const messages=(await this.projectMessages(this.store,snapshot.current,snapshot.messages,true)).map(m=>{
+      if(!held.has(m.id)||m.approval_id||m.kind)return m;
+      const {text,attachments,...metadata}=m;return {...metadata,cached_body:true};
+    });
     const channel=sanitizeChannelCommand(await this.store.get<Data>(channelCommandKey(chat.id)));
     return {chat:await this.summary(snapshot.current,actor,undefined,true,true),...(!snapshot.more?{through_ai_seq:snapshot.current.ai_seq??0}:{}),...(channel?{channel}:{}),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),
-      messages:await this.projectMessages(this.store,snapshot.current,snapshot.messages,true),...snapshot.reviews,pending_approvals:snapshot.pending_approvals,...snapshot.availability,
+      messages,...snapshot.reviews,pending_approvals:snapshot.pending_approvals,...snapshot.availability,
       cursor:snapshot.cursor,more:snapshot.more,...(!after?{first_cursor:first,has_older:first>1}:{})};
   }
   private async timing(chat:Conversation,args:Data):Promise<Data>{
@@ -617,6 +624,7 @@ export class ChatService {
     if(action==='channel'){
       const identity=normalizeIdentity(actor);
       const targetChat=args.chat_id!==undefined?await this.chat(textValue(args.chat_id,'chat_id'),actor):undefined;
+      if(!targetChat&&identity.kind==='account')await this.accounts.assertChatEntry(identity.actor);
       if(caller){
         const account=modelActor(actor);
         const active=await this.activeChannelSubs(targetChat?.device,account.id,account.epoch);
@@ -755,7 +763,13 @@ export class ChatService {
     if(action==='disconnect'){
       const writer=await this.connection(chat,args.connection,actor,caller);await this.release(chat.id,writer.id);return {disconnected:true,chat_id:chat.id};
     }
-    if(action==='send'||action==='reply')return this.send(chat,args,actor,caller,action==='reply');
+    if(action==='send'||action==='reply'){
+      const saved=await this.send(chat,args,actor,caller,action==='reply');
+      if(action==='send'&&args.keep_local_text===true&&saved.message?.text===args.text){
+        const {text,...message}=saved.message;return {...saved,message:{...message,local_text:true}};
+      }
+      return saved;
+    }
     if(action==='upload-start')return this.startUpload(chat,args,actor);
     if(action==='upload-chunk')return this.writeUpload(chat,args,actor);
     if(action==='upload-complete')return this.completeUpload(chat,args,actor);
@@ -2203,8 +2217,13 @@ export class ChatService {
     for(const writer of (await this.store.list<Writer>({prefix:'chat-writer:'})).values()){
       const chat=await this.store.get<Conversation>(key(writer.chat));if(writer.account===account&&(!device||chat?.device===device))await this.release(writer.chat,writer.id);
     }
-    if(!device){
-      await this.store.transaction(async tx=>{
+    await this.store.transaction(async tx=>{
+        if(device){
+          const actor=await tx.get<Actor>('account:'+account);
+          if(actor)try{await this.accounts.assertChatEntry(actor,tx);return;}catch(error){
+            if(!['device_forbidden','account_unavailable'].includes((error as Data).code))throw error;
+          }
+        }
         for(const [k,sub] of await tx.list<ChannelSubscription>({prefix:'chat-channel-sub:'}))if(sub.account===account){
           await tx.delete(k);await this.expiry(tx,'channel',sub.id);
         }
@@ -2212,8 +2231,7 @@ export class ChatService {
           await this.deleteChannelOutbox(tx,job.chat,job.subscription);
         }
         await tx.delete(channelDiagnosticsKey(account));
-      });
-    }
+    });
   }
   private async channelEvents(method:'subscribe'|'unsubscribe',args:Data,actor:Actor,caller:string):Promise<Data>{
     if(args.delivery?.mode!=='webhook')throw fail('invalid_event','只支持 chat.channel 的 webhook 订阅');
@@ -2230,6 +2248,7 @@ export class ChatService {
       });
       return {};
     }
+    await this.accounts.assertChatEntry(actor);
     const signingKey=parseSigningKey(args.delivery.secret);
     const existingList=[...(await this.store.list<ChannelSubscription>({prefix:'chat-channel-sub:'})).values()];
     const existing=existingList.find(s=>s.account===actor.id&&s.epoch===actor.epoch&&s.url===url);
@@ -2238,8 +2257,7 @@ export class ChatService {
     const expires_at=ttl===null?null:Date.now()+ttl;
     if(!existing||existing.secret!==signingKey||existing.verified_at<Date.now()-300_000)await this.verify(url,signingKey,id,undefined,{account:actor.id,subscription_id:id});
     await this.store.transaction(async tx=>{
-      const currentActor=await tx.get<Actor>('account:'+actor.id);
-      if(!currentActor||!(currentActor as Data).enabled||currentActor.epoch!==actor.epoch)throw fail('account_unavailable','账号已失效，请重新登录');
+      await this.accounts.assertChatEntry(actor,tx);
       const live=[...(await tx.list<ChannelSubscription>({prefix:'chat-channel-sub:'})).values()].find(s=>s.account===actor.id&&s.epoch===actor.epoch&&s.url===url);
       const targetId=live?.id??id,stamp=now();
       const sub:ChannelSubscription={id:targetId,account:actor.id,epoch:actor.epoch,caller,url,secret:signingKey,expires_at,verified_at:Date.now(),created_at:live?.created_at??stamp,updated_at:stamp};

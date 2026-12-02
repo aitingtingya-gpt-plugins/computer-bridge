@@ -15,9 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from .common import Error, Json, save
-from .module_dependencies import pin
+from .module_dependencies import download_module_wheel, persist_module_wheels, pin
 from .power import Power
+from .release_retention import MaintenanceBusy, cleanup_after_install, maintenance_lock
 from .update_artifacts import download
+from .update_control import FINISHED
 
 
 class Update:
@@ -77,8 +79,7 @@ class Update:
             name = self.job["module"]
             if kind in {"module_install", "module_update"}:
                 artifact = self.job["artifact"]
-                wheel = self.destination / artifact["file"]
-                await self.download(artifact, wheel)
+                wheel = await download_module_wheel(self.home, artifact, self.download)
                 modules[name] = {
                     "wheel": str(wheel),
                     "version": artifact["version"],
@@ -90,6 +91,7 @@ class Update:
                 enabled = [item for item in enabled if item != name]
             elif self.job.get("enabled", True) and name not in enabled:
                 enabled.append(name)
+        modules = persist_module_wheels(self.home, modules)
         self.state("installing", "安装独立环境")
         await asyncio.to_thread(venv.EnvBuilder(with_pip=True).create, self.destination / "env")
         python = self.destination / "env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -229,7 +231,20 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--job", type=Path, required=True)
     args = parser.parse_args()
-    asyncio.run(Update(args.job).run())
+    home = args.job.parent.parent.parent
+    # A replacement agent can start a second helper while an installation's
+    # service is switching. Wait for its lock and then re-read durable state.
+    while True:
+        try:
+            with maintenance_lock(home):
+                if json.loads(args.job.read_text(encoding="utf-8"))["state"] not in FINISHED:
+                    try:
+                        asyncio.run(Update(args.job).run())
+                    finally:
+                        cleanup_after_install(home)
+                return
+        except MaintenanceBusy:
+            time.sleep(1)
 
 
 if __name__ == "__main__":

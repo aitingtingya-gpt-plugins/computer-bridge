@@ -97,6 +97,7 @@ export class Updates {
       const id='u'+sequence;
       const value={id,target,kind,module,version:artifact?.version || current.version,state:'preparing',message:'准备更新',
         created_at:Date.now(),artifact,release:selected?.id,
+        ...(artifact?.target==='server-cloudflare'?{web_assets:selected?.manifest.artifacts.find((a:Artifact)=>a.target==='server-static')}:{}),
         enabled:kind==='module_update'?current?.enabled!==false:!['module_disable','module_remove'].includes(kind)};
       await tx.put({'update-sequence':sequence,['update-job:'+id]:value,['update-active:'+target]:id});
       return value;

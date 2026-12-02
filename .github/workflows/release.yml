@@ -42,7 +42,7 @@ jobs:
             echo "Release already exists; never replace its resources."
             exit 1
           fi
-      - name: Publish verified components
+      - name: Create verified release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -50,6 +50,119 @@ jobs:
           printf '\nSource commit: %s\n' "$GITHUB_SHA" >> release-notes.txt
           release_flags=()
           if [[ "$RELEASE_VERSION" == *-* ]]; then
-            release_flags+=(--prerelease --latest=false)
+            release_flags+=(--draft --prerelease --latest=false)
           fi
           gh release create "v${RELEASE_VERSION}" "${release_flags[@]}" --verify-tag --target "$GITHUB_SHA" --title "${RELEASE_VERSION}" --notes-file release-notes.txt "dist/release-${RELEASE_VERSION}/"*
+  install-windows:
+    name: Install packaged Windows client
+    needs: build
+    if: endsWith(github.ref_name, '-beta')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+      - name: Install the draft release against a local gateway
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import base64, json, os, re, socket, subprocess, sys, tempfile, time, uuid, zipfile
+          from pathlib import Path
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlencode
+          from urllib.request import build_opener, HTTPRedirectHandler, Request
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          http = build_opener(NoRedirect())
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          with tempfile.TemporaryDirectory(prefix="bridge-release-", dir=Path.home()) as tmp:
+              root = Path(tmp)
+              package = f"computer-bridge-{version}-install.zip"
+              gateway = f"computer-bridge-server-node-{version}.zip"
+              endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/releases"
+              releases = json.loads(subprocess.check_output(["gh", "api", endpoint]))
+              draft, = [r for r in releases if r["draft"] and r["tag_name"] == os.environ["GITHUB_REF_NAME"]]
+              for asset in draft["assets"]:
+                  if asset["name"] in (package, gateway):
+                      with (root / asset["name"]).open("wb") as output:
+                          subprocess.run(["gh", "api", f"{endpoint}/assets/{asset['id']}",
+                              "-H", "Accept: application/octet-stream"], stdout=output, check=True)
+              for name, target in ((package, root / "package"), (gateway, root / "gateway")):
+                  with zipfile.ZipFile(root / name) as archive:
+                      archive.extractall(target)
+              home, server, log = root / "bridge", root / "gateway", root / "install.log"
+              with socket.socket() as probe:
+                  probe.bind(("127.0.0.1", 0))
+                  port = probe.getsockname()[1]
+              origin = f"http://127.0.0.1:{port}"
+              secret = uuid.uuid4().hex
+              env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+              env.update(PUBLIC_URL=origin, PORT=str(port), HOST="127.0.0.1",
+                  BRIDGE_SECRET=secret, DATA_DIR=str(root / "data"), COMPUTER_BRIDGE_HOME=str(home),
+                  PYTHONUTF8="1")
+              subprocess.run(["cmd.exe", "/d", "/c", "npm", "ci", "--omit=dev", "--no-audit", "--no-fund"], cwd=server, env=env, check=True)
+              gateway_process = subprocess.Popen(["node", "build/server.mjs"], cwd=server, env=env)
+              installer = None
+              try:
+                  for attempt in range(100):
+                      try:
+                          with http.open(origin + "/health", timeout=2) as response:
+                              assert json.load(response)["version"] == version
+                          break
+                      except URLError:
+                          if gateway_process.poll() is not None:
+                              raise RuntimeError("The packaged Node gateway exited")
+                          time.sleep(.25)
+                  else:
+                      raise TimeoutError("The packaged Node gateway did not start")
+                  login = urlencode({"username": "admin", "password": secret}).encode()
+                  try:
+                      http.open(origin + "/manage", login, timeout=5)
+                      raise RuntimeError("The test gateway did not redirect after login")
+                  except HTTPError as redirect:
+                      if redirect.code != 303:
+                          raise
+                      cookie = redirect.headers["Set-Cookie"].split(";", 1)[0]
+                  csrf = json.loads(base64.b64decode(cookie.split("=", 1)[1].split(".", 1)[0]))["nonce"]
+                  entry = root / "package" / f"computer-bridge-{version}" / "windows" / "install.py"
+                  with log.open("wb") as out:
+                      installer = subprocess.Popen([sys.executable, str(entry), "--server",
+                          origin, "--name", "Release verification", "--no-browser"], env=env,
+                          stdout=out, stderr=subprocess.STDOUT)
+                  deadline = time.monotonic() + 480
+                  while installer.poll() is None and time.monotonic() < deadline:
+                      match = re.search(r'"pair_code":\s*"([A-F0-9]+)"', log.read_text(encoding="utf-8", errors="replace"))
+                      if match:
+                          form = urlencode({"action":"approve", "csrf":csrf, "code":match[1]}).encode()
+                          try:
+                              http.open(Request(origin + "/manage", form, headers={"Cookie":cookie}), timeout=5)
+                              raise RuntimeError("Pairing approval did not redirect")
+                          except HTTPError as redirect:
+                              if redirect.code != 303:
+                                  raise
+                          break
+                      time.sleep(1)
+                  if installer.wait(timeout=max(1, deadline - time.monotonic())):
+                      print(log.read_text(encoding="utf-8", errors="replace")[-3000:])
+                      raise RuntimeError("Windows installation failed")
+                  state = json.loads((home / "agent-status.json").read_text(encoding="utf-8"))
+                  assert state["connected"] and state["version"] == version
+                  print(f"Windows installed and registered against the packaged Node gateway: {version}")
+              finally:
+                  if installer is not None and installer.poll() is None:
+                      installer.kill()
+                      installer.wait()
+                  active = home / "active.json"
+                  if active.is_file():
+                      python = json.loads(active.read_text(encoding="utf-8"))["python"]
+                      subprocess.run([python, "-m", "computer_bridge", "stop"], env=env, timeout=20)
+                  gateway_process.terminate()
+                  gateway_process.wait(timeout=10)
