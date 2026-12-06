@@ -262,7 +262,7 @@ export async function authorizeChatLive(request:Request,env:ApplicationEnv):Prom
     if(!response.ok)return response;
     return {...(list?{scope:'list'}:{chat_id}),principal:(await response.json<Data>()).principal,expires_at:null};
   }
-  let actor:Data,expires_at:number|null=null,device_scope:string|undefined;
+  let actor:Data,expires_at:number|null=null,device_scope:string|undefined,workbench=false;
   if(authorization?.startsWith('Bearer ')) {
     const credential=authorization.slice(7);
     if(!list){const selected=await control(env,'chat-credential-action',{credential,action:'get',parameters:{chat_id}});if(!selected.ok)return selected;}
@@ -274,10 +274,11 @@ export async function authorizeChatLive(request:Request,env:ApplicationEnv):Prom
     const logged=await identity(request,env);
     if(!logged)return json({error:'login_required'},401);
     actor=logged;expires_at=logged.expires_at;
+    workbench=list&&url.searchParams.get('workbench')==='1';
     if(!list){const selected=await control(env,'chat-get',{chat_id},actor);if(!selected.ok)return selected;}
   }
-  if(list&&!device_scope){const access=await control(env,'chat-list-access',{},actor);if(!access.ok)return access;}
-  return {...(list?{scope:'list',device_scope}:{chat_id}),principal:{kind:'account',actor:{id:actor.id,epoch:actor.epoch}},expires_at};
+  if(list&&!device_scope&&!workbench){const access=await control(env,'chat-list-access',{},actor);if(!access.ok)return access;}
+  return {...(list?{scope:'list',device_scope,workbench}:{chat_id}),principal:{kind:'account',actor:{id:actor.id,epoch:actor.epoch}},expires_at};
 }
 
 async function chatApi(request:Request,env:ApplicationEnv,action:string):Promise<Response> {

@@ -1,16 +1,29 @@
-// Embedded in the human chat page alongside its existing HTTP and live clients.
-export const chatUnreadStyles = `
-.chat-list-item{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:7px}
-.chat-list-item strong,.chat-list-item .chat-list-meta{grid-column:1}
-.chat-list-item .chat-unread{grid-column:2;grid-row:1 / span 2;justify-self:end;border-radius:99px;padding:1px 6px;min-width:18px;background:#d13d4b;color:#fff;font:600 11px/17px system-ui;text-align:center}
+export const chatUnreadBadgeStyles = `
+.chat-unread{border-radius:99px;padding:1px 6px;min-width:18px;background:#d13d4b;color:#fff;font:600 11px/17px system-ui;text-align:center}
 .chat-unread[hidden]{display:none}
 `;
 
+export const chatUnreadStyles = `
+.chat-list-item{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:7px}
+.chat-list-item strong,.chat-list-item .chat-list-meta{grid-column:1}
+.chat-list-item .chat-unread{grid-column:2;grid-row:1 / span 2;justify-self:end}
+.chat-device-picker{flex:1;min-width:0;position:relative}
+.chat-device-picker:has(.chat-unread:not([hidden])) select{padding-inline-end:65px}
+.chat-device-picker .chat-unread{position:absolute;inset-inline-end:34px;top:50%;transform:translateY(-50%);pointer-events:none}
+`;
+
 export const chatUnreadScript = String.raw`
-  const badges=new Map(), dirtyBadges=new Set();
-  let listSocket=null,listReconnect=null,listBackoff=0,badgeTimer=null,fetchingBadges=false;
+  const badges=new Map(), unreadShell=window.top.bridgeWorkbench;
+  let stopListWatching=null;
   let visibleTail=0,tailGeneration=-1,readFrame=0,readSending=false,readRetry=null;
   const inactive=()=>document.hidden||window.bridgeWorkbenchActive===false||stopped||authExpired;
+  function showOtherUnread(){
+    const n=unreadShell.unreadTotal(device),badge=$('chat-other-unread');
+    badge.hidden=!n;setText(badge,n>99?'99+':String(n));
+    const label=n?'其他设备 '+n+' 条未读':'';
+    badge.title=label;
+    deviceSelect.setAttribute('aria-label',label?'选择电脑，'+label:'选择电脑');
+  }
   function applyCounts(row){
     const id=row.chat_id??row.id;if(!Number.isSafeInteger(row.ai_seq)||!Number.isSafeInteger(row.read_ai_seq))return;
     const old=badges.get(id);
@@ -21,45 +34,24 @@ export const chatUnreadScript = String.raw`
     setText(badge,n>99?'99+':String(n));
     badge.setAttribute('aria-label',n+' 条未读');badge.title=n+' 条未读';
   }
-  function badgeLater(delay=0){
-    if(badgeTimer===null&&!fetchingBadges&&dirtyBadges.size&&!inactive())badgeTimer=setTimeout(refreshBadges,delay);
+  function removeUnread(id){
+    list.querySelector('[data-chat-id="'+id+'"]')?.remove();
+    badges.delete(id);
   }
-  async function refreshBadges(){
-    badgeTimer=null;if(inactive()||fetchingBadges)return;
-    const ids=[...dirtyBadges].slice(0,100);if(!ids.length)return;
-    ids.forEach(id=>dirtyBadges.delete(id));fetchingBadges=true;let delay=0;
-    try{
-      const res=await api('unread',{chat_ids:ids});
-      const returned=new Set();for(const row of res.chats){returned.add(row.chat_id);applyCounts(row);}
-      for(const id of ids)if(!returned.has(id)){list.querySelector('[data-chat-id="'+id+'"]')?.remove();badges.delete(id);}
-    }catch{ids.forEach(id=>dirtyBadges.add(id));delay=2000;}
-    finally{fetchingBadges=false;badgeLater(delay);}
-  }
-  function refreshVisibleCounts(){
-    for(const row of list.querySelectorAll('[data-chat-id]'))dirtyBadges.add(row.dataset.chatId);
-    badgeLater();
-  }
-  function closeListSocket(){
-    clearTimeout(listReconnect);listReconnect=null;clearTimeout(badgeTimer);badgeTimer=null;
+  function closeListUnread(){
     clearTimeout(readRetry);readRetry=null;
-    if(listSocket){const s=listSocket;listSocket=null;s.onclose=null;s.close(1000,'List inactive');}
+    stopListWatching?.();stopListWatching=null;
   }
-  function connectListSocket(){
-    if(inactive()||listSocket)return;
-    const url=new URL('/chat/live?scope=list',location.href);url.protocol=url.protocol==='https:'?'wss:':'ws:';
-    const s=new WebSocket(url);listSocket=s;
-    s.onmessage=e=>{
-      if(s!==listSocket)return;let v;try{v=JSON.parse(e.data);}catch{return;}
-      if(v.type==='chat.list.ready'){listBackoff=0;refreshVisibleCounts();queueRead();}
-      if(v.type==='chat.list.changed'&&/^t[1-9]\d*$/.test(v.chat_id)&&list.querySelector('[data-chat-id="'+v.chat_id+'"]')){
-        dirtyBadges.add(v.chat_id);badgeLater();
+  function connectListUnread(){
+    if(inactive()||stopListWatching)return;
+    stopListWatching=unreadShell.watchUnread((row,snapshot)=>{
+      for(const value of snapshot||[row]){
+        if(value.removed)removeUnread(value.chat_id);
+        else applyCounts(value);
       }
-    };
-    s.onclose=e=>{
-      if(listSocket!==s)return;listSocket=null;
-      if([1008,4401,4403].includes(e.code)){authExpired=true;closeLive();errors(new Error('聊天授权已失效，请重新登录'));return;}
-      if(!inactive())listReconnect=setTimeout(connectListSocket,Math.min(1000*2**listBackoff++,15000));
-    };
+      showOtherUnread();queueRead();
+    });
+    showOtherUnread();
   }
   function canRead(){
     return chat&&tailGeneration===generation&&!inactive()&&document.hasFocus()&&messages.clientHeight>0

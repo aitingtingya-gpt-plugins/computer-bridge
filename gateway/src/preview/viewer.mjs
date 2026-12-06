@@ -18,13 +18,15 @@ function sniff(bytes){const b=bytes,head=String.fromCharCode(...b.subarray(0,12)
  if(b[0]===255&&b[1]===254||b[0]===254&&b[1]===255)return 'txt';return '';}
 async function fsAction(o,action,signal){const fs=o.filesystem,r=await fetch('/manage/files/action',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':fs.csrf},body:JSON.stringify({device:fs.device,path:fs.path,version:o.version,action}),signal});
  if([401,403].includes(r.status))forbidden(o.scope);
- if(!r.ok)throw Error(action==='preview_thumbnail'?'设备没有此格式的系统预览':'无法读取文件资料（'+r.status+'）');return r.json();}
+ if(!r.ok){const j=await r.json().catch(()=>null);if(j?.code==='file_changed')throw Object.assign(Error('文件已更新，请刷新后查看'),{code:j.code});
+ throw Error(action==='preview_thumbnail'?'设备没有此格式的系统预览':'无法读取文件资料（'+r.status+'）');}return r.json();}
 export async function openPreview(container,opts){
  active.get(container)?.();css();const o={...opts},scope=o.scope||document.documentElement.dataset.previewScope;if(!scope)throw Error('当前登录会话已失效');o.scope=scope;
  const controller=new AbortController(),signal=controller.signal,h=elt('section');h.className='bridge-preview';container.replaceChildren(h);const clean=[];
  let state;const close=()=>{if(signal.aborted)return;if(state)state.scroll=h.scrollTop;controller.abort();for(const f of clean.splice(0))try{f();}catch{}if(active.get(container)===close){active.delete(container);h.remove();}live.delete(handle);opts.signal?.removeEventListener('abort',close);};
  const handle={scope,close};active.set(container,close);live.add(handle);opts.signal?.addEventListener('abort',close,{once:true});if(opts.signal?.aborted){close();return close;}
- const ctx={signal,onClose:f=>clean.push(f),objectUrl:b=>{const u=URL.createObjectURL(b);clean.push(()=>URL.revokeObjectURL(u));return u;}};
+ function error(e){if(signal.aborted||h.dataset.previewError)return;h.dataset.previewError='true';h.replaceChildren(elt('p','无法预览：'+e.message));o.onError?.(e,h);}
+ const ctx={signal,error,onClose:f=>clean.push(f),objectUrl:b=>{const u=URL.createObjectURL(b);clean.push(()=>URL.revokeObjectURL(u));return u;}};
  h.setAttribute('aria-busy','true');h.textContent='正在打开…';
  try{
  if(o.filesystem&&(!o.version||!Number.isSafeInteger(o.size))){Object.assign(o,await fsAction(o,'preview_stat',signal));}
@@ -56,7 +58,7 @@ export async function openPreview(container,opts){
    if(pos<s.size){const more=elt('button','继续阅读');more.type='button';more.onclick=()=>{pos=Math.min(s.size,pos+256*1024);paint().catch(e=>{if(!signal.aborted)more.textContent=e.message;});};h.append(more);}};await paint();}
  else{const p=elt('p','此文件没有可用的内容解码器。');h.append(p,elt('small','文件头 · 十六进制'),elt('pre',[...part.slice(0,96)].map(n=>n.toString(16).padStart(2,'0')).join(' ')));}
  if(!signal.aborted&&state.scroll)h.scrollTop=state.scroll;
- }catch(e){if(!signal.aborted){h.replaceChildren(elt('p','无法预览：'+e.message));h.dataset.previewError='true';}}
+ }catch(e){error(e);}
  finally{h.setAttribute('aria-busy','false');}return close;
 }
 export async function getPreviewBlob(o){const scope=o.scope||document.documentElement.dataset.previewScope;if(!scope)throw Error('当前登录会话已失效');if(o.blob){await rememberBlob(scope,o.key,o.blob,o.version);return o.blob;}

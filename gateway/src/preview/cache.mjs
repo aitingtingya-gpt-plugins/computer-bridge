@@ -56,9 +56,13 @@ export function byteSource(o,signal){
     const promise=(async()=>{const whole=a===0&&b===total;
       const r=await fetch(u,{signal:controller.signal,credentials:'same-origin',cache:'no-store',headers:whole?{}:{Range:`bytes=${a}-${b-1}`}});
       if([401,403].includes(r.status))forbidden(scope);
-      if(!r.ok)throw Error(r.status===403?'文件访问权限已变化':r.status===409?'文件已更新，请刷新后查看':'读取失败（'+r.status+'）');
+      if(!r.ok){
+        if(r.status===409||fs&&r.status===400&&(await r.json().catch(()=>null))?.code==='file_changed')
+          throw Object.assign(Error('文件已更新，请刷新后查看'),{code:'file_changed'});
+        throw Error(r.status===403?'文件访问权限已变化':'读取失败（'+r.status+'）');
+      }
       if(!whole&&r.status!==206)throw Error('服务器没有返回请求的文件范围');
-      const bytes=await r.blob();if(bytes.size!==b-a)throw Error('文件长度已变化，请刷新后查看');
+      const bytes=await r.blob();if(bytes.size!==b-a)throw Object.assign(Error('文件长度已变化，请刷新后查看'),{code:'file_changed'});
       if(epoch(scope)===valid&&!controller.signal.aborted)await store({id:k,scope,access:Date.now(),blob:bytes,generation:valid});return bytes;})();
     const record={signal:controller.signal,promise};pending.set(k,record);
     try{return await promise;}finally{jobs.delete(job);signal.removeEventListener('abort',abort);if(pending.get(k)===record)pending.delete(k);}

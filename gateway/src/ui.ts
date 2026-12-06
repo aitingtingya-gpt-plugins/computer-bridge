@@ -30,8 +30,8 @@ export function devicesPage(computers: Data[], nonce: string, code: string, noti
   const available=[...new Set<string>((updateView.catalogue?.releases || []).flatMap((r:Data)=>r.manifest.artifacts.map((a:Data)=>a.module).filter(Boolean)))];
   const cards = computers.map(d => `<details class="device-card" data-device="${escape(d.id)}"${view.device===d.id?" open":""}><summary>
     <div class="device-top"><span class="device-icon">${d.system === "Windows" ? monitor : laptop}</span>
-      ${connectionBadge(d)}</div>
-    <h2 class="device-name">${escape(d.name)}</h2><div class="device-meta"><code>${escape(d.id)}</code><span>${escape(d.system === "Darwin" ? "macOS" : d.system || "电脑")}</span></div>
+      <h2 class="device-name" title="${escape(d.name)}">${escape(d.name)}</h2></div>
+    <div class="device-meta"><span class="device-system">${escape(d.system === "Darwin" ? "macOS" : d.system || "电脑")}</span><code>${escape(d.id)}</code>${connectionBadge(d)}</div>
     ${d.scopes?.chat!==false?`<a class="chat-device-link" aria-label="打开该设备的聊天" title="打开聊天" href="/chat?device=${encodeURIComponent(d.id)}" onclick="event.stopPropagation()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M4 5h16v12H9l-5 4z"/><path d="M7 9h10m-10 4h6"/></svg>聊天</a>`:''}
     ${(d.scopes?.filesystem||d.scopes?.terminal)?`<a class="chat-device-link" href="/manage/files?device=${encodeURIComponent(d.id)}" onclick="event.stopPropagation()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><path d="M3 6h7l2 2h9v12H3z"/></svg>远控</a>`:''}
     ${d.access?.workspaces.some((w:Data)=>workspaceStatus(w))?'<div class="field-note">工作区有待核实或异常路径</div>':''}
@@ -71,4 +71,7 @@ main{max-width:1216px;margin:48px auto;padding:0 28px}h1{font-size:30px;line-hei
 @media(max-width:1000px){.dashboard{grid-template-columns:minmax(0,1fr) 280px;gap:22px}.device-grid{grid-template-columns:1fr}}@media(max-width:700px){.topbar{height:64px;padding:0 20px}.topbar .top-label{display:none}main{margin:32px auto;padding:0 20px}h1{font-size:26px}.subtitle{font-size:13px;margin-bottom:26px}.dashboard{grid-template-columns:1fr}.device-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.device-card{padding:18px}.pair-card{margin-top:2px}.page-footer{flex-wrap:wrap}.auth-card{padding:22px}}@media(max-width:460px){.device-grid{grid-template-columns:1fr}.device-card{padding:22px}.password-controls{flex-direction:column}}
 `;
 
-export const cardStyles=`.device-card>summary{list-style:none;cursor:pointer;position:relative;padding-right:18px}.device-card>summary::-webkit-details-marker{display:none}.device-card>summary::after{content:"⌄";position:absolute;right:0;bottom:0;color:var(--muted);font-size:20px}.device-card[open]>summary::after{transform:rotate(180deg)}.device-card>summary .device-top{margin-bottom:12px}.device-body{margin-top:14px}`;
+export const cardStyles=`.device-card>summary{list-style:none;cursor:pointer;position:relative;padding-right:18px}.device-card>summary::-webkit-details-marker{display:none}.device-card>summary::after{content:"⌄";position:absolute;right:0;bottom:0;color:var(--muted);font-size:20px}.device-card[open]>summary::after{transform:rotate(180deg)}
+.device-card>summary .device-top{justify-content:flex-start;gap:9px;flex-wrap:nowrap;margin-bottom:8px}.device-top .device-icon{flex:none}.device-card>summary .device-name{min-width:0;min-height:0;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.device-card>summary .device-meta{gap:6px;flex-wrap:nowrap}.device-system{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.device-meta code{flex:none;white-space:nowrap}.device-meta .connection-controls{margin-inline-start:auto;gap:4px;flex:none;flex-wrap:nowrap;white-space:nowrap}.device-meta .measure-connection{padding-inline:5px}
+.device-body{margin-top:14px}`;

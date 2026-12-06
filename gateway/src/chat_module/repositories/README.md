@@ -37,7 +37,7 @@ CNB directory responses use `{type: "tree", entries: [...]}`, files use `{type: 
 
 ## Verification and limits
 
-`npm run check --prefix gateway` and `npm run test:chat --prefix gateway` include the repository tests. These are deterministic fixtures and security-boundary tests, not live platform authentication checks. Service integration covers stored-binding isolation, ignored injected credentials, no-binding behavior and ACL revocation while a read is in flight.
+`npm run check --prefix gateway` checks the public gateway source.
 
 Live checks performed during implementation:
 

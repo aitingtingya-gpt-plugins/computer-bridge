@@ -33,6 +33,20 @@ Delivery uses transactional attempt leases/tokens. New messages and claim/defer 
 
 `maintenance_statuses` in get/history/sync contains stable `cmN` IDs, an anchor message sequence, timestamps, state and display text. These rows scroll with conversation history and update in place. They are not pinned banners or fake mN messages. Waiting, running, complete and failed are distinguished. Idle requests now also create a timeline row. Missing/expired maintenance subscriptions remain visibly waiting; claiming shows inspection in progress, unchanged explicitly says no summary modification was needed, and new conversation activity records that the pending idle inspection was deferred. These rows do not increment message counts. TUI and web rendering merge them independently from dialogue, preserving quote/pending-input semantics.
 
-## Updating
+## Verification and rollout
 
-Keep a backup of persisted state and the previous executable release. Rolling back the maintenance path preserves the original messages, summaries and chat subscriptions.
+Run `npm run check` and `npm run build` in `gateway` to check and build the public source.
+
+The Python TUI suite adds palette-wide badges, device-display names, quotation contrast, full-width statusbar titles, grapheme-safe cross-line navigation and selected-text copy dispatch. Actual POSIX PTY runs cover mouse-selection and forwarded copy-key sequences. This is not physical macOS/Windows clipboard validation. Apple Terminal may consume Command-C before the PTY; no global keyboard hooks or automatic clipboard replacement on selection were added.
+
+Rollout remains gated on explicit publication/deployment approval, actual host event subscription, and target-terminal acceptance. Keep a backup of persisted state and the previous executable release. Rollback stops the new maintenance path without deleting original messages, summaries, or normal chat subscriptions. Do not claim completion while native copy or event integration is unverified.
+
+## Snapshot scale and fixed summary reads
+
+Snapshot and maintenance source fingerprints are stored in chunks of at most 100 messages and scanned in pages of 100. Claims scan retained raw history, preserve old summary citations, and may explicitly pin up to 100 additional historical citations. They do not rescan all compacted history. Chunk records are cleaned up on snapshot expiry, request completion/defer/lease expiry, and conversation deletion. Earlier inline records remain readable during upgrade.
+
+When a summary does not fit a context page, its reference points to `chat.working_context` with `section=summary`, `snapshot_id`, and `offset`. Concatenate the returned JSON text parts in exact source-range order before parsing; their revision remains fixed even if a new summary is saved. Each complete serialized response follows the same requested byte budget.
+
+## Installing from an active Bridge session
+
+The macOS installer drains active Bridge operations before switching releases. When starting it through computer.exec, launch it detached with stdin closed and output redirected to a dedicated log, then let the initiating operation finish. Waiting for the installer in that same foreground operation makes it wait for itself. Check the receipt, active release, fresh connection, and protected settings before validating the installed package; recover an uncertain operation rather than launching a second installer. Keep the user’s existing chat window running.

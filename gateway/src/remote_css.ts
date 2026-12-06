@@ -14,7 +14,7 @@ export const remoteCss=`
 #files .fm-preview-title h2{flex:1}
 #files .remote-profile input{display:block}
 #files .remote-profile small{display:block;margin:7px 0;color:var(--f-note)}
-#files[data-file-access=false] :is(#pathform,.fm-tools .fm-actions,.fm-filter,#reload,.places,.fm-split,#preview,.fm-summary,#fm-list-tools > :not(#term-left)){display:none!important}
+#files[data-file-access=false] :is(#pathform,.fm-tools .fm-actions,.fm-filter,#reload,.places,.fm-split,#preview,.fm-summary,#fm-list-tools > :not(#term-left,#fm-toolbar-toggle)){display:none!important}
 #files[data-file-access=false] .file-panes{display:flex}
 #files[data-file-access=false] #listpane{flex:1}
 #files[data-file-access=false] #listing:before{content:'此电脑已授权终端。点击上方终端按钮开始。';display:block;padding:18px;color:var(--f-note)}

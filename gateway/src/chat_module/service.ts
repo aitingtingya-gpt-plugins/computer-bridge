@@ -205,6 +205,32 @@ export class ChatService {
     const read_ai_seq=ai_seq?Math.min(ai_seq,await tx.get<number>('chat-reader:'+chat.id+':'+principalScope(actor))??0):0;
     return {ai_seq,read_ai_seq,unread_count:ai_seq-read_ai_seq};
   }
+  private async unreadRow(tx:KeyStore,chat:Conversation,actor:ChatPrincipal) {
+    return {chat_id:chat.id,device_id:chat.device_id,...await this.readProgress(tx,chat,actor)};
+  }
+  /** One list snapshot per workbench connection. Only conversation metadata and read cursors. */
+  async workbenchUnread(actor:ChatPrincipal):Promise<Data[]> {
+    return this.store.transaction(async tx=>{
+      await validateIdentity(this.accounts,this.store,actor,tx);
+      const allowed=new Map<string,boolean>(),rows:Data[]=[];
+      for(const [name,chat] of await tx.list<Conversation>({prefix:'chat:t'})){
+        if(!/^chat:t[1-9]\d*$/.test(name))continue;
+        if(!allowed.has(chat.device)){
+          try{await this.access(actor,chat.device,tx);allowed.set(chat.device,true);}
+          catch(e){if(!['device_forbidden','device_missing'].includes((e as Data).code))throw e;allowed.set(chat.device,false);}
+        }
+        if(allowed.get(chat.device))rows.push(await this.unreadRow(tx,chat,actor));
+      }
+      return rows;
+    });
+  }
+  async workbenchUnreadChange(id:string,device:string,actor:ChatPrincipal):Promise<Data> {
+    return this.store.transaction(async tx=>{
+      await this.access(actor,device,tx);
+      const chat=await tx.get<Conversation>(key(id));
+      return chat?this.unreadRow(tx,chat,actor):{chat_id:id,removed:true};
+    });
+  }
   /** Human-only bulk lookup. Never scan message history, and do not disclose inaccessible chats. */
   async unread(args:Data,actor:ChatPrincipal,boundDevice?:string):Promise<Data>{
     const ids=args.chat_ids;

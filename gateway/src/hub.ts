@@ -130,13 +130,15 @@ export class ComputerHubCore {
     if(identity.expires_at!==null && identity.expires_at<=Date.now())throw new Error('Chat login expired');
     if(identity.scope==='list'){
       const device=principal.kind==='device'?principal.device:identity.device_scope;
+      const workbench=identity.workbench===true&&principal.kind==='account'&&!device;
       if(device)await authorizeIdentity(this.accounts,this.ctx.storage,principal,device);
-      else if(principal.kind==='account')await this.accounts.assertChatEntry(principal.actor);
+      else if(principal.kind==='account'&&!workbench)await this.accounts.assertChatEntry(principal.actor);
       socket.serializeAttachment({kind:'chat',scope:'list',principal,...(principal.kind==='account'?{account:principal.actor.id}:{}),
-        device_id:device,expires_at:identity.expires_at});
+        device_id:device,expires_at:identity.expires_at,workbench});
       this.ctx.acceptWebSocket(socket,['chat-live','chat-list-live']);
       if(identity.expires_at!==null)await this.scheduler.schedule('chat-live',identity.expires_at);
-      socket.send(JSON.stringify({type:'chat.list.ready'}));return;
+      const chats=workbench?await this.chats.workbenchUnread(principal):undefined;
+      socket.send(JSON.stringify({type:'chat.list.ready',chats}));return;
     }
     const {chat}=await this.chats.action('get',{chat_id:identity.chat_id},principal);
     socket.serializeAttachment({kind:'chat',principal,...(principal.kind==='account'?{account:principal.actor.id}:{}),chat_id:chat.id,
@@ -147,13 +149,19 @@ export class ComputerHubCore {
   }
 
   private async notifyUnread(id:string,device:string,reader?:string):Promise<void>{
+    const workbenchCounts=new Map<string,Promise<Data>>();
     await Promise.all(this.ctx.getWebSockets('chat-list-live').map(async socket=>{
       const state=socket.deserializeAttachment() as Data;
       if((state.device_id&&state.device_id!==device)||(reader&&reader!==principalScope(state.principal)))return;
       try{
         if(state.expires_at!==null&&state.expires_at<=Date.now())throw new Error('Login expired');
-        await authorizeIdentity(this.accounts,this.ctx.storage,state.principal,device);
-        socket.send(JSON.stringify({type:'chat.list.changed',chat_id:id}));
+        let change:Data={chat_id:id};
+        if(state.workbench){
+          const key=state.account+':'+state.principal.actor.epoch;
+          if(!workbenchCounts.has(key))workbenchCounts.set(key,this.chats.workbenchUnreadChange(id,device,state.principal));
+          change=await workbenchCounts.get(key)!;
+        }else await authorizeIdentity(this.accounts,this.ctx.storage,state.principal,device);
+        socket.send(JSON.stringify({type:'chat.list.changed',...change}));
       }catch(e){if(!['device_forbidden','device_missing'].includes((e as Data).code))socket.close(1008,'Chat access expired');}
     }));
   }
@@ -202,7 +210,14 @@ export class ComputerHubCore {
   private closeChatSockets(account?:string,device?:string):void {
     for(const socket of this.ctx.getWebSockets('chat-live')) {
       const state=socket.deserializeAttachment() as Data;
+      if(device&&state.workbench)continue;
       if((!account||state.account===account)&&(!device||state.device_id===device||(state.scope==='list'&&!state.device_id)))socket.close(1008,'Chat access expired');
+    }
+  }
+  private refreshWorkbenchUnread(account?:string):void {
+    for(const socket of this.ctx.getWebSockets('chat-list-live')){
+      const state=socket.deserializeAttachment() as Data;
+      if(state.workbench&&(!account||state.account===account))socket.close(4001,'Chat device access changed');
     }
   }
 
@@ -573,6 +588,7 @@ export class ComputerHubCore {
         }
       }
       await this.recheckTerminals(value.user_id,device);
+      this.refreshWorkbenchUnread(value.user_id);
       return json({saved:true});
     }
     if(action==='list') return json(await this.list(actor,true));
@@ -592,7 +608,7 @@ export class ComputerHubCore {
       const device=await this.refs.raw(value.id);await this.accounts.assertAccess(actor,device,action==='remove'?'any':'chat');
       if(action==='remove') {
         if(actor.role==='admin') return json(await this.remove(value.id));
-        await this.accounts.revoke(actor.id,device);await this.stopHumanFileJobs(actor.id,device);await this.recheckTerminals(actor.id,device);this.closeChatSockets(actor.id,device);await this.approvals.revoke(actor.id,device);await this.chats.revoke(actor.id,device);return json({removed:true});
+        await this.accounts.revoke(actor.id,device);await this.stopHumanFileJobs(actor.id,device);await this.recheckTerminals(actor.id,device);this.closeChatSockets(actor.id,device);this.refreshWorkbenchUnread(actor.id);await this.approvals.revoke(actor.id,device);await this.chats.revoke(actor.id,device);return json({removed:true});
       }
       if(action==='rename') return json(await this.rename(value.id,value.name));
       if(action==='lock-mode') return json(await this.lockMode(value.id,value.enabled));
@@ -678,6 +694,7 @@ export class ComputerHubCore {
       const state=socket.deserializeAttachment() as Data;
       if(state.principal?.kind==='device' && state.device_id===result.device_id)socket.close(1008,'Device registration changed');
     }
+    if(actor.role==='user')this.refreshWorkbenchUnread(actor.id);
     return {registered: true, device_id: await this.refs.assign("c", result.device_id), name: result.name};
   }
 
@@ -888,6 +905,7 @@ export class ComputerHubCore {
         else await this.refs.forget(ref.id);
       }
     }
+    this.refreshWorkbenchUnread();
     return {removed: true};
   }
 

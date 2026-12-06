@@ -11,7 +11,9 @@ from .common import Error, Json
 SLICE = 512 * 1024
 
 def version(info: os.stat_result) -> str:
-    signature = f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+    # Windows stat() and fstat() agree on creation time, not always st_ctime_ns.
+    identity_time = info.st_birthtime_ns if os.name == "nt" else info.st_ctime_ns
+    signature = f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{identity_time}"
     return hashlib.blake2s(signature.encode(), digest_size=16).hexdigest()
 
 def read_preview(path: Path, args: Json) -> Json:
@@ -23,7 +25,7 @@ def read_preview(path: Path, args: Json) -> Json:
         tag = version(info)
         if args.get("version") and args["version"] != tag:
             raise Error("file_changed", "文件已经更改，请刷新目录")
-        result = {"version": tag, "name": path.name, "size": info.st_size,
+        result = {"version": tag, "name": path.name, "size": info.st_size, "modified": info.st_mtime_ns // 1_000_000,
                   "mime": mimetypes.guess_type(path.name)[0] or "application/octet-stream"}
         if args["action"] == "preview_stat":
             return result

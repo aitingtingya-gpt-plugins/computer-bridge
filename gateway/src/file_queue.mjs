@@ -47,22 +47,48 @@ async function direct(j,signal,progress,checkpoint){
   async close(){if(!w)return;await w.close();w=null;await checkpoint(position,hex(hash.clone().digest()))},async abort(){if(w)await w.abort().catch(()=>{});w=null}};
 }
 const names={queued:'等待中',checking:'正在校验',running:'传输中',paused:'已暂停',offline:'连接中断',failed:'失败',ready:'可保存',done:'已完成',external:'已交给浏览器',cancelled:'已取消',cancelling:'正在取消'};
+const finished=new Set(['done','external','cancelled']);
+function mountPortraitTray(root,jobs){
+ const workspace=root.closest('#files'),entries=[...workspace.querySelectorAll('#fm-phone-transfers,#fm-preview-transfers')];
+ const dialog=create('dialog'),heading=create('header'),title=create('h2','文件传输'),empty=create('p','没有文件传输'),close=create('button','完成');
+ dialog.id='fm-transfer-dialog';title.id='fm-transfer-title';dialog.setAttribute('aria-labelledby',title.id);
+ close.type='button';close.onclick=()=>dialog.close();heading.append(title,close);dialog.append(heading,empty);root.after(dialog);
+ let opener;
+ function paint(){const portrait=workspace.dataset.portrait==='true';let saving=0,pending=0;
+  for(const j of jobs.values())if(j.state==='ready')saving++;else if(!finished.has(j.state))pending++;
+  const hasEntries=!!root.childNodes.length;root.hidden=!hasEntries;empty.hidden=hasEntries;
+  const count=saving||pending,label=['文件传输',saving&&`${saving} 个待保存`,pending&&`${pending} 个未结束`].filter(Boolean).join('，');
+  for(const entry of entries){entry.hidden=!portrait||!hasEntries;if(entry.getAttribute('aria-label')!==label){entry.title=label;entry.setAttribute('aria-label',label);
+   entry.dataset.count=count>99?'99+':count?String(count):'';entry.dataset.ready=String(!!saving)}}
+  if(!portrait&&dialog.open)dialog.close();
+ }
+ for(const entry of entries){entry.setAttribute('aria-expanded','false');entry.onclick=()=>{
+  opener=entry;entry.setAttribute('aria-expanded','true');dialog.append(root);dialog.showModal();close.focus({preventScroll:true});
+ }}
+ dialog.onclick=e=>{if(e.target===dialog){const box=dialog.getBoundingClientRect();if(e.clientX<box.left||e.clientX>=box.right||e.clientY<box.top||e.clientY>=box.bottom)dialog.close()}};
+ dialog.onclose=()=>{dialog.before(root);opener.setAttribute('aria-expanded','false');if(workspace.dataset.portrait==='true'&&window.bridgeWorkbenchActive!==false){
+  const target=opener.hidden?workspace.querySelector(workspace.classList.contains('view-preview')?'#preview-download':'#fm-phone-path'):opener;target?.focus({preventScroll:true})}opener=null};
+ const changes=new MutationObserver(paint);changes.observe(workspace,{attributes:true,attributeFilter:['data-portrait']});changes.observe(root,{childList:true});
+ window.addEventListener('workbench:deactivate',()=>{if(dialog.open)dialog.close()});
+ root.setAttribute('aria-label','文件传输');paint();return paint;
+}
 export function mountTransferQueue({root,api,csrf,scope,onUploaded,cachedFile}){
  const db=records(scope),jobs=new Map(),runtime=new Map();const active=new Set();let disabled=false,loaded=false,stage;
+ const paintTray=mountPortraitTray(root,jobs);
  const base=()=>stage??=stageRoot(scope);
  function context(id){if(!runtime.has(id))runtime.set(id,{});return runtime.get(id)}
  async function persist(j){if(!jobs.has(j.id))return;j.updated=Date.now();await db.put({...j})}
- function render(){root.hidden=jobs.size===0;if(!root.hidden)root.setAttribute('aria-label','文件传输');
+ function render(){
   for(const j of jobs.values()){const r=context(j.id);if(!r.row){r.row=create('div');r.row.className='file-job';r.name=create('strong');r.state=create('span');r.prog=create('progress');r.speed=create('small');r.actions=create('span');r.actions.className='file-job-actions';r.row.append(r.name,r.state,r.prog,r.speed,r.actions);root.append(r.row)}
    r.name.textContent=(j.direction==='upload'?'↑ ':'↓ ')+j.name;r.name.title=j.path;r.prog.max=Math.max(1,j.size||1);r.prog.value=j.state==='done'||j.state==='ready'?r.prog.max:j.offset||0;
    r.state.textContent=names[j.state]+(j.error?' · '+j.error:'');r.speed.textContent=textSize(j.offset||0)+' / '+textSize(j.size||0)+(j.state==='running'&&r.speedValue?' · '+textSize(r.speedValue)+'/s':'');
    const signature=j.state+':'+(j.waitFile?'file':'');if(signature===r.controls)continue;r.controls=signature;r.actions.replaceChildren();
-   const btn=(title,fn)=>{const b=create('button',title);b.type='button';b.onclick=()=>Promise.resolve(fn()).catch(e=>{if(e.name!=='AbortError'){j.error=e.message;render()}});r.actions.append(b)};
+   const btn=(title,fn,className='')=>{const b=create('button',title);b.type='button';b.className=className;b.onclick=()=>Promise.resolve(fn()).catch(e=>{if(e.name!=='AbortError'){j.error=e.message;render()}});r.actions.append(b)};
    if(['running','checking','queued'].includes(j.state))btn('暂停',()=>pause(j));
    if(['paused','offline','failed'].includes(j.state))btn(j.waitFile?'选择原文件':'继续',()=>resume(j));
-   if(j.state==='ready')btn('保存文件',()=>exportJob(j));
+   if(j.state==='ready')btn('保存文件',()=>exportJob(j),'file-job-save');
    if(!['cancelled','done','external','cancelling'].includes(j.state))btn('取消',()=>cancel(j));else if(j.state!=='cancelling')btn('移除',()=>remove(j));
-  }}
+  }paintTray()}
  async function status(j,state,error=''){if(!jobs.has(j.id))return;j.state=state;j.error=error;render();await persist(j)}
  function progress(j,n){const r=context(j.id),now=performance.now();j.offset=n;if(!r.sample||n<r.sample.n)r.sample={n,t:now};if(now-r.sample.t>500){r.speedValue=Math.round((n-r.sample.n)*1000/(now-r.sample.t));r.sample={n,t:now}}
   if(!r.frame||now-r.frame>160){r.frame=now;render()}}

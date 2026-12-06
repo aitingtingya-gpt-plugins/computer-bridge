@@ -5,7 +5,7 @@ export function mountFileActions({root,api,current,selection,selectContext,navig
  place.after(title,marks);const panel=el('dialog');panel.className='remote-actions-dialog';root.append(panel);
  const commands=fileCommandMenu({root,el,button,current,selectContext,show}),action=commands.add,dismiss=commands.dismiss;
  let clip=null,era=0,activeFind=null,panelDevice='',visibleFind=false;
- function pick(mode){const {device:id,dir}=current(),rows=selection();if(!rows.length||!dir)return;clip={id,dir,mode,paths:rows.map(e=>e.path)};show((mode==='copy_items'?'已复制 ':'已剪切 ')+rows.length+' 项；在目标目录粘贴。');update()}
+ function pick(mode,rows=selection()){const {device:id,dir}=current();if(!rows.length||!dir)return;clip={id,dir,mode,paths:rows.map(e=>e.path)};show((mode==='copy_items'?'已复制 ':'已剪切 ')+rows.length+' 项；在目标目录粘贴。');update()}
  const copy=action('复制所选项目',()=>pick('copy_items')),cut=action('剪切所选项目',()=>pick('move_items')),paste=action('粘贴到此目录',()=>choosePaste());
  const toggleBookmark=async()=>{const {device:id,dir}=current(),has=bookmarks.get(id)?.includes(dir);if(!dir)return;const r=await api(has?'bookmark_remove':'bookmark_add',{path:dir},undefined,id);bookmarks.set(id,r.paths);if(id===current().device)paintMarks(id)};
  const favorite=action('收藏此目录',toggleBookmark),star=button(null,()=>toggleBookmark().catch(e=>show(e.message)));star.type='button';star.id='remote-bookmark';star.className='fm-tool';star.innerHTML='<svg class="fm-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="m12 3 2.7 5.6 6.2.9-4.5 4.4 1.1 6.2-5.5-2.9-5.5 2.9 1.1-6.2-4.5-4.4 6.2-.9Z"/></svg>';get('editpath').before(star);
@@ -40,5 +40,6 @@ export function mountFileActions({root,api,current,selection,selectContext,navig
   }catch(e){note.textContent=e.message}finally{stop.disabled=true;start.disabled=false}}
  }
  function clear(){++era;for(const j of jobs)j.stop();clip=null;bookmarks.clear();marks.replaceChildren();title.hidden=true;dismiss();if(panel.open)panel.close()}
- return {device,update,clear}
+ return {device,update,clear,find:openSearch,copyItems:rows=>pick('copy_items',rows),cutItems:rows=>pick('move_items',rows),
+  paste:()=>paste.click(),canPaste:()=>!paste.disabled,bookmarks:()=>bookmarks.get(current().device)||[]}
 }

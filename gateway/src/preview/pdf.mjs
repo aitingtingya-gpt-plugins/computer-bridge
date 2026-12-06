@@ -8,7 +8,7 @@ if(!file)throw Error('缺少 PDF 字体或解码器：'+filename);return file.sl
 export async function pdfPreview(src,host,ctx,state){
  const pdf=await import('/preview/v1/pdf-6.5.438/pdf.min.mjs');ctx.signal.throwIfAborted();
  pdf.GlobalWorkerOptions.workerSrc=base+'pdf.worker.min.mjs';
- const head=await src.read(0,Math.min(src.size,STEP)),fail=e=>{if(!ctx.signal.aborted){host.textContent=e.message;void task.destroy();}};
+ const head=await src.read(0,Math.min(src.size,STEP)),fail=e=>{if(!ctx.signal.aborted){ctx.error(e);void task.destroy();}};
  let range;if(head.length<src.size){range=new pdf.PDFDataRangeTransport(src.size,head);range.requestDataRange=(a,b)=>{src.read(a,b).then(bytes=>{if(!ctx.signal.aborted)range.onDataRange(a,bytes);}).catch(fail);};}
  const task=pdf.getDocument({...(range?{range,rangeChunkSize:STEP}:{data:head}),disableStream:true,disableAutoFetch:true,enableXfa:false,isEvalSupported:false,
   disableWorkerRendering:true,useWorkerFetch:false,BinaryDataFactory:Resources,cMapUrl:base,cMapPacked:true,standardFontDataUrl:base,wasmUrl:base,iccUrl:base});

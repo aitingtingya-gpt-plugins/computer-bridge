@@ -44,6 +44,8 @@ Reading `chat.context` or resuming a chat does not make its anchor a new incomin
 
 For delayed work or recovery, separately inspect newer user directions, including cancellations and permission changes. Do not use a historical snapshot to restore superseded authority. Several pending inputs may be handled together and answered naturally, without a separate acknowledgment or reply for every message. Explicit quotation is a navigation relationship, not an execution-completion signal.
 
-## Migration
+## Migration and checks
 
 The new summary records are additive. Existing conversations have no invented summary, and unknown historical authors stay unknown. Existing raw history is not retrospectively rewritten merely to create a summary. Conversation deletion removes summary versions and their deduplication receipts along with the conversation's other records.
+
+Run `npm run check` in `gateway` to check the public source. Confirm summary generation and attachment reads with the actual external host you use.

@@ -78,7 +78,8 @@ class HumanFiles:
             rows: list[Json] = []
             for item in entries[offset:offset + PAGE]:
                 try:
-                    info = item.stat()
+                    # Windows DirEntry.stat() does not provide the file identity used by previews.
+                    info = os.stat(item.path) if os.name == "nt" else item.stat()
                 except OSError:
                     rows.append({"name": item.name, "path": item.path, "kind": "unavailable"})
                     continue

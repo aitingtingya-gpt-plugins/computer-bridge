@@ -1,5 +1,7 @@
 // Each section keeps its live document: drafts, directory navigation, readers and scroll anchors
 // survive section changes. Only the first visit creates a document; inactive sections pause work.
+import {chatUnreadBadgeStyles} from './chat_unread_ui';
+
 const marks:Record<string,string>={
  devices:'<rect x="3" y="4" width="18" height="13" rx="2.5"/><path d="M8 21h8m-4-4v4"/>',
  chat:'<path d="M4 16.7V7a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-6l-5 4v-4H5a1 1 0 0 1-1-.3Z"/><path d="M8 9h8m-8 4h5"/>',
@@ -9,9 +11,11 @@ const marks:Record<string,string>={
 export function workbenchNav(scope:string,expires:number):string{
  return '<nav class="wb-nav" aria-label="工作台" data-scope="'+scope+'" data-expires="'+expires+'">'+
  [['devices','/manage','设备'],['chat','/chat','聊天'],['files','/manage/files','远控'],['settings','/manage/settings','设置']].map(([key,url,label])=>
- '<a data-area="'+key+'" href="'+url+'" title="'+label+'"><span class="wb-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">'+marks[key]+'</svg></span><span>'+label+'</span></a>').join('')+'</nav>';
+ '<a data-area="'+key+'" href="'+url+'" title="'+label+'"><span class="wb-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">'+marks[key]+'</svg>'+
+ (key==='chat'?'<span class="chat-unread wb-chat-unread" hidden></span>':'')+'</span><span>'+label+'</span></a>').join('')+'</nav>';
 }
 export const workbenchCss=`
+${chatUnreadBadgeStyles}
 
 .wb-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .wb-panel .dashboard{display:block}.fleet-toolbar,.fleet-toolbar>div,.fleet-heading{display:flex;align-items:center;gap:8px}.fleet-toolbar,.fleet-heading{justify-content:space-between}.fleet-toolbar{margin:0 0 20px;font-size:13px;color:var(--muted)}
@@ -24,6 +28,7 @@ body.management-page:has(.wb-nav){--rail:78px;--bottom:0px;--ink:#172c2b;--accen
 .wb-nav{position:absolute;z-index:6;inset:0 auto 0 0;width:var(--rail);padding:18px 7px 12px;display:flex;align-items:center;flex-direction:column;gap:5px;background:#f0f4f1;border-right:1px solid var(--line)}
 .wb-nav>a{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-height:57px;width:60px;text-align:center;color:#63736d;border-radius:13px;font-size:11px;font-weight:550;line-height:1.4}
 .wb-nav>a:hover{background:#e3ece6;color:#245943}.wb-nav>a[aria-current=page]{background:#d8ebe0;color:#14533f}.wb-nav>a:last-child{margin-top:auto}.wb-nav .wb-icon,.wb-nav svg{display:block;width:23px;height:23px;flex:none}
+.wb-nav .wb-icon{position:relative;isolation:isolate}.wb-chat-unread{position:absolute;z-index:1;inset-inline-start:50%;bottom:calc(100% - 5px);pointer-events:none}
 body.management-page>main.wb-panel,body.management-page>.wb-frame{position:absolute;inset:0 0 var(--bottom) var(--rail);height:auto;width:auto;max-width:none;min-height:0;min-width:0;margin:0;padding:clamp(16px,3vw,44px);overflow:auto;overscroll-behavior:contain;}
 body.management-page iframe.wb-frame{border:0;padding:0;width:calc(100% - var(--rail));height:calc(100% - var(--bottom));background:#fafbf9}
 body.management-page>main.wb-panel[hidden],.wb-frame[hidden]{display:none!important}
@@ -56,6 +61,56 @@ window.bridgeWorkbenchActive=!embedded||!window.frameElement?.hidden;
 const section=p=>({'/manage':'devices','/chat':'chat','/manage/files':'files','/manage/profile':'settings','/manage/accounts':'settings','/manage/settings':'settings'})[p];
 const own=section(location.pathname);
 const address=()=>location.pathname+location.search+location.hash;
+function unreadFeed(nav){
+ const link=nav.querySelector('[data-area=chat]'),badge=link.querySelector('.wb-chat-unread'),listeners=new Set();
+ let socket=null,timer=null,backoff=0,closed=false,rows=new Map(),ready=false;
+ function total(except){
+  let n=0;for(const row of rows.values())if(!row.removed&&row.device_id!==except)n+=row.ai_seq-row.read_ai_seq;
+  return n;
+ }
+ function render(){
+  const n=total();badge.hidden=!n;badge.textContent=n>99?'99+':String(n);
+  link.setAttribute('aria-label',n?'聊天，'+n+' 条未读':'聊天');
+ }
+ function merge(target,row){
+  const old=target.get(row.chat_id);
+  const value=row.removed?row:old?.removed?old:{...row,ai_seq:Math.max(old?.ai_seq??0,row.ai_seq),read_ai_seq:Math.max(old?.read_ai_seq??0,row.read_ai_seq)};
+  target.set(row.chat_id,value);return value;
+ }
+ function connect(){
+  clearTimeout(timer);timer=null;
+  if(closed||document.hidden||socket)return;
+  const url=new URL('/chat/live?scope=list&workbench=1',location.href);url.protocol=url.protocol==='https:'?'wss:':'ws:';
+  const active=new WebSocket(url),pending=new Map();socket=active;
+  let initialized=false;
+  active.onmessage=event=>{
+   if(socket!==active)return;
+   const value=JSON.parse(event.data);
+   if(value.type==='chat.list.ready'){
+    const next=new Map(value.chats.map(row=>[row.chat_id,row]));
+    for(const row of pending.values())merge(next,row);
+    for(const [id,row] of rows)if(!row.removed&&!next.has(id))next.set(id,{chat_id:id,removed:true});
+    rows=next;pending.clear();ready=initialized=true;backoff=0;render();
+    for(const fn of listeners)fn(null,[...rows.values()]);
+   }else if(value.type==='chat.list.changed'){
+    if(!initialized){merge(pending,value);return;}
+    const row=merge(rows,value);render();
+    for(const fn of listeners)fn(row);
+   }
+  };
+  active.onclose=event=>{
+   if(socket!==active)return;socket=null;
+   if(event.code===1008){stop();return;}
+   if(!closed&&!document.hidden)timer=setTimeout(connect,event.code===4001?0:Math.min(1000*2**backoff++,15000));
+  };
+ }
+ function suspend(){clearTimeout(timer);timer=null;const active=socket;socket=null;active?.close(1000,'Workbench inactive');}
+ function stop(){closed=true;suspend();const removed=[...rows.keys()].map(chat_id=>({chat_id,removed:true}));rows.clear();render();for(const fn of listeners)fn(null,removed);}
+ document.addEventListener('visibilitychange',()=>{if(document.hidden)suspend();else connect();});
+ addEventListener('pagehide',suspend);
+ addEventListener('pageshow',connect);
+ return {connect,stop,unreadTotal:total,watchUnread(fn){listeners.add(fn);if(ready)fn(null,[...rows.values()]);return ()=>listeners.delete(fn);}};
+}
 function start(){
  const nav=document.querySelector('.wb-nav');if(!nav)return;
  const scope=nav.dataset.scope;document.documentElement.dataset.previewScope=scope;
@@ -72,11 +127,12 @@ function start(){
  document.addEventListener('submit',e=>{const f=e.target;if(f.method==='post'){f.target='_top';if(e.submitter?.value==='logout'||(f.action.includes('/manage/profile')&&f.elements.password?.value))w.bridgeWorkbench.clear();}},true);
  window.bridgeWorkbenchAddress=url=>w.bridgeWorkbench.address(window,url);
  if(embedded)return;
+ const unread=unreadFeed(nav);
  const first={key:own,node:panel,win:window,url:address()},views=new Map([[own,first]]);
  let current=first,expired=false;
  function inform(v,active){if(!v?.win||v.win.bridgeWorkbenchActive===active)return;v.win.bridgeWorkbenchActive=active;v.win.dispatchEvent(new v.win.Event(active?'workbench:activate':'workbench:deactivate'));}
  function updateNav(){for(const a of nav.querySelectorAll('a')){if(a.dataset.area===current.key)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');}document.title=nav.querySelector('[aria-current]')?.title+' · Computer Bridge';}
- function clear(){for(const v of views.values())v.win?.dispatchEvent(new v.win.Event('workbench:clear'));try{localStorage.setItem('bridge:logout',scope+':'+Date.now());}catch{}}
+ function clear(){unread.stop();for(const v of views.values())v.win?.dispatchEvent(new v.win.Event('workbench:clear'));try{localStorage.setItem('bridge:logout',scope+':'+Date.now());}catch{}}
  function invalidate(){if(expired)return;expired=true;for(const v of views.values()){v.node.hidden=true;inform(v,false);}clear();location.replace('/manage');}
  const expires=Number(nav.dataset.expires);function deadline(){const left=expires-Date.now();if(left<=0)invalidate();else setTimeout(deadline,Math.min(2140000000,left));}if(expires)deadline();
  const channelKey='bridge:workbench-session';try{localStorage.setItem(channelKey,scope);}catch{}
@@ -92,11 +148,20 @@ function start(){
   const desired=fromNav?v.url:exact;if(v.url!==desired){v.url=desired;v.win?.dispatchEvent(new v.win.CustomEvent('workbench:navigate',{detail:desired}));}
   if(push&&address()!==desired)history.pushState({section:key},'',desired);updateNav();
  }
- window.bridgeWorkbench={go,clear,invalidate,address(child,url){const v=[...views.values()].find(item=>item.win===child)||[...views.values()].find(item=>item.node.contentWindow===child);if(!v||section(new URL(url,location.origin).pathname)!==v.key)return;
+ window.bridgeWorkbench={go,clear,invalidate,watchUnread:unread.watchUnread,unreadTotal:unread.unreadTotal,address(child,url){const v=[...views.values()].find(item=>item.win===child)||[...views.values()].find(item=>item.node.contentWindow===child);if(!v||section(new URL(url,location.origin).pathname)!==v.key)return;
   v.url=url;if(v===current)nativeReplace({section:v.key},'',url);}};
  addEventListener('popstate',()=>go(address()));
- function resize(){const vv=visualViewport;if(!vv||vv.scale!==1)return;document.body.style.setProperty('--wb-visible-height',vv.height+'px');document.body.style.setProperty('--wb-visible-top',vv.offsetTop+'px');}visualViewport?.addEventListener('resize',resize);visualViewport?.addEventListener('scroll',resize);resize();
- updateNav();
+ function resize(){
+  const vv=visualViewport,field=current.win?.document.activeElement,style=document.body.style;
+  const editing=field?.isContentEditable||field?.matches('textarea:not([readonly]),input:not([readonly]):is(:not([type]),[type=text],[type=search],[type=password],[type=email],[type=url],[type=tel],[type=number])');
+  // Rotating an iOS home-screen window can leave a safe-area-sized visual offset with no keyboard.
+  if(!editing||vv?.scale!==1||innerHeight-vv.height<=100){
+   style.removeProperty('--wb-visible-height');style.removeProperty('--wb-visible-top');return;
+  }
+  style.setProperty('--wb-visible-height',vv.height+'px');style.setProperty('--wb-visible-top',vv.offsetTop+'px');
+ }
+ addEventListener('resize',resize);visualViewport?.addEventListener('resize',resize);visualViewport?.addEventListener('scroll',resize);resize();
+ updateNav();unread.connect();
 }
 window.bridgeWorkbenchInit=start;
 })();</script>`;

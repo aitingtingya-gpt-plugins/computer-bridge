@@ -42,21 +42,21 @@ jobs:
             echo "Release already exists; never replace its resources."
             exit 1
           fi
-      - name: Create verified release
+      - name: Create verified release draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp "docs/release-${RELEASE_VERSION}.md" release-notes.txt
           printf '\nSource commit: %s\n' "$GITHUB_SHA" >> release-notes.txt
-          release_flags=()
+          release_flags=(--draft --latest=false)
           if [[ "$RELEASE_VERSION" == *-* ]]; then
-            release_flags+=(--draft --prerelease --latest=false)
+            release_flags+=(--prerelease)
           fi
           gh release create "v${RELEASE_VERSION}" "${release_flags[@]}" --verify-tag --target "$GITHUB_SHA" --title "${RELEASE_VERSION}" --notes-file release-notes.txt "dist/release-${RELEASE_VERSION}/"*
   install-windows:
     name: Install packaged Windows client
     needs: build
-    if: endsWith(github.ref_name, '-beta')
+    if: endsWith(github.ref_name, '-beta') || !contains(github.ref_name, '-')
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -156,6 +156,21 @@ jobs:
                   state = json.loads((home / "agent-status.json").read_text(encoding="utf-8"))
                   assert state["connected"] and state["version"] == version
                   print(f"Windows installed and registered against the packaged Node gateway: {version}")
+                  fixture_dir = root / "preview-fixture"
+                  fixture_dir.mkdir()
+                  fixture = fixture_dir / "预览 文件.txt"
+                  fixture_bytes = "Computer Bridge preview\n中文\n".encode()
+                  fixture.write_bytes(fixture_bytes)
+                  list_body = json.dumps({"device": "c1", "action": "list", "path": str(fixture_dir)}).encode()
+                  list_req = Request(origin + "/manage/files/action", list_body,
+                      {"Cookie": cookie, "Content-Type": "application/json", "X-CSRF-Token": csrf})
+                  with http.open(list_req, timeout=15) as response:
+                      entry, = json.load(response)["entries"]
+                  query = urlencode({"device": "c1", "path": entry["path"], "version": entry["version"]})
+                  preview_req = Request(origin + "/manage/files/preview-data?" + query, headers={"Cookie": cookie})
+                  with http.open(preview_req, timeout=15) as response:
+                      assert response.read() == fixture_bytes
+                  print("Windows installed client preview matches original bytes")
               finally:
                   if installer is not None and installer.poll() is None:
                       installer.kill()
