@@ -10,6 +10,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 import zipfile
 from packaging.version import Version
@@ -25,9 +26,44 @@ def archive(source: Path, output: Path) -> None:
                 package.write(path, path.relative_to(source))
 
 
+def build_node_runtime(stage: Path, output: Path, version: str) -> Path:
+    server = stage / "server"
+    shutil.copytree(ROOT / "gateway/build", server / "build")
+    for name in (".env.example", "cluster.example.mjs", "cluster.example.json", "Caddyfile.example"):
+        shutil.copyfile(ROOT / "gateway" / name, server / name)
+    shutil.copyfile(ROOT / "scripts/transfer_file.py", server / "transfer_file.py")
+    (server / "docs").mkdir()
+    for name in ("file-transfer.md", "attachment-http.md", "chat-modes.md", "multi-server.md"):
+        shutil.copyfile(ROOT / "docs" / name, server / "docs" / name)
+    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        shutil.copyfile(ROOT / name, server / name)
+    package = {
+        "name": "computer-bridge-server-runtime",
+        "version": version,
+        "private": True,
+        "type": "module",
+        "engines": {"node": ">=24"},
+        "scripts": {
+            "start": "node --env-file=.env build/launcher.mjs",
+            "cluster": "node --env-file-if-exists=.env build/cluster.mjs",
+        },
+        "dependencies": {"ws": "8.21.0"},
+    }
+    (server / "package.json").write_text(json.dumps(package, indent=2) + "\n", encoding="utf-8")
+    subprocess.run(
+        ["npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"],
+        cwd=server,
+        check=True,
+    )
+    server_zip = output / f"computer-bridge-server-node-{version}.zip"
+    archive(server, server_zip)
+    return server_zip
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--release-version")
+    parser.add_argument("--node-only", action="store_true", help="Build the standalone Node server archive")
     args = parser.parse_args()
     version = runpy.run_path(str(ROOT / "src/computer_bridge/__init__.py"))["__version__"]
     python_version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
@@ -36,6 +72,11 @@ def main() -> None:
     release_version = args.release_version or version
     output = ROOT / "dist" / ("release-" + release_version)
     output.mkdir(parents=True, exist_ok=True)
+    if args.node_only:
+        subprocess.run(["npm", "run", "build"], cwd=ROOT / "gateway", check=True)
+        with tempfile.TemporaryDirectory(prefix="bridge-node-release-") as stage:
+            print(build_node_runtime(Path(stage), output, version))
+        return
     stage = ROOT / "local" / ("release-build-" + release_version)
     if stage.exists():
         shutil.rmtree(stage)
@@ -63,30 +104,7 @@ def main() -> None:
         shutil.copyfile(ROOT / 'docs' / name, client / 'docs' / name)
     client_zip = output / f"computer-bridge-client-{version}.zip"
     archive(client, client_zip)
-    server = stage / "server"
-    shutil.copytree(ROOT / "gateway/build", server / "build")
-    shutil.copyfile(ROOT / 'scripts/transfer_file.py', server / 'transfer_file.py')
-    (server / 'docs').mkdir()
-    for name in ('file-transfer.md', 'attachment-http.md', 'chat-modes.md'):
-        shutil.copyfile(ROOT / 'docs' / name, server / 'docs' / name)
-    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
-        shutil.copyfile(ROOT / name, server / name)
-    package = {
-        "name": "computer-bridge-server-runtime",
-        "version": version,
-        "private": True,
-        "type": "module",
-        "engines": {"node": ">=24"},
-        "dependencies": {"ws": "8.21.0"},
-    }
-    (server / "package.json").write_text(json.dumps(package, indent=2) + "\n", encoding="utf-8")
-    subprocess.run(
-        ["npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"],
-        cwd=server,
-        check=True,
-    )
-    server_zip = output / f"computer-bridge-server-node-{version}.zip"
-    archive(server, server_zip)
+    server_zip = build_node_runtime(stage, output, version)
     updater = stage / "updater"
     for name in ("computer", "node", "cloudflare"):
         (updater / name).mkdir(parents=True)
@@ -144,6 +162,7 @@ def main() -> None:
                 str(ROOT / "gateway/node_modules/.bin/wrangler"),
                 "deploy",
                 "--dry-run",
+                "--minify",
                 "--config",
                 str(path),
                 "--outdir",

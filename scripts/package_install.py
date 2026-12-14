@@ -27,7 +27,7 @@ def main() -> None:
     shutil.copyfile(ROOT / "适配协议.md", folder / "适配协议.md")
     shutil.copyfile(ROOT / "docs/更新与模块协议.md", folder / "更新与模块协议.md")
     (folder / 'docs').mkdir()
-    for name in ('chat.md','chat-terminal.md','chat-modes.md','file-transfer.md','attachment-http.md'):
+    for name in ('chat.md','chat-terminal.md','chat-modes.md','file-transfer.md','attachment-http.md','multi-server.md'):
         shutil.copyfile(ROOT / 'docs' / name, folder / 'docs' / name)
     (folder / 'scripts').mkdir()
     shutil.copyfile(ROOT / 'scripts/transfer_file.py', folder / 'scripts/transfer_file.py')
@@ -57,7 +57,12 @@ def main() -> None:
                 shutil.copyfile(ROOT / "installers/source" / name, client / name)
                 (client / name).chmod(0o755)
     server = folder / "server"
-    shutil.copytree(ROOT / "gateway/src", server / "src", ignore=shutil.ignore_patterns("index-work-tree.ts", "tests", "__tests__"))
+    exclude = shutil.ignore_patterns(
+        "index-work-tree.ts", "tests", "__tests__", "*.test.*", "*.spec.*",
+        "node_modules", "__pycache__", ".env*", ".dev.vars*", ".wrangler", ".DS_Store",
+    )
+    for directory in ("src", "failover", "adapters"):
+        shutil.copytree(ROOT / "gateway" / directory, server / directory, ignore=exclude)
     shutil.copytree(ROOT / "gateway/public", server / "public")
     shutil.copytree(ROOT / "gateway/licenses", server / "licenses")
     shutil.copyfile(ROOT / 'scripts/transfer_file.py', server / 'transfer_file.py')
@@ -65,12 +70,15 @@ def main() -> None:
         "build.mjs",
         "licenses.mjs",
         "build-chat.mjs",
+        "build-cf-assets.mjs",
         "build-files.mjs",
         "build-preview.mjs",
         "build-transfer-client.mjs",
         "LICENSE",
         "tsconfig.json",
         ".env.example",
+        "cluster.example.mjs",
+        "cluster.example.json",
         "Caddyfile.example",
         "Dockerfile",
         ".dockerignore",
@@ -84,10 +92,10 @@ def main() -> None:
         "prebuild": "node build-transfer-client.mjs",
         "build": "node build.mjs",
         "start": "node --env-file=.env build/launcher.mjs",
+        "cluster": "node --env-file-if-exists=.env build/cluster.mjs",
         "check": "tsc --noEmit",
-        "deploy:cloudflare": "npx --yes wrangler@4.154.0 deploy --config wrangler.example.jsonc",
+        "deploy:cloudflare": "wrangler deploy --config wrangler.example.jsonc",
     }
-    package["devDependencies"].pop("wrangler", None)
     for group in ("dependencies", "devDependencies"):
         package[group] = {
             name: lock["packages"]["node_modules/" + name]["version"] for name in package[group]

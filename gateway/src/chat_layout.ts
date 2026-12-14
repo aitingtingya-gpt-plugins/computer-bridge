@@ -87,9 +87,9 @@ export const chatLayoutScript=String.raw`<script>
  }
  // Browser image decode, font layout and expandable approvals can resize earlier rows after insertion.
  const contentObserver=new ResizeObserver(()=>{if(window.bridgeWorkbenchActive!==false && !restoring && !stopped && reading && Math.abs(reading.top-messages.scrollTop)<1)restore(reading);});
- function watch(node){contentObserver.observe(node);}
+ function watch(node){contentObserver.observe(node,{box:'border-box'});}
  function capture(){if(reading?.generation===window.bridgeChatView.generation() && Math.abs(reading.top-messages.scrollTop)<1){restore(reading);return reading;}return remember();}
- window.bridgeChatLayout={capture,restore,isCompact:()=>narrow.matches,resizeComposer:schedule,watch,unwatch:()=>contentObserver.disconnect()};
+ window.bridgeChatLayout={capture,restore,isCompact:()=>narrow.matches,resizeComposer:schedule,watch,unwatch:node=>node?contentObserver.unobserve(node):contentObserver.disconnect()};
  function attr(node,name,value){value=String(value);if(node.getAttribute(name)!==value)node.setAttribute(name,value);}
  function style(name,value){if(layout.style.getPropertyValue(name)!==value)layout.style.setProperty(name,value);}
  function apply(){

@@ -83,6 +83,7 @@ from .chat_themes import (
     theme_style,
 )
 from .chat_themes import names as THEMES
+from .chat_timers import edit_command, timer_details, timer_notice
 from .chat_transcript import (
     ChatTranscript,
     TranscriptWindow,
@@ -1016,10 +1017,11 @@ class ChatTerminal:
         task.add_done_callback(self.dialog_tasks.discard)
 
     def render(self, messages: list[Json] | None = None, *, reset: bool = False,
-               maintenance_statuses: list[Json] | None = None, plan_reviews: list[Json] | None = None) -> None:
+               maintenance_statuses: list[Json] | None = None, plan_reviews: list[Json] | None = None,
+               timers: Json | None = None) -> None:
         self.transcript.update(messages or (), reset=reset, older=self.has_older, history_state=self.history_state,
             history_complete=bool(self.messages) and self.first_cursor == 1 and not self.has_older,
-            maintenance_statuses=maintenance_statuses, plan_reviews=plan_reviews or ())
+            maintenance_statuses=maintenance_statuses, plan_reviews=plan_reviews or (), timers=timers)
         self.application.invalidate()
 
     def cancel_channel_watch(self, *, dismiss: bool = False) -> None:
@@ -1347,7 +1349,8 @@ class ChatTerminal:
                     self.render()
                     return
             before, cursor = self.first_cursor, self.sync_cursor
-            result = await self.client.action("history", chat_id=own[2], before=before, limit=50)
+            result = await self.client.action("history", chat_id=own[2], before=before, limit=50,
+                                              **self.transcript.timer_cursor())
             async with self.refreshing:
                 if own != self.view_key() or before != self.first_cursor:
                     return
@@ -1890,7 +1893,7 @@ class ChatTerminal:
             if failures and not self.input.text:
                 self.input.text = str(failures[-1].get("text", ""))
             self.notice = "已打开 " + chat_id + "。/connect 可通知 Dot 接入。"
-            self.render(result["messages"], reset=True, maintenance_statuses=result.get("maintenance_statuses"),
+            self.render(result["messages"], reset=True, maintenance_statuses=result.get("maintenance_statuses"), timers=result,
                         plan_reviews=self.review_projection(result, fallback_anchor=max(self.messages, default=0)))
             self.unread_through = int(result.get("through_ai_seq", 0))
             self.read_intent = self.unread_through
@@ -1919,7 +1922,8 @@ class ChatTerminal:
         async with self.syncing:
             cursor = self.sync_cursor if from_cursor is None else from_cursor
             while own == self.view_key() and own[2] == chat_id:
-                result = await self.client.action("sync", chat_id=chat_id, cursor=cursor)
+                result = await self.client.action("sync", chat_id=chat_id, cursor=cursor,
+                                                  **self.transcript.timer_cursor())
                 async with self.refreshing:
                     if own != self.view_key():
                         return
@@ -1980,12 +1984,13 @@ class ChatTerminal:
                         recovered = True
                         self.notice = "实时连接已恢复。"
                         changed = True
-                    if changed or result.get('plan_reviews'):
+                    if changed or result.get('plan_reviews') or result.get("timer_revision"):
                         self.chats = [self.chat if item["id"] == chat_id else item for item in self.chats]
                         if received_at is not None:
                             self.render_notification_at = received_at
                         reviews = ChatTerminal.review_projection(self, result) if latest else result.get('plan_reviews')
-                        self.render(applied, maintenance_statuses=result.get("maintenance_statuses"), plan_reviews=reviews)
+                        self.render(applied, maintenance_statuses=result.get("maintenance_statuses"),
+                                    plan_reviews=reviews, timers=result)
                     if from_cursor is None and latest and "through_ai_seq" in result:
                         self.unread.merge(result["chat"])
                         self.unread_through = max(self.unread_through, int(result["through_ai_seq"]))
@@ -2008,24 +2013,44 @@ class ChatTerminal:
                     dirty = asyncio.Event()
                     received: list[float] = []
 
-                    async def receive(changed: asyncio.Event = dirty, arrivals: list[float] = received) -> None:
+                    ready = False
+                    device_id = self.chat.get("device_id")
+
+                    async def receive() -> None:
+                        nonlocal ready
                         async for raw in socket:
                             event = json.loads(raw)
-                            if event.get("chat_id") == chat_id and event.get("type") in {"chat.ready", "chat.changed"}:
-                                if event["type"] == "chat.changed":
-                                    arrivals[:] = [time.monotonic()]
-                                changed.set()
+                            kind = event.get("type")
+                            if kind == "approvals.changed":
+                                if device_id is not None and event.get("device_id") == device_id:
+                                    dirty.set()
+                                continue
+                            if event.get("chat_id") != chat_id:
+                                continue
+                            if kind == "chat.ready":
+                                if not ready:
+                                    ready = True
+                                    dirty.set()
+                            elif kind == "chat.changed":
+                                received[:] = [time.monotonic()]
+                                dirty.set()
 
-                    async def update(changed: asyncio.Event = dirty, arrivals: list[float] = received) -> None:
+                    async def update() -> None:
                         nonlocal delay
                         while True:
-                            try:
-                                await asyncio.wait_for(changed.wait(), timeout=LIVE_RECONCILE_SECONDS)
-                            except asyncio.TimeoutError:
-                                pass
-                            changed.clear()
-                            received_at = arrivals[0] if arrivals else None
-                            arrivals.clear()
+                            # Approval expiry and connection-request fallback can change on
+                            # the clock alone. Keep their fast reconciliation unchanged.
+                            fast = (not ready or self.pending_approvals or self.channel_watch)
+                            if fast:
+                                try:
+                                    await asyncio.wait_for(dirty.wait(), timeout=LIVE_RECONCILE_SECONDS)
+                                except asyncio.TimeoutError:
+                                    pass
+                            else:
+                                await dirty.wait()
+                            dirty.clear()
+                            received_at = received[0] if received else None
+                            received.clear()
                             await self.sync(chat_id, received_at)
                             delay = 1
 
@@ -2440,11 +2465,33 @@ class ChatTerminal:
         self.relaunch_argv = relaunch_argv
         self.application.exit()
 
+    async def timer_command(self, argument: str) -> None:
+        chat_id, view = self.require_chat(), self.view_key()
+        result = await self.client.action("timer", chat_id=chat_id, operation="command", input=argument,
+                                          request_key=secrets.token_hex(12))
+        if self.view_key() != view:
+            return
+        if result.get("edit"):
+            draft = edit_command(result["timer"])
+            if self.input.text:
+                self.note(draft, title="编辑定时命令")
+            else:
+                self.input.buffer.document = Document(draft, len(draft))
+                self.notice = "编辑时间或正文后按 Enter 保存 · 北京时间"
+        elif result["operation"] in {"list", "show", "history"}:
+            self.note(timer_details(result), title="定时消息 · 北京时间", valid=lambda: view == self.view_key())
+        else:
+            self.notice = timer_notice(result)
+            await self.sync(chat_id, expected=view)
+        self.application.invalidate()
+
     async def command(self, name: str, argument: str) -> None:
         if name in {"/quit", "/exit", "/q", "/e", "/quite"}:
             self.application.exit()
         elif name == "/quote":
             await self.quote_message(argument)
+        elif name == "/timer":
+            await self.timer_command(argument)
         elif name in {"/goal", "/plan"}:
             chat_id = self.require_chat()
             if (self.chat or {}).get("mode") == "super_agent":

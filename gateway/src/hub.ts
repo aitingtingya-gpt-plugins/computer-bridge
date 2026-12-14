@@ -1,3 +1,5 @@
+import {controlMigrationModule,migrationRequirements,type MigrationModule} from './migration-admission';
+import {createSourceWriterFence} from './source-writer-fence';
 import {HumanTerminals} from './human_terminals';
 import {humanFileAction} from './human_files';
 import {CommandApprovals,type ApprovalOrigin} from './approvals';
@@ -24,6 +26,80 @@ import type {ObservedToolTicket} from './chat_module/tool_observation';
 
 export class ComputerHubCore {
   draining=false;
+  private sourceFence?:ReturnType<typeof createSourceWriterFence>;
+  private migrationClosing=false;
+  private activeBusiness=0;
+  private activeFileOutputs=0;
+
+  /** Called only by the trusted migration adapter, never by a public request. */
+  async fenceMigrationSource(migrationId:string) {
+    if(!this.sourceFence)throw Error('migration source fence is not configured');
+    const previous=await this.sourceFence.state();
+    if(previous)return this.sourceFence.seal(migrationId);
+    if(!this.migrationClosing){
+      this.migrationClosing=true;
+      const notice=JSON.stringify({type:'bridge.failover.progress',progress:{stage:'fencing'}});
+      for(const socket of this.ctx.getWebSockets('chat-list-live')){
+        const state=socket.deserializeAttachment() as {workbench?:boolean}|null;
+        if(state?.workbench)try{socket.send(notice);}catch{}
+      }
+    }
+    // Leave admission closed while previously admitted work finishes. The
+    // migration adapter retries this same operation; it cannot infer readiness.
+    if(this.activeBusiness || this.activeFileOutputs || this.transport.active || this.fileTransfers.activeCount)return null;
+    const sealed=await this.sourceFence.seal(migrationId);
+    if(sealed){
+      for(const tag of ['chat-live','bridge-device-live','human-terminals'])
+        for(const socket of this.ctx.getWebSockets(tag))try{socket.close(1012,'Bridge switching');}catch{}
+    }
+    return sealed;
+  }
+
+  async migrationSourceUnavailable(){
+    return this.migrationClosing || !!await this.sourceFence?.state();
+  }
+
+  private migrationBackgroundStarted=false;
+  quiescent(){return !this.activeBusiness&&!this.activeFileOutputs&&!this.transport.active&&!this.fileTransfers.activeCount;}
+  broadcastAvailability(message:string){
+    const notice=JSON.stringify({type:'bridge.failover.progress',progress:{stage:'sync',message}});
+    for(const tag of ['chat-live','bridge-device-live','human-terminals'])
+      for(const socket of this.ctx.getWebSockets(tag))socket.send(notice);
+  }
+  async start(){
+    if(await this.migrationSourceUnavailable()||!await this.migrationAllowed('chat'))return;
+    if(!await this.migrationAllowed('remote'))return this.trackMigrationBusiness(this.chats.stagedAlarm());
+    if(this.migrationBackgroundStarted)return;
+    this.migrationBackgroundStarted=true;
+    try{
+      for(const socket of this.ctx.getWebSockets('bridge-device-live')){
+        const state=socket.deserializeAttachment() as Data;
+        if(!state.deferredHello||!state.ready)continue;
+        const device=await this.ctx.storage.get<Data>('device:'+state.device_id);
+        if(device)await this.finishDeviceHello(socket,device,device.lock_mode_status,device);
+      }
+      await this.trackMigrationBusiness(this.chats.start());
+    }
+    catch(error){this.migrationBackgroundStarted=false;throw error;}
+  }
+  private trackMigrationBusiness<T>(work:Promise<T>):Promise<T>{
+    if(!this.sourceFence)return work;
+    this.activeBusiness++;
+    return work.finally(()=>{this.activeBusiness--;});
+  }
+  async migrationAllowed(module:MigrationModule){
+    if(!this.ctx.migrationAdmission)return true;
+    const status=await this.ctx.migrationAdmission.read();
+    return migrationRequirements(module).every(name=>status.open.includes(name));
+  }
+  async requireMigrationModule(module:MigrationModule){
+    if(!this.ctx.migrationAdmission)return;
+    const status=await this.ctx.migrationAdmission.read();
+    if(!migrationRequirements(module).every(name=>status.open.includes(name))){
+      throw Object.assign(new Error('服务器切换中；请求未执行'),
+        {code:'migration_pending',data:{executed:false,migration:status.progress}});
+    }
+  }
   readonly approvals:CommandApprovals;
   readonly modules:ServerModules;
   readonly updates:Updates;
@@ -43,10 +119,14 @@ export class ComputerHubCore {
 
 
   constructor(private ctx: HubContext, private env: ServiceEnv) {
+    if(ctx.migrationSourceStore){
+      this.sourceFence=createSourceWriterFence(ctx.migrationSourceStore,ctx.storage);
+      ctx={...ctx,storage:this.sourceFence.store};
+    }
     this.scheduler=new HubScheduler(ctx.storage);
     this.ctx=ctx={...ctx,storage:this.scheduler.store()};
     this.approvals=new CommandApprovals(ctx.storage,(device,method,args,beforeSend)=>
-      this.rpc(device,method,args,false,AbortSignal.timeout(30_000),undefined,undefined,beforeSend),work=>{if(ctx.waitUntil)ctx.waitUntil(work);else void work;},
+      this.rpc(device,method,args,false,AbortSignal.timeout(30_000),undefined,undefined,beforeSend),work=>{const tracked=this.trackMigrationBusiness(work);if(ctx.waitUntil)ctx.waitUntil(tracked);else void tracked;},
       (device,records,availabilityChanged)=>this.notifyApprovals(device,records,availabilityChanged),(tx,record,details)=>this.chats.approvalCard(tx,record,details),
       record=>this.finishToolApproval(record),
       (tx,record)=>this.chats.assertAutoToolGrant(record.projection.auto_tool_grant,record.device,tx));
@@ -72,13 +152,15 @@ export class ComputerHubCore {
         ...(grant.auto_tool_grant?{_auto_tool_grant:transferModeKey(grant.auto_tool_grant)}:{}),
       },false,signal,undefined,undefined,grant.auto_tool_grant?()=>this.authorizeFileTransfer(grant):undefined));
     this.chats=new ChatService(ctx.storage,this.accounts,{publicUrl:env.PUBLIC_URL,
-      device:(id,identity)=>this.chatDevice(identity,id),webhookFetch:env.webhookFetch!,blobs:env.chatBlobs,
+      deliveryScope:async()=>this.migrationClosing||!await this.migrationAllowed('chat')?'paused':
+        await this.migrationAllowed('remote')?'all':'chat',
+      device:(id,identity)=>this.chatDevice(identity,id),webhookFetch:env.webhookFetch!,blobs:env.chatBlobs,transactionalBlobWrites:env.transactionalChatBlobWrites,
       equal:ctx.equal,schedule:time=>this.scheduler.schedule('chat',time),
       changed:id=>this.notifyChat(id),
       unreadChanged:(id,device,reader)=>this.notifyUnread(id,device,reader),
       claimAvailability:(tx,device,id,actor)=>this.approvals.availability(tx,device,id,actor.kind==='account'?actor.actor.id:undefined),
       background:work=>{
-        const observed=work.catch(error=>console.error('chat delivery',(error as Error).name));
+        const observed=this.trackMigrationBusiness(work).catch(error=>console.error('chat delivery',(error as Error).name));
         if(ctx.waitUntil)ctx.waitUntil(observed);else void observed;
       }});
     this.mcp = handler(this);
@@ -120,9 +202,7 @@ export class ComputerHubCore {
       old.close(1000, "Connection replaced by the same registered device");
     }
     socket.serializeAttachment({device_id: id,connection_id:opaque(),ready:false});
-    this.ctx.acceptWebSocket(socket, [id]);
-    const device = await this.ctx.storage.get<Data>("device:" + id);
-    await this.ctx.storage.put("device:" + id, {...device, connected_at: Date.now()});
+    this.ctx.acceptWebSocket(socket, [id,'bridge-device-live']);
   }
 
   async acceptChat(socket:DeviceSocket,identity:Data):Promise<void> {
@@ -149,6 +229,7 @@ export class ComputerHubCore {
   }
 
   private async notifyUnread(id:string,device:string,reader?:string):Promise<void>{
+    if(!await this.migrationAllowed('chat'))return;
     const workbenchCounts=new Map<string,Promise<Data>>();
     await Promise.all(this.ctx.getWebSockets('chat-list-live').map(async socket=>{
       const state=socket.deserializeAttachment() as Data;
@@ -167,6 +248,7 @@ export class ComputerHubCore {
   }
 
   private async notifyChat(id:string):Promise<void> {
+    if(!await this.migrationAllowed('chat'))return;
     await Promise.all(this.ctx.getWebSockets('chat-live:'+id).map(async socket=>{
       const state=socket.deserializeAttachment() as Data;
       try {
@@ -232,9 +314,59 @@ export class ComputerHubCore {
     if(next<Infinity)await this.scheduler.schedule('chat-live',next);
   }
 
+  private async trackFileResponse(work:()=>Promise<Response>):Promise<Response>{
+    if(this.draining)return json({error:'服务正在切换，请稍后继续传输'},503);
+    this.activeFileOutputs++;
+    let active=true;
+    const finish=()=>{if(active){active=false;this.activeFileOutputs--;}};
+    try{
+      const response=await work();
+      if(!response.ok||!response.body){finish();return response;}
+      const reader=response.body.getReader();
+      const body=new ReadableStream<Uint8Array>({
+        async pull(controller){
+          try{
+            const part=await reader.read();
+            if(part.done){finish();controller.close();}
+            else controller.enqueue(part.value);
+          }catch(error){finish();controller.error(error);}
+        },
+        async cancel(reason){
+          try{await reader.cancel(reason);}finally{finish();}
+        }
+      },{highWaterMark:0});
+      return new Response(body,response);
+    }catch(error){finish();throw error;}
+  }
+
   async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
+    const url=new URL(request.url);
+    // Only finite file responses hold the source; MCP SSE and live sockets reconnect.
+    const fileOutput=url.pathname.startsWith('/download/')||
+      /^\/internal\/chat-(?:native-|credential-)?download$/.test(url.pathname)||
+      /^\/device\/(?:update|bootstrap)-asset\//.test(url.pathname);
+    const serve=()=>fileOutput?this.trackFileResponse(()=>this.fetchBusiness(request,url)):this.fetchBusiness(request,url);
+    if(!this.sourceFence)return serve();
+    if(await this.migrationSourceUnavailable() || this.migrationClosing)
+      return json({error:'migration_source_fenced',executed:false,message:'服务器切换中；请求未执行'},503);
+    this.activeBusiness++;
+    try{return await serve();}
+    finally{this.activeBusiness--;}
+  }
+
+  private async fetchBusiness(request: Request,url:URL): Promise<Response> {
     if(this.draining && (url.pathname.startsWith('/manage/files/data/')||url.pathname.startsWith('/transfers/')))return json({error:'服务正在切换，请稍后继续传输'},503);
+    if(this.ctx.migrationAdmission){
+      const module=url.pathname.startsWith('/chat/uploads/')?'chat':
+        ['/manage/files/data/','/transfers/','/download/','/device/update-asset/','/device/bootstrap']
+          .some(prefix=>url.pathname.startsWith(prefix))?'remote':null;
+      if(module)try{await this.requireMigrationModule(module);}
+      catch(error){
+        const e=error as Data;
+        if(e.code!=='migration_pending')throw error;
+        return json({error:e.code,message:e.message,...e.data},503);
+      }
+    }
     if(url.pathname.startsWith('/manage/files/data/')){
       const id=request.headers.get('x-computer-bridge-account'),epoch=request.headers.get('x-computer-bridge-epoch');
       if(!id||!epoch)return json({error:'login_required'},401);
@@ -244,7 +376,10 @@ export class ComputerHubCore {
     if(url.pathname.startsWith('/chat/uploads/'))return this.chatUpload(request);
     if (url.pathname.startsWith("/internal/")) {
       try {return await this.control(url.pathname.slice(10), request.method === "POST" ? await request.json<Data>() : {});}
-      catch(error) {return json({error:(error as Error).message,code:(error as Data).code || 'computer_error'},
+      catch(error) {
+        const e=error as Data;
+        if(e.code==='migration_pending')return json({error:e.code,message:e.message,...e.data},503);
+        return json({error:(error as Error).message,code:e.code || 'computer_error'},
         url.pathname.startsWith('/internal/chat-')&&['account_unavailable','chat_credential_invalid','device_unauthorized'].includes((error as Data).code)?401:
         ['account_unavailable','device_forbidden','admin_required','handle_forbidden'].includes((error as Data).code)?403:400);}
     }
@@ -297,6 +432,7 @@ export class ComputerHubCore {
   async identity(id:string,epoch:number):Promise<Actor> {return this.accounts.require(id,epoch);}
 
   private async chatInvoke(action:string,args:Data,signal:AbortSignal,caller:string,actor:Actor):Promise<Data>{
+    if(action==='timer'&&!caller)throw new Error('模型身份不可用');
     if(action!=='attachment')return this.chats.action(action,args,actor,caller);
     if(args.operation==='info')return this.chats.action('attachment',args,actor,caller);
     if(args.operation==='read')return this.chats.action('read-attachment',args,actor,caller);
@@ -456,6 +592,9 @@ export class ComputerHubCore {
   }
 
   private async control(action:string,value:Data):Promise<Response> {
+    const nested=action==='chat-native-action'||action==='chat-credential-action'?value.action:
+      action.startsWith('chat-')?action.slice(5):undefined;
+    await this.requireMigrationModule(controlMigrationModule(action,nested));
     if(action==='pair') return json(await this.pair(value));
     if(action==='poll') return json(await this.poll(value.id));
     if(action==='accounts-login') return json({actor:await this.accounts.login(value.username || 'admin',value.password || '')});
@@ -504,8 +643,7 @@ export class ComputerHubCore {
       return json(await this.humanChat(value.action,args,bound.actor));
     }
     // These routes are invoked only by the private deployment binding / local updater.
-    if(action==='busy') return json({busy:this.transport.active+this.fileTransfers.activeCount,version:VERSION,modules:await this.modules.list()});
-    if(action==='drain') return json({ready:this.drain(),version:VERSION,modules:await this.modules.list()});
+    if(action==='busy'||action==='drain') return json(await this.maintenanceStatus(action==='drain'));
     if(action==='resume') {this.draining=false;return json({ready:true});}
     const actor=await this.accounts.authenticate(value.actor || {});
     if(!actor) throw Object.assign(new Error('请重新登录'),{code:'account_unavailable'});
@@ -661,8 +799,14 @@ export class ComputerHubCore {
     if(record.channel!=='host')throw Object.assign(new Error('此审批须在聊天中处理'),{code:'approval_channel'});
   }
 
+  async maintenanceStatus(drain:boolean,allowDrain=true,activeRequests=0){
+    const result=drain?{ready:allowDrain&&this.drain()}:
+      {busy:activeRequests+this.transport.active+this.fileTransfers.activeCount+this.activeFileOutputs};
+    return {...result,version:VERSION,modules:await this.modules.list()};
+  }
+
   drain():boolean {
-    if(this.transport.active||this.fileTransfers.activeCount) return false;
+    if(this.transport.active||this.fileTransfers.activeCount||this.activeFileOutputs) return false;
     this.draining=true;return true;
   }
 
@@ -758,8 +902,8 @@ export class ComputerHubCore {
         throw Object.assign(new Error('电脑权限已更新，请重新调用'),{code:'access_changed'});
       if(autoGrant)await this.chats.assertAutoToolGrant(autoGrant,raw,tx);
       const previous=current.lock_mode || {enabled:true,revision:0};
-      if(enabled!==undefined) {
-        current.lock_mode={enabled,revision:previous.revision+(enabled===previous.enabled?0:1)};
+      if(enabled!==undefined && enabled!==previous.enabled) {
+        current.lock_mode={enabled,revision:previous.revision+1};
         await tx.put('device:'+raw,current);
       }
       return current;
@@ -774,7 +918,10 @@ export class ComputerHubCore {
   private async powerStatus(raw:string,status:Data):Promise<void> {
     await this.ctx.storage.transaction(async tx=>{
       const current=await tx.get<Data>('device:'+raw);
-      if(current && (current.lock_mode_status?.revision ?? -1)<=status.revision)
+      const previous=current?.lock_mode_status;
+      if(current && (previous?.revision ?? -1)<=status.revision &&
+        (!previous || Object.keys(previous).length!==Object.keys(status).length ||
+          Object.keys(status).some(key=>previous[key]!==status[key])))
         await tx.put('device:'+raw,{...current,lock_mode_status:status});
     });
   }
@@ -876,16 +1023,18 @@ export class ComputerHubCore {
     const beforeSend=entry.auto_tool_grant?()=>this.chats.assertAutoToolGrant(entry.auto_tool_grant,entry.device):undefined;
     try {await beforeSend?.();}catch(error){return json({error:(error as Data).code},403);}
     let offset=0;
+    const stopped=new AbortController();
+    const transferSignal=AbortSignal.any([signal,stopped.signal]);
     const stream=new ReadableStream<Uint8Array>({pull:async controller=>{
       try {
         await this.accounts.assertAccess(actor,entry.device);
         await this.accounts.assertAccess(issuer,entry.device);
-        const chunk=await this.rpc(entry.device,'computer.download',{session:entry.session,path:entry.path,offset},false,signal,undefined,undefined,beforeSend);
+        const chunk=await this.rpc(entry.device,'computer.download',{session:entry.session,path:entry.path,offset},false,transferSignal,undefined,undefined,beforeSend);
         await beforeSend?.();
         if(chunk.end){controller.close();return;}
         const bytes=Uint8Array.from(atob(chunk.data),(c)=>c.charCodeAt(0));offset=chunk.next;controller.enqueue(bytes);
       } catch(error) {controller.error(error);}
-    }});
+    },cancel:()=>stopped.abort()},{highWaterMark:0});
     return new Response(stream,{headers:{'Content-Type':entry.media_type,'Cache-Control':'no-store',
       'Content-Disposition':"attachment; filename*=UTF-8''"+encodeURIComponent(entry.name)}});
   }
@@ -1290,7 +1439,6 @@ export class ComputerHubCore {
     }
     if(reply.state!=='completed') return {request_id:record.short,state:reply.state,
       ...(reply.operation?{operation:await this.refs.assign('o',reply.operation,record.projection.scope)}:{})};
-    await this.requests.complete(record.id,false);
     if(reply.response.error) {
       await this.requests.complete(record.id,true);
       const socket=this.transport.socket(device);
@@ -1299,6 +1447,7 @@ export class ComputerHubCore {
         request_id:record.short,request_key:record.short,device_id:args.device_id,request_state:'completed',
         recover:{tool:'computer.recover',arguments:{device_id:args.device_id,request_id:record.short}}});
     }
+    await this.requests.complete(record.id,false);
     const result=await this.project(reply.response.result,{...record.projection,request_id:record.id},actor);
     await this.requests.complete(record.id,true);
     const socket=this.transport.socket(device);
@@ -1437,6 +1586,29 @@ export class ComputerHubCore {
   }
 
   async webSocketMessage(ws: DeviceSocket, message: string | ArrayBuffer): Promise<void> {
+    if(!this.sourceFence)return this.businessSocketMessage(ws,message);
+    if(await this.sourceFence.state())return;
+    // A draining source must still receive results for earlier RPCs. New
+    // device business (hello/updates/terminal input) waits for the target.
+    if(this.migrationClosing)return this.drainMigrationSocket(ws,message);
+    this.activeBusiness++;
+    try{await this.businessSocketMessage(ws,message);}
+    finally{this.activeBusiness--;}
+  }
+
+  async drainMigrationSocket(ws:DeviceSocket,message:string|ArrayBuffer){
+    if(await this.sourceFence?.state())return;
+      const attachment=ws.deserializeAttachment() as Data;
+      if(!attachment?.device_id||attachment.kind==='terminal'||attachment.kind==='chat')return;
+      if(typeof message!=='string'&&message.byteLength>MAX_DEVICE_WIRE_BYTES)return;
+      await this.trackMigrationBusiness(this.transport.message(ws,typeof message==='string'?message:new TextDecoder().decode(message)));
+      return;
+    }
+
+  private async businessSocketMessage(ws: DeviceSocket, message: string | ArrayBuffer): Promise<void> {
+    if(!await this.migrationAllowed('devices'))return;
+    const remote=await this.migrationAllowed('remote');
+    if((ws.deserializeAttachment() as Data)?.kind==='terminal'&&!remote)return;
     if((ws.deserializeAttachment() as Data)?.kind==='terminal')return this.terminals.message(ws,message);
     if(typeof message!=='string'&&message.byteLength>MAX_DEVICE_WIRE_BYTES){this.transport.invalidate(ws,'wire_message_too_large');return;}
     if((ws.deserializeAttachment() as Data)?.kind==='chat') {
@@ -1444,6 +1616,7 @@ export class ComputerHubCore {
     }
     const value=await this.transport.message(ws,typeof message==='string'?message:new TextDecoder().decode(message));
     if(!value) return;
+    if(!remote&&value.type!=='hello')return;
     const device=(ws.deserializeAttachment() as Data).device_id;
     if (value.type === "hello") {
       const {lock_mode:status,...info}=value.info;
@@ -1453,20 +1626,9 @@ export class ComputerHubCore {
           access:current.access,access_applied:info.access_revision,last_seen:Date.now(),lock_mode_status:status});
         return current;
       });
-      if(status) void this.syncPower(device,new AbortController().signal);
       this.transport.ready(ws,info);
-      if(info.capabilities?.includes('human_terminal_v1'))await this.terminals.reconnect(device);
-      void this.approvals.flush(device);
-      if(info.capabilities?.includes('updates_v1')) void this.updates.connected(device);
-      if(record?.access) {
-        void this.rpc(device,'computer.configure',{access:record.access},false,new AbortController().signal)
-          .then(async reply=>{const latest=await this.ctx.storage.get<Data>('device:'+device);
-            if(latest && latest.access.revision===reply.revision) await this.ctx.storage.put('device:'+device,{...latest,
-              access:{...reply.access,...(latest.access.tool_permissions?{tool_permissions:latest.access.tool_permissions}:{})},
-              access_applied:reply.revision,access_error:''});})
-          .catch(async error=>{const latest=await this.ctx.storage.get<Data>('device:'+device);
-            if(latest) await this.ctx.storage.put('device:'+device,{...latest,access_error:error.message});});
-      }
+      if(!remote){const state=ws.deserializeAttachment() as Data;ws.serializeAttachment({...state,deferredHello:true});return;}
+      await this.finishDeviceHello(ws,info,status,record);
     } else if (value.type==='terminal_event'){
       if(this.transport.socket(device)===ws)this.terminals.event(device,value);
     } else if (value.type === 'update_status') {
@@ -1479,17 +1641,52 @@ export class ComputerHubCore {
     }
   }
 
-  async webSocketClose(ws: DeviceSocket, code: number, reason: string): Promise<void> {
+  private async finishDeviceHello(ws:DeviceSocket,info:Data,status:Data|undefined,record:Data|undefined){
     const state=ws.deserializeAttachment() as Data;
-    if(state?.kind==='terminal'){this.terminals.detached(ws);return;}
+    if(this.transport.socket(state.device_id)!==ws)return;
+    if(state.deferredHello)ws.serializeAttachment({...state,deferredHello:false});
+    const device=state.device_id;
+    const power=record?.lock_mode || {enabled:true,revision:0};
+      if(status && (!status.applied || status.revision!==power.revision || status.enabled!==power.enabled))
+        void this.trackMigrationBusiness(this.syncPower(device,new AbortController().signal));
+      if(info.capabilities?.includes('human_terminal_v1'))await this.terminals.reconnect(device);
+      void this.trackMigrationBusiness(this.approvals.flush(device));
+      if(info.capabilities?.includes('updates_v1')) void this.trackMigrationBusiness(this.updates.connected(device));
+      // A matching revision proves local application, not current filesystem validation.
+      if(record?.access && (record.access.revision!==info.access_revision ||
+        record.access.workspaces?.length || record.access_error)) {
+        void this.trackMigrationBusiness(this.rpc(device,'computer.configure',{access:record.access},false,new AbortController().signal)
+          .then(async reply=>{const latest=await this.ctx.storage.get<Data>('device:'+device);
+            if(latest && latest.access.revision===reply.revision) await this.ctx.storage.put('device:'+device,{...latest,
+              access:{...reply.access,...(latest.access.tool_permissions?{tool_permissions:latest.access.tool_permissions}:{})},
+              access_applied:reply.revision,access_error:''});})
+          .catch(async error=>{const latest=await this.ctx.storage.get<Data>('device:'+device);
+            if(latest) await this.ctx.storage.put('device:'+device,{...latest,access_error:error.message});}));
+      }
+  }
+
+  async webSocketClose(ws: DeviceSocket, code: number, reason: string,allowBusiness=true): Promise<void> {
+    const permitBusiness=allowBusiness&&(!this.sourceFence||!await this.migrationSourceUnavailable())&&await this.migrationAllowed('remote');
+    const state=ws.deserializeAttachment() as Data;
+    if(state?.kind==='terminal'){if(permitBusiness)this.terminals.detached(ws);return;}
     if(state?.kind==='chat')return;
-    if(state?.device_id&&!this.transport.socket(state.device_id))this.terminals.disconnected(state.device_id);
+    if(permitBusiness&&state?.device_id&&!this.transport.socket(state.device_id))this.terminals.disconnected(state.device_id);
     this.latency.clear(ws);
     this.transport.close(ws);
   }
-  async webSocketError(ws: DeviceSocket): Promise<void> {await this.webSocketClose(ws, 1011, "Device transport error");}
+  async webSocketError(ws: DeviceSocket,allowBusiness=true): Promise<void> {await this.webSocketClose(ws, 1011, "Device transport error",allowBusiness);}
 
   async alarm(): Promise<void> {
+    if(!this.sourceFence)return this.businessAlarm();
+    if(await this.migrationSourceUnavailable() || this.migrationClosing)return;
+    this.activeBusiness++;
+    try{await this.businessAlarm();}
+    finally{this.activeBusiness--;}
+  }
+
+  private async businessAlarm(): Promise<void> {
+    if(!await this.migrationAllowed('chat'))return;
+    if(!await this.migrationAllowed('remote'))return this.chats.stagedAlarm();
     const due=await this.scheduler.fired();
     await this.expireChatSockets();
     if(due.has('human-terminal'))await this.terminals.recheck();

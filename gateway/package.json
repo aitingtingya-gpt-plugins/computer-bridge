@@ -1,6 +1,6 @@
 {
   "name": "computer-bridge-gateway",
-  "version": "0.2.7",
+  "version": "0.2.8-alpha",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,6 +9,7 @@
     "check": "tsc --noEmit",
     "build": "node build.mjs",
     "start": "node --env-file=.env build/launcher.mjs",
+    "cluster": "node --env-file-if-exists=.env build/cluster.mjs",
     "prebuild": "node build-transfer-client.mjs && node build-chat.mjs && node build-files.mjs && node build-preview.mjs",
     "predev": "node build-preview.mjs",
     "predeploy": "node build-preview.mjs"

@@ -5,6 +5,8 @@ export interface Env {
   OAUTH_KV: KVNamespace;
   PUBLIC_URL: string;
   BRIDGE_SECRET: string;
+  BRIDGE_SHARED_HUB_REPLICATION?:string;
+  BRIDGE_SHARED_HUB_REPLICATION_TOKEN?:string;
   GITHUB_RELEASE_TOKEN?:string;
   UPDATER?:Fetcher;
 }

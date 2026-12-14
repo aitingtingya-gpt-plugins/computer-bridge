@@ -36,7 +36,7 @@ The continuation ticket contains source IDs/hashes, an argument fingerprint, the
 
 A rejection or unobserved sampling outcome stops automatic retries on that writer; it does not change permissions or undo the saved reply. A later reply with a different request key also detects an expired active ticket and preserves this stop, including when expiry occurs during an asynchronous state read. A lost segment continuation cannot silently restart production. Older completed operations retain their own generated receipts, and an explicitly authorized replacement writer has its own production state.
 
-`chat.context` and `chat.resume` expose `host_capabilities.sampling` from the actual request envelope or initialization: `unobserved`, `not_advertised`, or `advertised`. **Advertised does not mean generation succeeded.** A saved summary identifies `generation.kind: mcp_sampling` only after a valid sampling response was received and stored. The local protocol tests simulate host responses and verify the real HTTP route; they do not prove that a deployed Work/Dot client advertises or allows sampling. Verify that separately through the connected deployment. Unsupported hosts can still converse, use attachments and explicitly supply a semantic summary.
+`chat.context` and `chat.resume` expose `host_capabilities.sampling` from the actual request envelope or initialization: `unobserved`, `not_advertised`, or `advertised`. **Advertised does not mean generation succeeded.** A saved summary identifies `generation.kind: mcp_sampling` only after a valid sampling response was received and stored. Unsupported hosts can still converse, use attachments and explicitly supply a semantic summary.
 
 ## Historical snapshots and recovery
 
@@ -44,8 +44,6 @@ Reading `chat.context` or resuming a chat does not make its anchor a new incomin
 
 For delayed work or recovery, separately inspect newer user directions, including cancellations and permission changes. Do not use a historical snapshot to restore superseded authority. Several pending inputs may be handled together and answered naturally, without a separate acknowledgment or reply for every message. Explicit quotation is a navigation relationship, not an execution-completion signal.
 
-## Migration and checks
+## Migration
 
 The new summary records are additive. Existing conversations have no invented summary, and unknown historical authors stay unknown. Existing raw history is not retrospectively rewritten merely to create a summary. Conversation deletion removes summary versions and their deduplication receipts along with the conversation's other records.
-
-Run `npm run check` in `gateway` to check the public source. Confirm summary generation and attachment reads with the actual external host you use.

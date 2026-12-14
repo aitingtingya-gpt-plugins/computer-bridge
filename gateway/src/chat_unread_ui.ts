@@ -23,6 +23,7 @@ export const chatUnreadScript = String.raw`
     const label=n?'其他设备 '+n+' 条未读':'';
     badge.title=label;
     deviceSelect.setAttribute('aria-label',label?'选择电脑，'+label:'选择电脑');
+    for(const item of initial.devices)renderDeviceUnread(item.id,unreadShell.unreadForDevice(item.id));
   }
   function applyCounts(row){
     const id=row.chat_id??row.id;if(!Number.isSafeInteger(row.ai_seq)||!Number.isSafeInteger(row.read_ai_seq))return;
@@ -44,7 +45,11 @@ export const chatUnreadScript = String.raw`
   }
   function connectListUnread(){
     if(inactive()||stopListWatching)return;
-    stopListWatching=unreadShell.watchUnread((row,snapshot)=>{
+    stopListWatching=unreadShell.watchUnread((row,snapshot,reset)=>{
+      if(reset){
+        badges.clear();
+        for(const badge of list.querySelectorAll('.chat-unread'))badge.hidden=true;
+      }
       for(const value of snapshot||[row]){
         if(value.removed)removeUnread(value.chat_id);
         else applyCounts(value);

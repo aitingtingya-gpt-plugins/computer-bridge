@@ -24,6 +24,7 @@ export async function indexContext(tx:KeyStore,chat:string,through:number):Promi
  const summary=await readChatSummary(tx,chat,through),covered=summary?.covered_through??0;
  let index=await tx.get<ContextIndex>('chat-context-index:'+chat);
  if(!index||index.tokenizer!==TOKENIZER||index.through>through||index.covered!==covered||index.summary_revision!==(summary?.revision??0))index={tokenizer:TOKENIZER,through:covered,covered,summary_revision:summary?.revision??0,raw_tokens:0,summary_tokens:summary?tokens(summaryUnit(summary)):0,total_tokens:0};
+ else if(index.through===through&&index.total_tokens===index.raw_tokens+index.summary_tokens)return index;
  for(;;){
   const rows=await tx.list<ContextMessage>({prefix:messagePrefix(chat),startAfter:messagePrefix(chat)+pad(index.through),endBefore:messagePrefix(chat)+pad(through+1),limit:100});
   if(!rows.size)break;

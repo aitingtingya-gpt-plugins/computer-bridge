@@ -86,7 +86,7 @@ export class SQLiteStore implements Store {
       this.db.sql.exec("BEGIN IMMEDIATE");
       let result:T,alarm:number|undefined;
       try {result=await body(this.direct);alarm=await this.direct.get<number>('runtime:alarm');this.db.sql.exec("COMMIT");}
-      catch (error) {this.db.sql.exec("ROLLBACK");throw error;}
+      catch (error) {if (this.db.sql.isTransaction) this.db.sql.exec("ROLLBACK");throw error;}
       if(alarm!==undefined)this.schedule(alarm);
       return result;
     });
@@ -97,8 +97,11 @@ export class SQLiteStore implements Store {
   private schedule(time: number): void {
     clearTimeout(this.alarm);
     this.alarm = setTimeout(() => {void this.transaction(async tx=>{
-      if(await tx.get<number>('runtime:alarm')===time)await tx.delete('runtime:alarm');
-    }).then(()=>this.onAlarm()).catch(console.error);},Math.max(0,time-Date.now()));
+      // Long Node timeouts overflow. Commit re-arms the remaining slice
+      // without consuming a future deadline or firing a superseded wake.
+      if(await tx.get<number>('runtime:alarm')!==time||time>Date.now())return false;
+      await tx.delete('runtime:alarm');return true;
+    }).then(due=>due?this.onAlarm():undefined).catch(console.error);},Math.min(2_147_483_647,Math.max(0,time-Date.now())));
     this.alarm.unref();
   }
   async restoreAlarm(): Promise<void> {const time = await this.get<number>("runtime:alarm");if (time) this.schedule(time);}

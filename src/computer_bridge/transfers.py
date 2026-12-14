@@ -7,7 +7,7 @@ session, exact file, permission revision and one-transfer tool approval.
 One computer service owns this directory. Per-transfer locks and bounded I/O
 slots isolate slow transfers without serializing permission changes. POSIX
 operations pin the destination directory; Windows additionally rejects reparse
-points but its directory-rename/power-loss guarantees require platform tests.
+points. Directory rename and power-loss guarantees depend on the filesystem.
 """
 from __future__ import annotations
 

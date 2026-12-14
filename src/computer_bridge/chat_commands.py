@@ -28,6 +28,7 @@ COMMANDS = (
     Command("/quote", "[消息 ID | cancel]", "引用消息或取消引用"),
     Command("/resume", "[对话 ID]", "按名称选择历史对话"),
     Command("/new", "[标题]", "选择 Chat / Super Agent 并新建对话"),
+    Command("/timer", "[at | every | list | show | edit | pause | resume | delete | history | approve | reject]", "管理当前对话的定时消息"),
     Command("/goal", "[目标 | edit 目标 | pause | resume | clear]", "查看或管理当前目标", modes=frozenset({"chat"})),
     Command("/plan", "[规划请求 | off]", "进入计划模式或返回普通", modes=frozenset({"chat"})),
     Command("/tasks", "", "Super Agent：查看任务", modes=frozenset({"super_agent"})),

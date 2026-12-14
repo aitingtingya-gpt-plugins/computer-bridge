@@ -15,7 +15,12 @@ export const publicMaintenance=(s:Maintenance)=>{const {source_hashes,source_lay
 async function releaseSources(tx:KeyStore,chat:string,s:Maintenance){await eraseSourceFingerprints(tx,sourcePrefix(chat));delete s.source_hashes;delete s.source_layout;delete s.source_projection;}
 const fail=(code:string,message:string):never=>{throw Object.assign(new Error(message),{code});};
 export async function maintenanceStatuses(tx:KeyStore,chat:string){return [...(await tx.list<MaintenanceStatus>({prefix:statusPrefix(chat),reverse:true,limit:100})).values()].reverse().map(item=>item.state==='completed'&&item.text==='收到新消息，空闲检查已顺延。'?{...item,outcome:'deferred' as const}:item);}
-export async function persist(tx:KeyStore,chat:string,s:Maintenance){await tx.put(maintenanceKey(chat),s);if(s.next_at!==null)await tx.requestAlarm?.(s.next_at);}
+export async function persist(tx:KeyStore,chat:string,s:Maintenance){
+ const k=maintenanceKey(chat),previous=await tx.get<Maintenance>(k);
+ if(JSON.stringify(previous)!==JSON.stringify(s))await tx.put(k,s);
+ // An alarm may already have been consumed even when the persisted state is identical.
+ if(s.next_at!==null)await tx.requestAlarm?.(s.next_at);
+}
 export async function updateStatus(tx:KeyStore,chat:string,s:Maintenance,state:MaintenanceStatus['state'],text:string,outcome?:MaintenanceStatus['outcome']){
  if(!s.status_id)s.status_id='cm'+s.generation;
  const k=statusPrefix(chat)+pad(s.generation),old=await tx.get<MaintenanceStatus>(k),stamp=new Date().toISOString();
@@ -49,13 +54,13 @@ export async function observeContext(tx:KeyStore,chat:string,sequence:number,act
  if(s.state==='idle')s.next_at=sequence>s.checked_through?s.last_activity+IDLE_MS:null;
  await persist(tx,chat,s);return s;
 }
-export async function maintain(tx:KeyStore,chat:string,sequence:number,args:Data,writer:SummaryWriter&{id:string}):Promise<Data>{
+export async function maintain(tx:KeyStore,chat:string,sequence:number,args:Data,writer:SummaryWriter&{id:string},onReplay?:()=>void):Promise<Data>{
  let s=await observeContext(tx,chat,sequence);
  if(args.operation==='read')return {maintenance:publicMaintenance(s)};
  if(typeof args.request_key!=='string'||!args.request_key)fail('invalid_maintenance_request','Stable request_key required');
  const receipt='chat-maintenance-receipt:'+chat+':'+await hash(args.request_key),fingerprint=await hash(JSON.stringify({...args,connection:undefined}));
  const previous=await tx.get<{fingerprint:string;result:Data}>(receipt);
- if(previous){if(previous.fingerprint!==fingerprint)fail('request_key_conflict','Request key was used for different content');return previous.result;}
+ if(previous){if(previous.fingerprint!==fingerprint)fail('request_key_conflict','Request key was used for different content');onReplay?.();return previous.result;}
  if(args.generation!==s.generation)fail('maintenance_generation_conflict','Read the current request');
  if(args.operation==='claim'){
   if(s.state==='running'&&s.lease_until>Date.now())fail('maintenance_already_claimed','Another writer owns this lease');

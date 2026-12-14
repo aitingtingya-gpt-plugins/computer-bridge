@@ -14,6 +14,7 @@ import {rolePrompt} from './role-prompt';
 import {HOST_ACTIONS,MUTATING_ACTIONS,type SuperAgentMessageMeta,type SuperAgentOutbound,type SuperAgentScope,type SuperAgentMessage,type TaskRequest,type RepositoryBinding} from './types';
 import {buildLookupFromState,commandAttribution,parseSuperAgentCommand,type SuperAgentMessageLookup,type SuperAgentTicketSummary} from './attribution';
 import * as legacy from './legacy';
+import {saveChunkedSnapshot,snapshotPart,type ChunkedSnapshot,type SnapshotBaseline} from './chunked-snapshot';
 export type {SuperAgentScope,SuperAgentMessage,SuperAgentMessageMeta,SuperAgentOutbound,TaskRequest,RepositoryBinding} from './types';
 export type {SuperAgentMessageLookup,SuperAgentTicketSummary} from './attribution';
 export {parseSuperAgentCommand} from './attribution';
@@ -255,29 +256,43 @@ class Runtime {
   this.state.generation++;return {task:this.view(this.resolve(ticket.id)),...this.snapshot()};
  }
 }
-interface Chunked {storage:'chunks-v1';chunks:number;length:number;digest:string}
-const part=(chat:string,i:number)=>PREFIX+chat+':part:'+String(i).padStart(8,'0');
-async function read(tx:KeyStore,scope:Pick<SuperAgentScope,'chatId'|'deviceId'>&{repository?:RepositoryBinding}):Promise<any>{const saved=await tx.get<any>(PREFIX+scope.chatId);if(!saved)return empty(scope);if(!('storage'in saved))return saved;let json='';for(let i=0;i<saved.chunks;i++){const p=await tx.get<string>(part(scope.chatId,i));if(typeof p!=='string')throw fail('super_agent_state_corrupt','任务数据不完整');json+=p;}if(json.length!==saved.length||key(json)!==saved.digest)throw fail('super_agent_state_corrupt','任务数据校验失败');return JSON.parse(json);}
-async function save(tx:KeyStore,state:State){const previous=await tx.get<any>(PREFIX+state.chatId),json=JSON.stringify(state),chunks=Math.ceil(json.length/16000);for(let i=0;i<chunks;i++)await tx.put(part(state.chatId,i),json.slice(i*16000,(i+1)*16000));if(previous?.storage)for(let i=chunks;i<previous.chunks;i++)await tx.delete(part(state.chatId,i));await tx.put(PREFIX+state.chatId,{storage:'chunks-v1',chunks,length:json.length,digest:key(json)} satisfies Chunked);}
+async function read(tx:KeyStore,scope:Pick<SuperAgentScope,'chatId'|'deviceId'>&{repository?:RepositoryBinding},baseline?:SnapshotBaseline):Promise<any>{
+ const snapshotKey=PREFIX+scope.chatId,saved=await tx.get<any>(snapshotKey);
+ if(!saved)return empty(scope);
+ if(!('storage'in saved))return saved;
+ const header=saved as ChunkedSnapshot,parts:string[]=[];
+ for(let i=0;i<header.chunks;i++){
+  const p=await tx.get<string>(snapshotPart(snapshotKey,i));
+  if(typeof p!=='string')throw fail('super_agent_state_corrupt','任务数据不完整');
+  parts.push(p);
+ }
+ const json=parts.join('');
+ if(json.length!==header.length||key(json)!==header.digest)throw fail('super_agent_state_corrupt','任务数据校验失败');
+ if(baseline){baseline.header=header;baseline.parts=parts;}
+ return JSON.parse(json);
+}
+async function save(tx:KeyStore,state:State,baseline:SnapshotBaseline){
+ const json=JSON.stringify(state);await saveChunkedSnapshot(tx,PREFIX+state.chatId,json,key(json),baseline);
+}
 async function authorize(tx:KeyStore,runtime:Runtime,ids:string[]){for(const id of new Set(ids)){const principal=runtime.state.authorities[id];if(!principal||!runtime.scope.authorizePrincipal)throw fail('task_authority_unavailable','原消息授权无法复核');await runtime.scope.authorizePrincipal(tx,principal);}}
 function runtime(state:State,scope:SuperAgentScope,at?:string){if(state.version!==2)throw fail('super_agent_version','不支持的任务版本');if(state.chatId!==scope.chatId||state.deviceId!==scope.deviceId)throw fail('device_forbidden','任务不属于当前对话');return new Runtime(clone(state),scope,at);}
 function compact(result:any){const {mode,runtime_version,upstream,paused,repository,selected_task,host,tasks,tasks_more,tasks_cursor,tasks_total,task_counts,pending_messages,pending_total,candidates,actions,generation,next_due,replies,...rest}=result;return rest;}
-export async function superAgentMessage(tx:KeyStore,message:SuperAgentMessage){const state=await read(tx,message);if(state.version===1)return {runtime_version:1,...await legacy.superAgentMessage(tx,message)};
+export async function superAgentMessage(tx:KeyStore,message:SuperAgentMessage){const baseline:SnapshotBaseline={};const state=await read(tx,message,baseline);if(state.version===1)return {runtime_version:1,...await legacy.superAgentMessage(tx,message)};
  const id='message:'+message.messageId,fp=key(message.text,JSON.stringify(message.attachments??[])),old=state.seen[id];if(old){if(old.fingerprint!==fp)throw fail('request_key_conflict','消息内容发生变化');return {...old.result,...runtime(state,message).snapshot()};}
  state.authorities[triggerId(message.chatId,message.messageId)]=normalizeIdentity(message.principal);const run=runtime(state,message,message.at);
  if(run.state.selected&&run.resolve(run.state.selected).ended?.by!=='human')await authorize(tx,run,[run.resolve(run.state.selected).origin.triggerId]);
- let result:any;try{result=run.ingest(message);await run.settle();}catch(error){if(!message.text.trim().startsWith('/'))throw error;const clean=runtime(state,message,message.at);result={command:'error',reply:(error as Error).message,attribution:commandAttribution('error'),...clean.snapshot()};clean.state.seen[id]={fingerprint:fp,result:compact(result)};await save(tx,clean.state);return result;}
- run.state.seen[id]={fingerprint:fp,result:compact(result)};await save(tx,run.state);return {...result,...run.snapshot()};}
-export async function superAgentTask(tx:KeyStore,scope:SuperAgentScope,r:TaskRequest,hostId?:string){const state=await read(tx,scope);if(state.version===1){
+ let result:any;try{result=run.ingest(message);await run.settle();}catch(error){if(!message.text.trim().startsWith('/'))throw error;const clean=runtime(state,message,message.at);result={command:'error',reply:(error as Error).message,attribution:commandAttribution('error'),...clean.snapshot()};clean.state.seen[id]={fingerprint:fp,result:compact(result)};await save(tx,clean.state,baseline);return result;}
+ run.state.seen[id]={fingerprint:fp,result:compact(result)};await save(tx,run.state,baseline);return {...result,...run.snapshot()};}
+export async function superAgentTask(tx:KeyStore,scope:SuperAgentScope,r:TaskRequest,hostId?:string){const baseline:SnapshotBaseline={};const state=await read(tx,scope,baseline);if(state.version===1){
  if(['instructions','pending'].includes(r.action)){if(!hostId)throw fail('model_connection_required','需要当前模型连接');const snapshot=await legacy.superAgentTask(tx,scope,{action:'list'},hostId);return {runtime_version:1,protocol:'legacy',...snapshot,text:'This existing conversation uses the previous protocol until its tasks finish. Use accept/ignore with candidate eval_id; claim starts a legacy assignment; inputs with input_ids acknowledges legacy delivery/read; report also closes its legacy turn. Do not use v2 started/inputs_delivered/inputs_read/turn_ended in this conversation. New Super Agent conversations use v2. No new Bridge working conversation is required.'};}
  return {runtime_version:1,...await legacy.superAgentTask(tx,scope,r,hostId)};
  }
  if(HOST_ACTIONS.has(r.action)&&!hostId)throw fail('model_connection_required','需要当前模型连接');const run=runtime(state,scope),changing=MUTATING_ACTIONS.has(r.action),id=changing?'request:'+key(principalScope(scope.principal),hostId??'human',required(r.request_key,'request_key',200)):null;
  r=run.normalize(r);const fp=key(JSON.stringify(r));const sources=[...(r.message_ids??[]),...(r.message_id?[r.message_id]:[]),...(r.reply_to_message_id?[r.reply_to_message_id]:[]),...(r.question_for_message_id?[r.question_for_message_id]:[])].map(m=>triggerId(scope.chatId,m));if(r.task_id){const t=run.resolve(r.task_id);sources.push(t.origin.triggerId,...t.inputs.flatMap(i=>i.kind==='trigger'?[i.triggerId]:[]));}await authorize(tx,run,sources);
  if(id&&run.state.seen[id]){const old=run.state.seen[id];if(old.fingerprint!==fp)throw fail('request_key_conflict','同一 request_key 参数不同');return {...old.result,...run.snapshot()};}
- const result=await run.dispatch(r);if(changing){await run.settle();run.state.seen[id!]={fingerprint:fp,result:compact(result)};await save(tx,run.state);}return {...result,...run.snapshot()};}
+ const result=await run.dispatch(r);if(changing){await run.settle();run.state.seen[id!]={fingerprint:fp,result:compact(result)};await save(tx,run.state,baseline);}return {...result,...run.snapshot()};}
 export async function superAgentTick(tx:KeyStore,scope:SuperAgentScope):Promise<{changed:boolean;next_due?:number;generation?:number;runtime_version:number}>{
- const state=await read(tx,scope);if(state.version===1)return {changed:false,runtime_version:1};
+ const baseline:SnapshotBaseline={};const state=await read(tx,scope,baseline);if(state.version===1)return {changed:false,runtime_version:1};
  const run=runtime(state,scope),before=run.state.generation,oldSettings=clone(run.state.settings);
  const identities=new Map(Object.values(run.state.authorities).map(author=>[principalScope(author),author]));const denied:string[]=[];
  for(const [actor,principal]of identities){try{if(!scope.authorizePrincipal)throw fail('task_authority_unavailable','无法检查消息授权');await scope.authorizePrincipal(tx,principal);}catch(error){if(!['account_unavailable','device_forbidden','device_unauthorized','device_missing'].includes((error as any)?.code))throw error;denied.push(actor);}}
@@ -287,7 +302,7 @@ export async function superAgentTick(tx:KeyStore,scope:SuperAgentScope):Promise<
   for(const t of run.repo.tickets.open()){const a=latestAssignment(t);if(a&&run.authorized(t)){if(a.state==='pending')run.effects.enqueue('launch',a.id,{ticketId:t.id,assignmentId:a.id});if(a.state==='running'&&t.undelivered.length)run.effects.enqueue('delivery',t.id,{ticketId:t.id});}}
   run.state.generation++;
  }
- await run.settle();await save(tx,run.state);return {changed:before!==run.state.generation,next_due:run.nextDue(),generation:run.state.generation,runtime_version:2};
+ await run.settle();await save(tx,run.state,baseline);return {changed:before!==run.state.generation,next_due:run.nextDue(),generation:run.state.generation,runtime_version:2};
 }
 export async function superAgentErase(tx:KeyStore,chatId:string){return legacy.superAgentErase(tx,chatId);}
 export async function superAgentMessageLookup(tx:KeyStore,scope:Pick<SuperAgentScope,'chatId'|'deviceId'>):Promise<SuperAgentMessageLookup>{
@@ -304,7 +319,7 @@ export async function superAgentResolveTask(tx:KeyStore,scope:Pick<SuperAgentSco
  if(!found)throw fail('task_not_found','当前对话不存在该任务');
  return found;
 }
-export async function superAgentDrainOutbox(tx:KeyStore,scope:SuperAgentScope,saveReply:(m:SuperAgentOutbound)=>Promise<{messageId:string}>){const state=await read(tx,scope);if(state.version===1)return legacy.superAgentDrainOutbox(tx,scope,saveReply);const receipts:{reply_id:string;message_id:string;saved:true;delivery_confirmed:false}[]=[];
+export async function superAgentDrainOutbox(tx:KeyStore,scope:SuperAgentScope,saveReply:(m:SuperAgentOutbound)=>Promise<{messageId:string}>){const baseline:SnapshotBaseline={};const state=await read(tx,scope,baseline);if(state.version===1)return legacy.superAgentDrainOutbox(tx,scope,saveReply);const receipts:{reply_id:string;message_id:string;saved:true;delivery_confirmed:false}[]=[];
  const run=new Runtime(clone(state),scope,undefined,async m=>{const ticket=m.ticketId?run.resolve(m.ticketId):undefined;if(ticket)await authorize(tx,run,[ticket.origin.triggerId]);const saved=await saveReply({id:m.id,chatId:scope.chatId,taskId:ticket?run.alias(ticket.id):undefined,taskTitle:ticket?.title,replyTo:m.channel.address.message_id,text:m.text,kind:m.kind});run.state.outbox[m.id]!.savedMessageId=saved.messageId;receipts.push({reply_id:m.id,message_id:saved.messageId,saved:true,delivery_confirmed:false});return 'sent';});
- await run.settle();await save(tx,run.state);return receipts;
+ await run.settle();await save(tx,run.state,baseline);return receipts;
 }

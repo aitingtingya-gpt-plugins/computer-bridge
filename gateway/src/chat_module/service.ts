@@ -16,6 +16,8 @@ import {buildContext,chatMode,fitContextToEnvelope,CHAT_EVENT_BYTES,jsonBytes,ty
 import {superAgentMessage,superAgentTask,superAgentErase,superAgentDrainOutbox,superAgentTick,superAgentMessageLookup,superAgentResolveTask,parseSuperAgentCommand,type SuperAgentMessageLookup,type SuperAgentMessageMeta,HOST_ACTIONS,MUTATING_ACTIONS,normalizeRepository,type RepositoryBinding,type TaskRequest} from './super_agent';
 import {authenticateDeviceIdentity,authorizeIdentity,modelActor,normalizeIdentity,principalScope,validateIdentity,type ChatIdentity,type ChatPrincipal} from '../chat_identity';
 import type {KeyStore, Store} from '../runtime';
+import {parseTimerCommand} from './timer_commands';
+import {dueTimers,eraseTimers,finishTimer,nextTimerAlarm,readTimers,resumeTimerDelivery,takeTimer,timerFeed,writeTimer,type TimerChat,type TimerDue} from './timers';
 import {hash, type Data} from '../types';
 import {readRepository,type RepositoryReadRequest} from './repositories';
 import {processingMeta,processingRecord,queueInput,listPending,reportProcessing,noteSavedReply,eraseProcessing} from './reliability';
@@ -34,12 +36,15 @@ export interface ChatBlobs {
   remove(chat:string,attachment:string):Promise<void>;
 }
 export interface ChatEnvironment {
+  deliveryScope?():Promise<'all'|'chat'|'paused'>;
   publicUrl:string;
   device(id:string,actor:ChatPrincipal):Promise<ChatDevice>;
   webhookFetch(url:string,init:RequestInit):Promise<Response>;
   schedule(time:number):Promise<void>;
   equal(a:Uint8Array,b:Uint8Array):boolean;
   blobs?:ChatBlobs;
+  /** Keep newly written chunks in the same replicable transaction as the offset. */
+  transactionalBlobWrites?:boolean;
   changed?(chatId:string):Promise<void>;
   unreadChanged?(chatId:string,device:string,reader?:string):Promise<void>;
   claimAvailability?(tx:KeyStore,device:string,chatId:string,actor:ChatIdentity):Promise<{
@@ -49,7 +54,7 @@ export interface ChatEnvironment {
   /** Optional trusted transport. Authentication must be scoped to this caller and repository, never globally shared. */
   repositoryFetch?(scope:{chatId:string;deviceId:string;principal:ChatPrincipal;repository:RepositoryBinding},url:string,init:RequestInit):Promise<Response>;
 }
-interface Conversation {mode?:ChatMode;repository?:RepositoryBinding;id:string;owner?:string;device:string;device_id:string;title:string;created_at:string;updated_at:string;sequence:number;ai_seq?:number;attachments:number;active?:string;writer?:string;revision?:number;reconnect_until?:number;interaction_mode?:InteractionMode;interaction_revision?:number;plan_review_id?:string}
+interface Conversation extends TimerChat {mode?:ChatMode;repository?:RepositoryBinding;id:string;owner?:string;device:string;device_id:string;title:string;created_at:string;updated_at:string;sequence:number;ai_seq?:number;shared_read?:true;attachments:number;active?:string;writer?:string;revision?:number;reconnect_until?:number;interaction_mode?:InteractionMode;interaction_revision?:number;plan_review_id?:string}
 interface Message {id:string;sequence:number;ai_seq?:number;role:'user'|'assistant';command_processed?:string;planning_request?:true;sender_role?:'master';task_id?:string;task_title?:string;text:string;attachments:AttachmentView[];created_at:string;delivery?:'pending'|'delivered'|'replied'|'failed'|'none';saved_at?:string;reply_to?:string;replies?:string[];replied_at?:string;resolves_message_ids?:string[];kind?:'approval'|'notice';approval?:Data;approval_id?:string;approval_origin?:ApprovalOrigin;
   /** Read only during upgrade from earlier transcript records. */
   source?:'web'|'tui'|'model'|'module';source_identity?:unknown}
@@ -88,6 +93,8 @@ const dueKey=(head:Head)=>'chat-due:'+padded(head.at)+':'+head.chat;
 function nextAiReply(chat:Conversation):number {return chat.ai_seq=(chat.ai_seq??0)+1;}
 const timingKey=(chat:string,sequence:number)=>'chat-timing:'+chat+':'+padded(sequence);
 const expiryKey=(expiry:Expiry)=>'chat-expiry:'+padded(expiry.at)+':'+expiry.kind+':'+expiry.id;
+const sharedReaderKey=(chat:string)=>'chat-reader:'+chat+':';
+const sameStored=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
 const CHUNK=262144;
 const now=()=>new Date().toISOString();
 const key=(id:string)=>'chat:'+id;
@@ -121,15 +128,17 @@ export const summaryDueEventDefinition={name:'chat.summary_due',description:'A c
 export {channelEventDefinition} from './channel_contract';
 
 export const chatEventDefinition={
-  name:'chat.message',description:'One conversation event subscription for user messages, goal rounds, plan decisions and context maintenance. data.kind=context_maintenance is a system wake, NOT a user message: read/claim chat.maintenance, read chat.working_context, then complete/unchanged/defer; never reply or resolve user input merely for maintenance. Otherwise a person sent a message or attachment to a Computer Bridge conversation. User message events use payload_version=2 with canonical body and attachments in data.context.current_message. Available for Work and dots. Use data.connection from this signed event directly with chat.reply; do not call chat.resume without it. Each event contains anchored multi-message context and a server-selected mode. Chat is conversational and never dispatches tasks; Super Agent uses chat.task with upstream roles and explicit model-reported execution stages. data.kind=super_agent is a task-framework wake: read chat.task list; it is not a new human request. Prior messages are context only. Read history or attachments when context is missing or truncated. Other computer tools remain available. Model replies do not create this event. goal_round and plan_review are system wakes: claim with chat.goal or chat.plan before acting. The interaction_mode and interaction_revision describe the current collaboration mode.',delivery:['webhook'],
+  name:'chat.message',description:'One conversation event subscription for timers, user messages, goal rounds, plan decisions and context maintenance. data.kind=timer is an independent scheduled prompt. Call chat.timer claim with device_id, chat_id, entry_id and trigger_id once, act only if claimed. Follow data.text within current permissions and collaboration mode. Reply only as needed. Never treat it as a user message or automatically create or change a task. data.kind=context_maintenance is a system wake, NOT a user message: read/claim chat.maintenance, read chat.working_context, then complete/unchanged/defer; never reply or resolve user input merely for maintenance. Otherwise a person sent a message or attachment to a Computer Bridge conversation. User message events use payload_version=2 with canonical body and attachments in data.context.current_message. Available for Work and dots. Use data.connection from this signed event directly with chat.reply; do not call chat.resume without it. Each event contains anchored multi-message context and a server-selected mode. Chat is conversational and never dispatches tasks; Super Agent uses chat.task with upstream roles and explicit model-reported execution stages. data.kind=super_agent is a task-framework wake: read chat.task list; it is not a new human request. Prior messages are context only. Read history or attachments when context is missing or truncated. Other computer tools remain available. Model replies do not create this event. goal_round and plan_review are system wakes: claim with chat.goal or chat.plan before acting. The interaction_mode and interaction_revision describe the current collaboration mode.',delivery:['webhook'],
   inputSchema:{type:'object',properties:{chat_id:{type:'string',description:'Stable short conversation ID, e.g. t1.'},connection:{type:'string',description:'Original chat.resume credential, or data.connection from this subscription for renewal/unsubscribe.'},handoff_id:{type:'string',description:'Optional prepared subscription handoff. Candidate delivery stays inactive until explicit activation.'}},required:['chat_id','connection'],additionalProperties:false},
-  payloadSchema:{type:'object',properties:{kind:{enum:['user_message','context_maintenance','super_agent','goal_round','plan_review']},interaction_mode:{enum:['normal','plan','auto']},interaction_revision:{type:'integer'},planning_request:{type:'boolean'},round_id:{type:'string'},goal_id:{type:'string'},goal_revision:{type:'integer'},round:{type:'integer'},review_id:{type:'string'},generation:{type:'integer'},reason:{type:'string'},snapshot_through:{type:'integer'},summary_revision:{type:'integer'},payload_version:{type:'integer'},chat_id:{type:'string'},mode:{enum:['chat','super_agent']},repository:{type:['object','null']},context:{type:['object','null']},command_processed:{type:['string','null']},approval_id:{type:['string','null']},processing:{type:'string'},connection:{type:'string',description:'Private reply/renewal credential for this active model subscription. Pass to chat.reply; never include in visible text or shared history.'},device_id:{type:'string'},message_id:{type:'string'},text:{type:'string'},text_truncated:{type:'boolean'},attachments_truncated:{type:'boolean'},attachments:{type:'array',items:{type:'object'}},url:{type:'string'}},required:['chat_id','connection','device_id','url'],anyOf:[{required:['kind','generation'],properties:{kind:{const:'super_agent'}}},{required:['message_id']},{required:['kind','round_id','goal_id','goal_revision','round'],properties:{kind:{const:'goal_round'}}},{required:['kind','review_id'],properties:{kind:{const:'plan_review'}}},{required:['kind','generation','reason','snapshot_through','summary_revision'],properties:{kind:{const:'context_maintenance'}}}],additionalProperties:false}
+  payloadSchema:{type:'object',properties:{kind:{enum:['user_message','context_maintenance','super_agent','goal_round','plan_review','timer']},timer_id:{type:'integer'},entry_id:{type:'integer'},trigger_id:{type:'string'},timer_kind:{enum:['once','interval']},timer_owner:{enum:['user','model']},scheduled_at:{type:'string'},triggered_at:{type:'string'},interaction_mode:{enum:['normal','plan','auto']},interaction_revision:{type:'integer'},planning_request:{type:'boolean'},round_id:{type:'string'},goal_id:{type:'string'},goal_revision:{type:'integer'},round:{type:'integer'},review_id:{type:'string'},generation:{type:'integer'},reason:{type:'string'},snapshot_through:{type:'integer'},summary_revision:{type:'integer'},payload_version:{type:'integer'},chat_id:{type:'string'},mode:{enum:['chat','super_agent']},repository:{type:['object','null']},context:{type:['object','null']},command_processed:{type:['string','null']},approval_id:{type:['string','null']},processing:{type:'string'},connection:{type:'string',description:'Private reply/renewal credential for this active model subscription. Pass to chat.reply; never include in visible text or shared history.'},device_id:{type:'string'},message_id:{type:'string'},text:{type:'string'},text_truncated:{type:'boolean'},attachments_truncated:{type:'boolean'},attachments:{type:'array',items:{type:'object'}},url:{type:'string'}},required:['chat_id','connection','device_id','url'],anyOf:[{required:['kind','timer_id','entry_id','trigger_id','scheduled_at','triggered_at','timer_owner','timer_kind','text'],properties:{kind:{const:'timer'}}},{required:['kind','generation'],properties:{kind:{const:'super_agent'}}},{required:['message_id']},{required:['kind','round_id','goal_id','goal_revision','round'],properties:{kind:{const:'goal_round'}}},{required:['kind','review_id'],properties:{kind:{const:'plan_review'}}},{required:['kind','generation','reason','snapshot_through','summary_revision'],properties:{kind:{const:'context_maintenance'}}}],additionalProperties:false}
 };
 
 export class ChatService {
   private initialized?:Promise<void>;
   private uploadRequests=new Set<string>();
   private pumping?:Promise<void>;
+  private stagedPumping?:Promise<void>;
+  private timerPumping?:Promise<void>;
   private superAgentPumping?:Promise<void>;
   private collaborationPumping?:Promise<void>;
   private wake?:()=>void;
@@ -200,13 +209,32 @@ export class ChatService {
   private unreadChanged(chat:Conversation,reader?:string):void {
     if(this.env.unreadChanged)this.background(()=>this.env.unreadChanged!(chat.id,chat.device,reader));
   }
-  private async readProgress(tx:KeyStore,chat:Conversation,actor:ChatPrincipal) {
+  private async readProgress(tx:KeyStore,chat:Conversation) {
     const ai_seq=chat.ai_seq??0;
-    const read_ai_seq=ai_seq?Math.min(ai_seq,await tx.get<number>('chat-reader:'+chat.id+':'+principalScope(actor))??0):0;
+    let read_ai_seq=0;
+    if(ai_seq){
+      const prefix=sharedReaderKey(chat.id),shared=await tx.get<number>(prefix);
+      if(shared!==undefined)read_ai_seq=Math.min(ai_seq,shared);
+      else if(!chat.shared_read)for(const [name,through] of await tx.list<number>({prefix})){
+        if(!Number.isSafeInteger(through)||through<=read_ai_seq)continue;
+        const who=name.slice(prefix.length);
+        if(who!=='device:'+chat.device){
+          if(!who||who.startsWith('device:'))continue;
+          const current=await tx.get<Actor & {enabled:boolean}>('account:'+who);
+          if(!current?.enabled)continue;
+          try{await this.accounts.assertAccessIn(tx,current,chat.device);}catch(error){
+            if(!['account_unavailable','device_forbidden','device_missing'].includes((error as Data).code))throw error;
+            continue;
+          }
+        }
+        read_ai_seq=Math.min(ai_seq,through);
+        if(read_ai_seq===ai_seq)break;
+      }
+    }
     return {ai_seq,read_ai_seq,unread_count:ai_seq-read_ai_seq};
   }
-  private async unreadRow(tx:KeyStore,chat:Conversation,actor:ChatPrincipal) {
-    return {chat_id:chat.id,device_id:chat.device_id,...await this.readProgress(tx,chat,actor)};
+  private async unreadRow(tx:KeyStore,chat:Conversation) {
+    return {chat_id:chat.id,device_id:chat.device_id,...await this.readProgress(tx,chat)};
   }
   /** One list snapshot per workbench connection. Only conversation metadata and read cursors. */
   async workbenchUnread(actor:ChatPrincipal):Promise<Data[]> {
@@ -219,7 +247,7 @@ export class ChatService {
           try{await this.access(actor,chat.device,tx);allowed.set(chat.device,true);}
           catch(e){if(!['device_forbidden','device_missing'].includes((e as Data).code))throw e;allowed.set(chat.device,false);}
         }
-        if(allowed.get(chat.device))rows.push(await this.unreadRow(tx,chat,actor));
+        if(allowed.get(chat.device))rows.push(await this.unreadRow(tx,chat));
       }
       return rows;
     });
@@ -228,7 +256,7 @@ export class ChatService {
     return this.store.transaction(async tx=>{
       await this.access(actor,device,tx);
       const chat=await tx.get<Conversation>(key(id));
-      return chat?this.unreadRow(tx,chat,actor):{chat_id:id,removed:true};
+      return chat?this.unreadRow(tx,chat):{chat_id:id,removed:true};
     });
   }
   /** Human-only bulk lookup. Never scan message history, and do not disclose inaccessible chats. */
@@ -246,23 +274,23 @@ export class ChatService {
           try{await this.access(actor,c.device,tx);access.set(c.device,true);}
           catch(e){if(!['device_forbidden','device_missing'].includes((e as Data).code))throw e;access.set(c.device,false);}
         }
-        if(access.get(c.device))chats.push({chat_id:id,...await this.readProgress(tx,c,actor)});
+        if(access.get(c.device))chats.push({chat_id:id,...await this.readProgress(tx,c)});
       }
       return {chats};
     });
   }
   async markRead(args:Data,actor:ChatPrincipal):Promise<Data>{
-    const id=textValue(args.chat_id,'chat_id'),through=integer(args.through_ai_seq,'through_ai_seq'),reader=principalScope(actor);
+    const id=textValue(args.chat_id,'chat_id'),through=integer(args.through_ai_seq,'through_ai_seq');
     const {result,changed}=await this.store.transaction(async tx=>{
       const c=await tx.get<Conversation>(key(id));if(!c)throw fail('chat_not_found','对话不存在');
       await this.access(actor,c.device,tx);
-      const status=await this.readProgress(tx,c,actor);
+      const status=await this.readProgress(tx,c);
       if(through>status.ai_seq)throw fail('invalid_chat_cursor','已读位置超过当前消息');
       if(through<=status.read_ai_seq)return {result:{chat_id:id,...status},changed:null};
-      await tx.put('chat-reader:'+id+':'+reader,through);
+      await tx.put(sharedReaderKey(id),through);
       return {result:{chat_id:id,ai_seq:status.ai_seq,read_ai_seq:through,unread_count:status.ai_seq-through},changed:c};
     });
-    if(changed)this.unreadChanged(changed,reader);
+    if(changed)this.unreadChanged(changed);
     return result;
   }
 
@@ -274,31 +302,43 @@ export class ChatService {
   }
   private async expiry(tx:KeyStore,kind:string,id:string,at?:number|null):Promise<void>{
     const ref='chat-expiry-ref:'+kind+':'+id,old=await tx.get<Expiry>(ref);
+    if(at===undefined||at===null){if(old)await tx.delete([expiryKey(old),ref]);return;}
+    const value={kind,id,at},next=expiryKey(value);
+    if(old&&expiryKey(old)===next){
+      if(!sameStored(await tx.get<Expiry>(next),value))await tx.put(next,value);
+      return;
+    }
     if(old)await tx.delete(expiryKey(old));
-    if(at!==undefined&&at!==null){const value={kind,id,at};await tx.put({[ref]:value,[expiryKey(value)]:value});}
-    else await tx.delete(ref);
+    await tx.put({[ref]:value,[next]:value});
   }
   private async refreshHead(tx:KeyStore,chat:string):Promise<void>{
     const ref='chat-head:'+chat,previous=await tx.get<Head>(ref);
-    if(previous)await tx.delete(dueKey(previous));
     const first=[...(await tx.list<number>({prefix:'chat-pending:'+chat+':',limit:1})).values()][0];
-    if(first===undefined){await tx.delete(ref);return;}
+    if(first===undefined){if(previous)await tx.delete([dueKey(previous),ref]);return;}
     const event=(await tx.get<Outbox>(outboxKey(chat,first)))!;
-    const head={chat,sequence:first,at:event.next_at};await tx.put({[ref]:head,[dueKey(head)]:head});
+    const head={chat,sequence:first,at:event.next_at},next=dueKey(head);
+    if(previous&&dueKey(previous)!==next)await tx.delete(dueKey(previous));
+    if(!sameStored(previous,head))await tx.put({[ref]:head,[next]:head});
+    else if(!sameStored(await tx.get<Head>(next),head))await tx.put(next,head);
   }
   private async saveEvent(tx:KeyStore,event:Outbox):Promise<void>{
     const old=await tx.get<Outbox>(outboxKey(event.chat,event.sequence));
-    if(old&&old.subscription!==event.subscription)await tx.delete(unackKey(event.chat,old.subscription,event.sequence));
-    await tx.put(outboxKey(event.chat,event.sequence),event);
-    if(event.state==='pending'){
-      await tx.put(pendingKey(event.chat,event.sequence),event.sequence);
-      const deadlines=await tx.get<Record<string,number>>('runtime:deadlines')??{};
-      deadlines.chat=Math.min(deadlines.chat??Infinity,event.next_at);
-      await tx.put('runtime:deadlines',deadlines);await tx.requestAlarm?.(event.next_at);
+    if(old&&old.subscription!==event.subscription){
+      const previous=unackKey(event.chat,old.subscription,event.sequence);
+      if(await tx.get(previous)!==undefined)await tx.delete(previous);
     }
-    else await tx.delete(pendingKey(event.chat,event.sequence));
-    if(event.state==='delivered'||event.state==='resolved'||!event.subscription)await tx.delete(unackKey(event.chat,event.subscription,event.sequence));
-    else await tx.put(unackKey(event.chat,event.subscription,event.sequence),event.sequence);
+    if(!sameStored(old,event))await tx.put(outboxKey(event.chat,event.sequence),event);
+    const pending=pendingKey(event.chat,event.sequence),waiting=await tx.get<number>(pending);
+    if(event.state==='pending'){
+      if(waiting!==event.sequence)await tx.put(pending,event.sequence);
+      const deadlines=await tx.get<Record<string,number>>('runtime:deadlines')??{};
+      if(event.next_at<(deadlines.chat??Infinity)){deadlines.chat=event.next_at;await tx.put('runtime:deadlines',deadlines);}
+      await tx.requestAlarm?.(event.next_at);
+    }
+    else if(waiting!==undefined)await tx.delete(pending);
+    const unack=unackKey(event.chat,event.subscription,event.sequence),unacknowledged=await tx.get<number>(unack);
+    if(event.state==='delivered'||event.state==='resolved'||!event.subscription){if(unacknowledged!==undefined)await tx.delete(unack);}
+    else if(unacknowledged!==event.sequence)await tx.put(unack,event.sequence);
     await this.refreshHead(tx,event.chat);
   }
   private async dropEvent(tx:KeyStore,event:Outbox):Promise<void>{
@@ -375,10 +415,47 @@ export class ChatService {
     if(this.env.background)this.env.background(pending);else void pending;
   }
   private signal(chat:string):void {
-    this.background(()=>this.changed(chat));this.background(()=>this.kick());this.background(()=>this.drainCollaboration());
+    this.background(()=>this.changed(chat));this.background(()=>this.kick());this.background(async()=>{if(await this.scope()==='all')await this.drainCollaboration();});
   }
-  async start():Promise<void>{await this.initialize();await Promise.all([this.kick(),this.drainCollaboration()]);}
+  async start():Promise<void>{
+    await this.initialize();
+    try{await Promise.all([this.kick(),this.drainCollaboration()]);}
+    finally{
+      // A cold start remains the recovery path for old work lacking a live alarm.
+      const next=await this.nextAlarm();if(next!==undefined)await this.env.schedule(next);
+    }
+  }
+  private async scope():Promise<'all'|'chat'|'paused'>{return this.env.deliveryScope?this.env.deliveryScope():'all';}
+  /** During staged recovery only deliver ordinary user messages. Earlier pending
+   * approvals retain their receipts and never prevent an unrelated chat from waking. */
+  stagedMessages():Promise<void>{
+    return this.stagedPumping??=this.stagedMessagePass().finally(()=>{this.stagedPumping=undefined;});
+  }
+  private async stagedMessagePass(){
+    let cursor:string|undefined,earliest=Infinity;
+    const blocked=new Set<string>();
+    for(;;){
+      const page:Map<string,number>=await this.store.list({prefix:'chat-pending:',startAfter:cursor,limit:64});
+      for(const [index,seq] of page){
+        if(await this.scope()!=='chat')return;
+        const chat=index.split(':')[1];if(blocked.has(chat))continue;
+        const message=await this.store.get<Message>(messageKey(chat,seq));
+        if(!ordinaryMessage(message)||message.role!=='user'||message.approval_origin)continue;
+        let event=await this.store.get<Outbox>(outboxKey(chat,seq));
+        if(event?.state!=='pending')continue;
+        if(event.next_at<=Date.now()){
+          await this.deliver(event);event=await this.store.get<Outbox>(outboxKey(chat,seq));
+        }
+        if(event?.state==='pending'){blocked.add(chat);earliest=Math.min(earliest,event.next_at);}
+      }
+      if(page.size<64)break;cursor=Array.from(page.keys()).at(-1);
+    }
+    // Other modules' logical deadlines stay intact until their own business opens.
+    if(Number.isFinite(earliest)&&await this.scope()==='chat')
+      await this.store.transaction(async tx=>{await tx.requestAlarm!(Math.max(Date.now()+10,earliest));});
+  }
   private async kick():Promise<void>{
+    const scope=await this.scope();if(scope==='paused')return;if(scope==='chat')return this.stagedMessages();
     this.wakeVersion++;this.wake?.();
     // Durable queue writes arm the wake transactionally. Immediate delivery is an independent optimization.
     await this.drain();
@@ -537,7 +614,7 @@ export class ChatService {
         reviews={plan_reviews:(await Promise.all([...reviewIds].map(async id=>
           this.publicReview(await tx.get<PlanReview>(reviewKey(chat.id,id)),true)))).filter(Boolean)};
       }
-      return {current,messages,cursor,more,reviews,pending_approvals:await this.pendingApprovalPositions(tx,chat.id),
+      return {current,messages,cursor,more,reviews,timers:await timerFeed(tx,current,args.timer_revision),pending_approvals:await this.pendingApprovalPositions(tx,chat.id),
         availability:await this.env.claimAvailability?.(tx,chat.device,chat.id,normalizeIdentity(actor))};
     });
     const first=snapshot.messages[0]?.sequence??0;
@@ -550,7 +627,7 @@ export class ChatService {
     });
     const channel=sanitizeChannelCommand(await this.store.get<Data>(channelCommandKey(chat.id)));
     return {chat:await this.summary(snapshot.current,actor,undefined,true,true),...(!snapshot.more?{through_ai_seq:snapshot.current.ai_seq??0}:{}),...(channel?{channel}:{}),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),
-      messages,...snapshot.reviews,pending_approvals:snapshot.pending_approvals,...snapshot.availability,
+      messages,...snapshot.reviews,...snapshot.timers,pending_approvals:snapshot.pending_approvals,...snapshot.availability,
       cursor:snapshot.cursor,more:snapshot.more,...(!after?{first_cursor:first,has_older:first>1}:{})};
   }
   private async timing(chat:Conversation,args:Data):Promise<Data>{
@@ -615,7 +692,7 @@ export class ChatService {
     const device=await this.deviceView(chat.device,actor,views),mode=chatMode(chat.mode);
     const last=chat.sequence?await this.store.get<Message>(messageKey(chat.id,chat.sequence)):undefined;
     const lastView=last?await this.viewMessage(this.store,chat,last):undefined;
-    return {id:chat.id,title:chat.title,mode,...(human?await this.readProgress(this.store,chat,actor):{}),...modeRepository(mode,chat.repository),device_id:device.id,device_name:device.name,system:device.system,
+    return {id:chat.id,title:chat.title,mode,...(human?await this.readProgress(this.store,chat):{}),...modeRepository(mode,chat.repository),device_id:device.id,device_name:device.name,system:device.system,
       ...(mode==='chat'?{interaction_mode:chat.interaction_mode??'normal',interaction_revision:chat.interaction_revision??0,
         ...(!views?{goal:goalView(await this.store.get<GoalRecord>(goalKey(chat.id))),
           plan_review:chat.plan_review_id?this.publicReview(await this.store.get<PlanReview>(reviewKey(chat.id,chat.plan_review_id)),timeline):null}:{})}:{}),
@@ -721,7 +798,7 @@ export class ChatService {
         const d=await this.dedupe(tx,principalScope(actor)+':create',args.request_key,mode==='chat'?[device.raw,title]:[device.raw,title,mode,repository]);
         if(d.result){reused=true;const existing=await tx.get<Conversation>(key(d.result.id));if(!existing)throw fail('chat_deleted','原对话已删除');return existing;}
         const n=await this.next(tx,'t'),id='t'+n,stamp=now();
-        const c:Conversation={id,mode,...(mode==='super_agent'?{repository}:{}),device:device.raw,device_id:device.id,title,created_at:stamp,updated_at:stamp,sequence:0,attachments:0};
+        const c:Conversation={id,mode,...(mode==='super_agent'?{repository}:{}),device:device.raw,device_id:device.id,title,created_at:stamp,updated_at:stamp,sequence:0,shared_read:true,attachments:0};
         await tx.put({[key(id)]:c,[indexKey(id)]:id,[deviceIndexKey(device.raw,id)]:id,[d.key]:{fingerprint:d.fingerprint,result:{id}}});return c;
       });
       if(!caller&&args.auto_connect!==false){
@@ -747,7 +824,7 @@ export class ChatService {
           maintenance_subscribed:maintenanceActive,maintenance_subscription_expires_at:subscription?.expires_at??null,
           subscription_handoff_version:1,maintenance_subscription_diagnostics:await readMaintenanceDiagnostics(tx,chat.id)};
       });
-      return {chat:await this.summary(chat,actor,undefined,false,!caller),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),context_status};
+      return {chat:await this.summary(chat,actor,undefined,false,!caller),...await timerFeed(this.store,chat),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),context_status};
     }
     if(action==='working_context'&&chatMode(chat.mode)!=='chat')throw fail('chat_mode_mismatch','Working context is for Chat mode');
     if(action==='working_context')return this.store.transaction(async tx=>{await this.access(actor,chat.device,tx);return readWorkingContext(tx,chat.id,chat.sequence,args);});
@@ -767,6 +844,7 @@ export class ChatService {
       // A slow platform response must not reveal content after this chat grant was revoked.
       await this.chat(chat.id,actor);return result;
     }
+    if(action==='timer')return this.timerAction(chat,args,actor,caller);
     if(action==='task')return this.task(chat,args,actor,caller);
     if(['interaction','goal','plan'].includes(action))return this.collaborationAction(action,chat,args,actor,caller);
     if(action==='sync')return this.sync(chat,args,actor);
@@ -787,7 +865,17 @@ export class ChatService {
     }
     if(action==='resume')return this.resume(chat,args,actor,caller);
     if(action==='disconnect'){
-      const writer=await this.connection(chat,args.connection,actor,caller);await this.release(chat.id,writer.id);return {disconnected:true,chat_id:chat.id};
+      if(this.accountChatTarget(chat,args,actor,caller)){
+        await this.store.transaction(async tx=>{
+          await this.access(actor,chat.device,tx);
+          const current=await tx.get<Conversation>(key(chat.id));if(!current)throw fail('chat_deleted','对话已删除');
+          const target=current.active??current.writer;if(target)await this.releaseIn(tx,chat.id,target,true);
+        });
+        this.background(()=>this.changed(chat.id));
+      }else{
+        const writer=await this.connection(chat,args.connection,actor,caller);await this.release(chat.id,writer.id);
+      }
+      return {disconnected:true,chat_id:chat.id};
     }
     if(action==='send'||action==='reply'){
       const saved=await this.send(chat,args,actor,caller,action==='reply');
@@ -829,6 +917,7 @@ export class ChatService {
       }
       const m=await tx.get<Maintenance>(maintenanceKey(id));
       if(summary&&summary.id!==previous.endpoints['chat.summary_due']?.id&&m?.state==='waiting'&&!m.notified){m.next_at=Date.now();await persist(tx,id,m);}
+      if(normal)await resumeTimerDelivery(tx,c);
       if(normal&&chatMode(c.mode)==='chat'){await this.rearmCollaborationWake(tx,c);await this.scheduleGoal(tx,c);}
       await this.recordChange(tx,c);await tx.requestAlarm?.(Date.now());
     }
@@ -866,6 +955,98 @@ export class ChatService {
       await stageHandoffEndpoint(tx,scope,port,input.handoff_id,endpoint);const live=(await port.readRouting(tx,chat.id)).endpoints[event];await tx.put(subKey(id),live?.id===id?live:endpoint);
     });return {id,refreshBefore:expires_at===null?null:new Date(expires_at).toISOString(),cursor:null,truncated:false};
   }
+  private async timerAction(chat:Conversation,input:Data,actor:ChatPrincipal,caller:string):Promise<Data>{
+    const model=!!caller;
+    if(model&&!this.accountChatTarget(chat,input,actor,caller))throw fail('invalid_timer','请指定当前对话的设备编号');
+    const args=input.operation==='command'&&!model?parseTimerCommand(textValue(input.input,'input')):input;
+    const result=await this.store.transaction(async tx=>{
+      await this.access(actor,chat.device,tx);
+      const c=await tx.get<Conversation>(key(chat.id));if(!c)throw fail('chat_deleted','对话已删除');
+      if(['list','show','history'].includes(args.operation))
+        return {value:await readTimers(tx,c,args),changed:false};
+      if(args.operation==='claim')return {value:await writeTimer(tx,c,args,model,Date.now()),changed:false};
+      const scope=chat.id+':timer:'+(model?'model:':'user:')+principalScope(actor);
+      const {request_key:_,source:__,...intent}=args;
+      const d=await this.dedupe(tx,scope,input.request_key,intent);
+      if(d.result)return {value:{...d.result,replayed:true},changed:false};
+      const value=await writeTimer(tx,c,args,model,Date.now());
+      const {timer,proposal,...receipt}=value;
+      if(timer)receipt.timer_id=timer.timer_id;
+      if(proposal)receipt.proposal_id=proposal.proposal_id;
+      // Timer updates have a separate sync revision. Do not append empty
+      // message-change records on every tick and callback receipt.
+      await tx.put({[d.key]:{fingerprint:d.fingerprint,result:receipt},[key(c.id)]:c});
+      return {value,changed:true};
+    });
+    if(result.changed)this.background(()=>this.changed(chat.id));
+    return {operation:args.operation,chat_id:chat.id,...result.value};
+  }
+
+  // Timers share the signed route, but have neither an ordinary message
+  // cursor nor a Super Agent task input. Keep each receipt on its own trigger.
+  private async deliverTimer(ref:TimerDue):Promise<void>{
+    if(await this.scope()==='paused')return;
+    const job=await this.store.transaction(async tx=>{
+      const c=await tx.get<Conversation>(key(ref.chat));if(!c)return;
+      const sub=c.active?await tx.get<Subscription>(subKey(c.active)):undefined;
+      const online=!!sub?.event_connection&&(sub.writer_id??sub.id)===c.writer&&await this.validSubscription(tx,sub,c.device);
+      const version=c.timer_revision,send=await takeTimer(tx,c,ref,online,Date.now());
+      if(version!==c.timer_revision)await tx.put(key(c.id),c);
+      if(!send||!sub)return;
+      const ticket=await beginRouteDelivery(tx,this.handoffPort(),c.id,'chat.message',sub.id,send.fire.trigger_id);
+      return {c,sub,send,ticket};
+    });
+    this.background(()=>this.changed(ref.chat));
+    if(!job)return;
+    const {c,sub,send,ticket}=job,{fire}=send;
+    let status=0,retryAfter=0,category:CallbackCategory|undefined;
+    try{
+      const response=await this.signed(sub,{name:'chat.message',eventId:fire.trigger_id,cursor:null,timestamp:now(),
+        data:{kind:'timer',payload_version:3,chat_id:c.id,device_id:c.device_id,mode:chatMode(c.mode),
+          ...(chatMode(c.mode)==='chat'?{interaction_mode:c.interaction_mode??'normal',interaction_revision:c.interaction_revision??0}:{}),
+          timer_id:fire.timer_id,timer_kind:fire.kind,timer_owner:fire.owner,entry_id:fire.id,trigger_id:fire.trigger_id,
+          scheduled_at:new Date(fire.scheduled_at).toISOString(),triggered_at:new Date(fire.created_at).toISOString(),
+          text:send.text,connection:sub.event_connection,url:this.env.publicUrl+'/chat?id='+c.id,
+          processing:'Call chat.timer claim with device_id, chat_id, entry_id and trigger_id. Only if claimed, handle this scheduled prompt under the current permissions. Reply as needed. Do not route it as a human input or automatically start or modify tasks.'}},
+        value=>{category=value;});
+      status=response.status;retryAfter=this.parseRetryAfterMs(response);await response.body?.cancel();
+    }catch{/* No response. Retry the same trigger, even if the registration changes. */}
+    const ok=status>=200&&status<300;
+    await this.store.transaction(async tx=>finishRouteDelivery(tx,ticket,async()=>{
+      const live=await tx.get<Conversation>(key(c.id));if(!live)return;
+      const changed=live.active!==sub.id;
+      const delay=MESSAGE_403_RETRY_DELAYS[send.attempt-1];
+      const retry=status===0||isChannelRetryable(status,category??'http_rejected');
+      const result={ok,wait:!ok&&(!live.active||!changed&&status===410),
+        retryAt:changed?Date.now():retry&&delay!==undefined?Date.now()+Math.max(delay,retryAfter):undefined,
+        error:status?'http_'+status:'network'};
+      if(await finishTimer(tx,live,send,result))await tx.put(key(live.id),live);
+      if(status===410&&!changed)await this.releaseIn(tx,c.id,sub.id,false);
+    },ok?'accepted':status>=400&&status<500&&status!==408?'not_accepted':'uncertain'));
+    this.background(()=>this.changed(c.id));
+  }
+
+  private drainTimers():Promise<void>{
+    return this.timerPumping??=this.timerPass().finally(()=>{this.timerPumping=undefined;});
+  }
+  private async timerPass():Promise<void>{
+    const due=await dueTimers(this.store,Date.now());
+    if(!due.size)return;
+    const jobs=[...due.values()];
+    // Keep a slow callback in one conversation from holding every other chat.
+    try{
+      for(let i=0;i<jobs.length;i+=4)await Promise.all(jobs.slice(i,i+4).map(ref=>this.deliverTimer(ref)));
+    }finally{
+      const at=await nextTimerAlarm(this.store);
+      if(at!==undefined&&await this.scope()!=='paused')await this.store.transaction(async tx=>{await tx.requestAlarm?.(Math.max(Date.now()+10,at));});
+    }
+  }
+  async stagedAlarm():Promise<void>{
+    await Promise.all([this.stagedMessages(),this.drainTimers()]);
+    const at=await nextTimerAlarm(this.store);
+    if(at!==undefined&&await this.scope()==='chat')await this.store.transaction(async tx=>{await tx.requestAlarm?.(Math.max(Date.now()+10,at));});
+  }
+
   private async maintenanceRoute(tx:KeyStore,id:string):Promise<{subscription?:Subscription;key:string;event:'chat.message'|'chat.summary_due'}>{
     const legacy=await tx.get<Subscription>(subscriptionKey(id));
     if(legacy)return {subscription:legacy,key:subscriptionKey(id),event:'chat.summary_due'};
@@ -876,11 +1057,18 @@ export class ChatService {
   private async maintenanceAction(chat:Conversation,args:Data,actor:ChatPrincipal,caller:string):Promise<Data>{
     if(chatMode(chat.mode)!=='chat')throw fail('chat_mode_mismatch','Context maintenance is for Chat mode');
     const writer=args.operation==='read'?undefined:await this.connection(chat,args.connection,actor,caller);
+    let wake=false;
     const result=await this.store.transaction(async tx=>{
+      wake=false;
       await this.access(actor,chat.device,tx);const current=await tx.get<Conversation>(key(chat.id));
       if(!current)throw fail('chat_deleted','Chat deleted');
       if(writer&&current.writer!==writer.id)throw fail('chat_not_connected','Writer changed');
-      if(args.operation==='read')return {maintenance:publicMaintenance(await observeContext(tx,chat.id,current.sequence))};
+      if(args.operation==='read'){
+        const previous=await tx.get<Maintenance>(maintenanceKey(chat.id));
+        const state=await observeContext(tx,chat.id,current.sequence);
+        wake=!sameStored(previous&&publicMaintenance(previous),publicMaintenance(state));
+        return {maintenance:publicMaintenance(state)};
+      }
       if(args.operation==='enable_events'){
         textValue(args.request_key,'request_key');
         const sub=current.active?await tx.get<Subscription>(subKey(current.active)):undefined;
@@ -889,13 +1077,19 @@ export class ChatService {
         const already_enabled=sub.unified_context===true;
         if(!already_enabled){sub.unified_context=true;await tx.put(subKey(sub.id),sub);}
         const state=await tx.get<Maintenance>(maintenanceKey(chat.id));
-        if(state?.state==='waiting'&&!state.notified&&state.next_at===null){state.next_at=Date.now();await persist(tx,chat.id,state);}
+        if(state?.state==='waiting'&&!state.notified&&state.next_at===null){state.next_at=Date.now();await persist(tx,chat.id,state);wake=true;}
         if(!already_enabled)await this.recordChange(tx,current);
+        wake ||= !already_enabled;
         return {enabled:true,already_enabled,event:'chat.message',maintenance:state?publicMaintenance(state):null};
       }
-      const result=await maintain(tx,chat.id,current.sequence,args,{id:writer!.id,account:writer!.account,epoch:writer!.epoch,caller:writer!.caller});
-      await this.recordChange(tx,current);return result;
-    });this.signal(chat.id);return result;
+      const previous=await tx.get<Maintenance>(maintenanceKey(chat.id));
+      let replay=false;
+      const result=await maintain(tx,chat.id,current.sequence,args,{id:writer!.id,account:writer!.account,epoch:writer!.epoch,caller:writer!.caller},()=>{replay=true;});
+      if(!replay || !sameStored(previous,await tx.get<Maintenance>(maintenanceKey(chat.id)))){
+        await this.recordChange(tx,current);wake=true;
+      }
+      return result;
+    });if(wake)this.signal(chat.id);return result;
   }
   private async maintenanceEvents(method:'subscribe'|'unsubscribe',args:Data,actor:Actor,caller:string):Promise<Data>{
     const input=args.arguments??{},chat=await this.chat(textValue(input.chat_id,'chat_id'),actor);
@@ -944,9 +1138,17 @@ export class ChatService {
     for(const [k,old] of await this.store.list<Maintenance>({prefix:'chat-maintenance:'})){
       if(old.next_at===null||old.next_at>Date.now())continue;
       const id=k.slice('chat-maintenance:'.length),chat=await this.store.get<Conversation>(key(id));if(!chat)continue;
-      let state=await this.store.transaction(async tx=>{const live=await tx.get<Conversation>(key(id));if(!live)return null;const s=await observeContext(tx,id,live.sequence);await this.recordChange(tx,live);return s;});
+      const observed=await this.store.transaction(async tx=>{
+        const live=await tx.get<Conversation>(key(id));if(!live)return null;
+        const previous=await tx.get<Maintenance>(maintenanceKey(id));
+        const state=await observeContext(tx,id,live.sequence);
+        const changed=!sameStored(previous&&publicMaintenance(previous),publicMaintenance(state));
+        if(changed)await this.recordChange(tx,live);
+        return {state,changed};
+      });
+      const state=observed?.state;
       if(!state)continue;
-      this.background(()=>this.changed(id));
+      if(observed.changed)this.background(()=>this.changed(id));
       if(state.state!=='waiting'||state.notified)continue;
       const route=await this.maintenanceRoute(this.store,id),sub=route.subscription;
       if(!sub||sub.expires_at!==null&&sub.expires_at<=Date.now()){
@@ -1449,12 +1651,15 @@ export class ChatService {
     const scope={chatId:chat.id,deviceId:chat.device,principal:actor,repository:chat.repository,
       authorizePrincipal:(_storage:KeyStore,source:ChatPrincipal)=>this.access(source,chat.device,tx)};
     const result=await superAgentTick(tx,scope),ref='chat-super-agent-schedule:'+chat.id;
-    const previous=await tx.get<Data>(ref);if(previous)await tx.delete(previous.key);
+    const previous=await tx.get<Data>(ref);
     if(result.next_due!==undefined){
       const at=Math.max(Date.now()+100,result.next_due),index='chat-super-agent-due:'+padded(at)+':'+chat.id;
-      const item={chat:chat.id,principal:normalizeIdentity(actor),at,key:index};await tx.put({[ref]:item,[index]:item});
+      if(previous&&previous.key!==index)await tx.delete(previous.key);
+      const item={chat:chat.id,principal:normalizeIdentity(actor),at,key:index};
+      if(!sameStored(previous,item))await tx.put({[ref]:item,[index]:item});
+      else if(!sameStored(await tx.get<Data>(index),item))await tx.put(index,item);
       await tx.requestAlarm?.(at);
-    }else await tx.delete(ref);
+    }else if(previous)await tx.delete([previous.key,ref]);
     return result;
   }
   private superAgentAlarm():Promise<void>{
@@ -1525,7 +1730,7 @@ export class ChatService {
         ?await this.planReviewPage(tx,chat.id,lower,last):{plan_reviews:[]};
       return {messages,reviews,first,last};
     });
-    return {chat:await this.summary(chat,actor,undefined,human,human),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),notification_diagnostics:await readCallbackDiagnostics(this.store,chat.id),messages:await this.projectMessages(this.store,chat,messages,human),...reviews,next_cursor:last,first_cursor:first,eof:last>=chat.sequence,has_older:first>1};
+    return {chat:await this.summary(chat,actor,undefined,human,human),...await timerFeed(this.store,chat,args.timer_revision),maintenance_statuses:await maintenanceStatuses(this.store,chat.id),notification_diagnostics:await readCallbackDiagnostics(this.store,chat.id),messages:await this.projectMessages(this.store,chat,messages,human),...reviews,next_cursor:last,first_cursor:first,eof:last>=chat.sequence,has_older:first>1};
   }
   private async resume(chat:Conversation,args:Data,actor:ChatPrincipal,caller:string):Promise<Data>{
     if(!caller)throw fail('model_connection_required','请通过模型 MCP 连接恢复对话');
@@ -1660,6 +1865,14 @@ export class ChatService {
       throw fail('event_too_large','消息附件元数据超过事件上限，请减少本次附件数量');
     return {text,attachments};
   }
+  private accountChatTarget(chat:Conversation,args:Data,actor:ChatPrincipal,caller:string):string|undefined{
+    const device=args.device_id;
+    if(device!==undefined&&args.connection!==undefined)throw fail('invalid_chat_argument','按设备操作只接受设备号和对话 ID');
+    if(device===undefined)return;
+    modelActor(actor);if(!caller)throw fail('model_connection_required','请通过模型 MCP 连接处理对话');
+    if(device!==chat.device_id)throw fail('invalid_chat_argument','设备与目标对话不匹配');
+    return device;
+  }
   private async send(chat:Conversation,args:Data,actor:ChatPrincipal,caller:string,model:boolean):Promise<Data>{
     const taskIdArg=args.task_id;
     if(taskIdArg!==undefined){
@@ -1667,7 +1880,9 @@ export class ChatService {
       if(chatMode(chat.mode)!=='super_agent')throw fail('chat_mode_mismatch','只有 Super Agent 对话回复可指定 task_id');
       if(typeof taskIdArg!=='string'||!taskIdArg.trim()||taskIdArg.length>100)throw fail('invalid_task_argument','task_id 必须为非空文本（最多 100 字符）');
     }
-    const writer=model?await this.connection(chat,args.connection,actor,caller):undefined;
+    const target=model?this.accountChatTarget(chat,args,actor,caller):undefined;
+    if(target&&args.resolves_message_ids!==undefined)throw fail('invalid_chat_argument','按设备发送不能代替原连接结算输入');
+    const writer=model&&!target?await this.connection(chat,args.connection,actor,caller):undefined;
     const originalText=args.text===undefined?'':textValue(args.text,'text');let text=originalText;
     if(new TextEncoder().encode(text).length>(!model?2*1024*1024:512*1024))throw fail('message_too_large','消息超过此接口上限，请作为附件发送');
     const ids=args.attachments??[];if(!Array.isArray(ids)||!ids.every(v=>typeof v==='string'))throw fail('invalid_chat_argument','attachments 必须为附件编号列表');
@@ -1683,7 +1898,8 @@ export class ChatService {
     const result=await this.store.transaction(async tx=>{
       await this.access(actor,chat.device,tx);
       const current=await tx.get<Conversation>(key(chat.id));if(!current)throw fail('chat_deleted','对话已删除');
-      if(model&&current.writer!==writer!.id)throw fail('chat_not_connected','原模型连接已结束');
+      if(target&&(!current.active||current.device_id!==target))throw fail('chat_not_connected','目标对话未订阅');
+      if(writer&&current.writer!==writer.id)throw fail('chat_not_connected','原模型连接已结束');
       if(args.resolves_message_ids!==undefined&&(!model||chatMode(current.mode)!=='chat'))throw fail('invalid_chat_argument','只有普通 Chat 模型回复可合并处理输入');
       if(taskIdArg!==undefined&&(!model||chatMode(current.mode)!=='super_agent'))throw fail('chat_mode_mismatch','只有 Super Agent 对话回复可指定 task_id');
       const d=model?await this.replyDedupe(tx,chat.id,args.request_key,text,ids,args.reply_to,args.resolves_message_ids,args.expected_revision,taskIdArg)
@@ -1721,7 +1937,7 @@ export class ChatService {
         timing.reply_saved_at=stamp;await tx.put(timingKey(chat.id,message.sequence),timing);
       }
       if(!model&&chatMode(current.mode)==='chat')await queueInput(tx,chat.id,m);
-      await tx.put({[key(chat.id)]:current,[messageKey(chat.id,sequence)]:m,[d.key]:{...(model?{version:2}:{}),fingerprint:d.fingerprint,result:{sequence}},[timingKey(chat.id,sequence)]:{saved_at:stamp,attempts:0}});
+      await tx.put({[messageKey(chat.id,sequence)]:m,[d.key]:{...(model?{version:2}:{}),fingerprint:d.fingerprint,result:{sequence}},[timingKey(chat.id,sequence)]:{saved_at:stamp,attempts:0}});
       await this.recordChange(tx,current,[sequence,...(answered?[answered.sequence]:[]),...resolved.map(m=>m.sequence)]);
       if(!model){
         if(chatMode(current.mode)==='super_agent'){
@@ -1811,14 +2027,21 @@ export class ChatService {
       const index=offset/CHUNK,checksum=hex(sha256(bytes)),hashKey=chunkKey(chat.id,a.id,index)+':hash';
       if(offset<a.offset){if(await tx.get<string>(hashKey)!==checksum)throw fail('upload_conflict','重复分片内容不同');return {offset,next_offset:a.offset};}
       if(offset!==a.offset)throw fail('upload_offset','分片不连续，下一偏移为 '+a.offset);
-      if(this.env.blobs)await this.env.blobs.write(chat.id,a.id,index,bytes);else await tx.put(chunkKey(chat.id,a.id,index),to64(bytes));
+      await this.persistChunk(tx,chat.id,a.id,index,bytes);
       a.offset+=bytes.length;a.chunks++;a.expires_at=Date.now()+86_400_000;
       await tx.put({[attachmentKey(chat.id,a.id)]:a,[hashKey]:checksum});await this.expiry(tx,'upload',chat.id+':'+a.id,a.expires_at);return {offset,next_offset:a.offset};
     });
   }
-  private async chunk(chat:string,id:string,index:number):Promise<Uint8Array>{
+  private async persistChunk(tx:KeyStore,chat:string,id:string,index:number,bytes:Uint8Array):Promise<void>{
+    if(this.env.blobs&&!this.env.transactionalBlobWrites)await this.env.blobs.write(chat,id,index,bytes);
+    else await tx.put(chunkKey(chat,id,index),to64(bytes));
+  }
+  private async chunk(chat:string,id:string,index:number,reader:KeyStore=this.store):Promise<Uint8Array>{
+    if(this.env.blobs&&!this.env.transactionalBlobWrites)return this.env.blobs.read(chat,id,index);
+    const raw=await reader.get<string>(chunkKey(chat,id,index));
+    if(raw!==undefined)return from64(raw);
     if(this.env.blobs)return this.env.blobs.read(chat,id,index);
-    const raw=await this.store.get<string>(chunkKey(chat,id,index));if(raw===undefined)throw fail('attachment_incomplete','附件分片缺失');return from64(raw);
+    throw fail('attachment_incomplete','附件分片缺失');
   }
   private async completeUpload(chat:Conversation,args:Data,actor:ChatPrincipal):Promise<Data>{
     const a=await this.attachment(chat.id,args.attachment_id);if(a.state==='ready')return {attachment:{...viewAttachment(a),state:'ready'}};
@@ -1863,12 +2086,13 @@ export class ChatService {
     if(range)headers.set('Content-Range',`bytes ${start}-${end}/${a.size}`);
     const stream=request?.method==='HEAD'?null:new ReadableStream<Uint8Array>({pull:async controller=>{
       try{
-        await this.chat(chat.id,actor);
         if(position>end){controller.close();return;}
+        await this.chat(chat.id,actor);
         const index=Math.floor(position/CHUNK),chunk=await this.chunk(chat.id,a.id,index);
         const bytes=chunk.subarray(position%CHUNK,Math.min(chunk.length,end-index*CHUNK+1));
         if(!bytes.length)throw fail('attachment_incomplete','Attachment data missing');
         position+=bytes.length;controller.enqueue(bytes);
+        if(position>end)controller.close();
       }catch(e){controller.error(e);}
     }},{highWaterMark:0});
     return new Response(stream,{status:range?206:200,headers});
@@ -1954,13 +2178,13 @@ export class ChatService {
               const index=Math.floor(position/CHUNK),prefix=position%CHUNK;
               const merged=new Uint8Array(prefix+take);
               if(prefix){
-                const old=this.env.blobs?await this.env.blobs.read(chat.id,id,index):from64((await tx.get<string>(chunkKey(chat.id,id,index)))!);
+                const old=await this.chunk(chat.id,id,index,tx);
                 if(old.length<prefix)throw fail('attachment_incomplete','Attachment data missing');
                 merged.set(old.subarray(0,prefix));
               }
               merged.set(bytes,prefix);
               // Bytes become durable before committing the visible offset. An uncommitted tail is ignored on retry.
-              if(this.env.blobs)await this.env.blobs.write(chat.id,id,index,merged);else await tx.put(chunkKey(chat.id,id,index),to64(merged));
+              await this.persistChunk(tx,chat.id,id,index,merged);
               current.offset+=take;current.chunks=Math.ceil(current.offset/CHUNK);current.expires_at=Date.now()+86_400_000;
               await tx.put(attachmentKey(chat.id,id),current);await this.expiry(tx,'upload',chat.id+':'+id,current.expires_at);
               return current.offset;
@@ -2000,6 +2224,7 @@ export class ChatService {
       await tx.delete('chat-approval-pending-index:'+chat.id);
       await eraseSourceFingerprints(tx,'chat-working-source:'+chat.id+':');
       await eraseSourceFingerprints(tx,'chat-maintenance-source:'+chat.id+':');
+      await eraseTimers(tx,current);
       await superAgentErase(tx,chat.id);
       const taskSchedule=await tx.get<Data>('chat-super-agent-schedule:'+chat.id);if(taskSchedule)await tx.delete(taskSchedule.key);
       await tx.delete(['chat-super-agent-schedule:'+chat.id,'chat-super-agent-wake:'+chat.id]);
@@ -2148,6 +2373,7 @@ export class ChatService {
           ...(old?.transient_403_attempts?{transient_403_attempts:old.transient_403_attempts}:{})});
       }
       const maintenance=await tx.get<Maintenance>(maintenanceKey(chat.id));
+      await resumeTimerDelivery(tx,current);
       if(sub.unified_context&&maintenance?.state==='waiting'&&!maintenance.notified&&maintenance.next_at===null){maintenance.next_at=Date.now();await persist(tx,chat.id,maintenance);}
       if(chatMode(current.mode)==='super_agent'){const wake=await tx.get<Data>('chat-super-agent-wake:'+chat.id);if(wake){wake.next_at=Date.now();await tx.put('chat-super-agent-wake:'+chat.id,wake);await tx.requestAlarm?.(wake.next_at);}}
       else await this.rearmCollaborationWake(tx,current);
@@ -2663,7 +2889,7 @@ export class ChatService {
         await this.saveEvent(tx,current);live.cursor=await this.safeCursor(tx,event.chat,sub.id,event.sequence);
         const t=await tx.get<Timing>(timingKey(event.chat,event.sequence));if(t){t.host_accepted_at??=current.received_at;await tx.put(timingKey(event.chat,event.sequence),t);}await tx.put(subKey(sub.id),live);
       }else if(status===410){current.state='paused';current.error='callback_gone';await this.saveEvent(tx,current);await this.releaseIn(tx,chat.id,sub.id,false);}
-      else if(status===403&&chatMode(c.mode)==='chat'&&message!.role==='user'&&!message!.approval_id&&
+      else if(status===403&&message!.role==='user'&&!message!.approval_id&&
         (category==='http_rejected'||category==='edge_challenge')){
         const attempt=current.transient_403_attempts??0,delay=MESSAGE_403_RETRY_DELAYS[attempt];
         current.transient_403_attempts=attempt+1;current.error='http_403';
@@ -2778,7 +3004,11 @@ export class ChatService {
         await Promise.race([...active.values(),notification]);if(this.wake===signal)this.wake=undefined;
       }
     }finally{
-      await Promise.allSettled(active.values());const next=await this.nextAlarm();if(next!==undefined)await this.env.schedule(next);
+      await Promise.allSettled(active.values());
+      // This pump consumes the message delivery queue only. Other queues arm their
+      // work on mutation; startup and alarm dispatch reconcile all queues once.
+      const next=[...(await this.store.list<Head>({prefix:'chat-due:',limit:1})).values()][0]?.at;
+      if(next!==undefined)await this.env.schedule(next);
     }
   }
   async nextAlarm():Promise<number|undefined>{
@@ -2791,7 +3021,7 @@ export class ChatService {
     const taskWakes=[...(await this.store.list<Data>({prefix:'chat-super-agent-wake:'})).values()].map(w=>w.next_at);
     const collaboration=[...(await this.store.list<CollaborationWake>({prefix:collaborationWakePrefix})).values()].map(wake=>wake.next_at??undefined);
     const migrate=await this.store.get<string|true>(messagePrivacyKey)!==true?Date.now()+250:undefined;
-    const times=[head?.at,expiry?.at,channelDue,...maintenance,taskDue,...taskWakes,...collaboration,migrate].filter((v):v is number=>v!==undefined);return times.length?Math.min(...times):undefined;
+    const times=[head?.at,expiry?.at,channelDue,await nextTimerAlarm(this.store),...maintenance,taskDue,...taskWakes,...collaboration,migrate].filter((v):v is number=>v!==undefined);return times.length?Math.min(...times):undefined;
   }
   private async cleanup():Promise<void>{
     for(const [k,s] of await this.store.list<{chat:string;id:string;expires_at:number}>({prefix:'chat-working-snapshot:'}))if(s.expires_at<=Date.now())await this.store.transaction(tx=>eraseWorkingSnapshot(tx,s.chat,s.id));
@@ -2822,7 +3052,7 @@ export class ChatService {
   async alarm():Promise<void>{
     await this.initialize();
     // Start ready delivery before cleanup; attachment reclamation is not on the delivery path.
-    await Promise.all([this.drain(),this.drainCollaboration(),this.pumpChannelOutbox(),this.cleanup(),this.maintenanceAlarm(),this.superAgentAlarm(),this.migrateMessageOrigins()]);const next=await this.nextAlarm();if(next!==undefined)await this.env.schedule(next);
+    await Promise.all([this.drainTimers(),this.drain(),this.drainCollaboration(),this.pumpChannelOutbox(),this.cleanup(),this.maintenanceAlarm(),this.superAgentAlarm(),this.migrateMessageOrigins()]);const next=await this.nextAlarm();if(next!==undefined)await this.env.schedule(next);
   }
 }
 

@@ -12,16 +12,14 @@ __pycache__/
 .dev.vars
 .env
 gateway/wrangler.jsonc
-实施记录.md
 .dev.vars.*
 .env.*
 !.env.example
-AGENTS.md
-validation/
 data/
 gateway/data/
-scripts/check_*.py
-scripts/lock_screen_probe.py
-docs/*验收记录.md
 
 /gateway/public/
+.DS_Store
+/gateway/private/
+/gateway/cluster.json
+/gateway/cluster.nodes.json

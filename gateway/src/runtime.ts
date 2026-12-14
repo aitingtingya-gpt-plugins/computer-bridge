@@ -1,3 +1,4 @@
+import type {MigrationAdmission} from './migration-admission';
 /** The shared service needs key/value transactions and live device sockets, not a hosting platform. */
 export interface ListOptions {prefix:string;startAfter?:string;endBefore?:string;limit?:number;reverse?:boolean}
 export interface KeyStore {
@@ -24,6 +25,10 @@ export interface DeviceSocket {
 
 export interface HubContext {
   storage: Store;
+  /** Optionally enable local source fencing for this migration participant. */
+  migrationSourceStore?: Store;
+  /** Only target origins in a staged migration configure this admission source. */
+  migrationAdmission?:MigrationAdmission;
   waitUntil?(work:Promise<unknown>):void;
   acceptWebSocket(socket: DeviceSocket, tags: string[]): void;
   /** Currently OPEN sockets only; closing sockets do not represent an online computer. */
@@ -38,6 +43,7 @@ export interface ServiceEnv {
   RUNTIME?:'node'|'cloudflare';
   updateServer?(request:Record<string,any>):Promise<Record<string,any>>;
   webhookFetch?(url:string,init:RequestInit):Promise<Response>;
+  transactionalChatBlobWrites?:boolean;
   chatBlobs?:{
     write(chat:string,attachment:string,index:number,bytes:Uint8Array):Promise<void>;
     read(chat:string,attachment:string,index:number):Promise<Uint8Array>;
@@ -46,6 +52,7 @@ export interface ServiceEnv {
 }
 
 export interface ApplicationEnv extends ServiceEnv {
+  migrationOpen?:readonly import("./migration-admission").MigrationModule[];
   OAUTH_KV: KVNamespace;
   service(request: Request): Promise<Response>;
 }

@@ -32,6 +32,8 @@ class Connection:
         self.sender = Sender(socket.send)
         self.ready = ready if ready is not None else asyncio.Event()
         self.heartbeat: dict[str, asyncio.Future[None]] = {}
+        self.ingress_rebind = bool(socket.response and socket.response.headers.get("X-Bridge-Device-Rebind") == "1")
+        self.upstream_paused = self.ingress_rebind
 
     async def send(self, value: Json) -> None:
         await self.sender.send(value)
@@ -70,7 +72,7 @@ class Connection:
                     # The durable task is already registered; its result survives this socket.
                     log.info("request acknowledgement interrupted request=%s", value.get("request_id"))
 
-            if not value.get("request_id"):
+            if not value.get("request_id") and value["method"] != "bridge.ping":
                 await received()
             if value["method"] == "bridge.ping":
                 answer: Json = {"result": {}}
@@ -106,9 +108,29 @@ class Connection:
             self.socket.transport.abort()
             log.info("response delivery interrupted request=%s; receipt retained", value.get("request_id"))
 
+    def waiting(self, stage: str) -> None:
+        save(self.computer.directory / "agent-status.json", {
+            "pid": os.getpid(), "connected": False, "transport_connected": True,
+            "waiting": stage, "version": self.computer.info()["version"],
+        })
+
     async def run(self) -> None:
-        await self.send({"type": "hello", "info": self.computer.info()})
-        await self.send({"type": "update_status", "jobs": self.computer.updates.states()})
+        if self.socket.response and self.socket.response.headers.get("X-Bridge-Anonymous-Wait") == "1":
+            # No hello, device status or RPC handlers on the public waiting channel.
+            # When devices open, the server closes this socket; serve() reconnects with
+            # the existing credential, which is verified against the restored device.
+            async for packet in self.socket:
+                frame = json.loads(packet)
+                if frame.get("type") == "bridge.failover.progress":
+                    self.waiting(frame["progress"]["stage"])
+            return
+
+        async def announce() -> None:
+            await self.send({"type": "hello", "info": self.computer.info()})
+            await self.send({"type": "update_status", "jobs": self.computer.updates.states()})
+
+        if not self.ingress_rebind:
+            await announce()
         self.computer.terminals.send = self.send
         frames = Frames()
         changed = asyncio.Event()
@@ -120,21 +142,28 @@ class Connection:
             while True:
                 await updates_changed.wait()
                 updates_changed.clear()
-                await self.send({"type": "update_status", "jobs": self.computer.updates.states()})
+                if not self.upstream_paused:
+                    await self.send({"type": "update_status", "jobs": self.computer.updates.states()})
 
         async def report_power() -> None:
             while True:
                 await changed.wait()
                 changed.clear()
-                await self.send({"type": "power_status", "status": self.computer.power.status()})
+                if not self.upstream_paused:
+                    await self.send({"type": "power_status", "status": self.computer.power.status()})
 
         async def monitor() -> None:
             try:
-                await asyncio.wait_for(self.ready.wait(), 10)
-                if not self.sender.confirmed:
-                    return
+                if self.ingress_rebind:
+                    await self.ready.wait()
+                else:
+                    await asyncio.wait_for(self.ready.wait(), 10)
                 while True:
+                    if not self.ingress_rebind and not self.sender.confirmed:
+                        return
                     await asyncio.sleep(15)
+                    if self.upstream_paused or not self.sender.confirmed:
+                        continue
                     identity = str(asyncio.get_running_loop().time())
                     pending = asyncio.get_running_loop().create_future()
                     self.heartbeat[identity] = pending
@@ -161,6 +190,30 @@ class Connection:
                     raise ConnectionError("Invalid computer protocol JSON") from exc
                 if not isinstance(frame, dict):
                     raise ConnectionError("Computer protocol message must be an object")
+                if self.ingress_rebind and frame.get("type") == "bridge.failover.device-paused":
+                    # Never reuse wire fragments, terminal state, or outstanding work
+                    # with a different origin. A failed drain requires reconnection.
+                    if self.answers or self.sender.acks or any(not task.done() for task in self.tasks):
+                        raise ConnectionError("Device cutover received before remote requests finished")
+                    self.upstream_paused = True
+                    self.ready.clear()
+                    self.waiting("waiting")
+                    self.sender.confirmed = False
+                    frames = Frames()
+                    await self.computer.terminals.detached()
+                    for pending in self.heartbeat.values():
+                        if not pending.done():
+                            pending.set_result(None)
+                    continue
+                if self.ingress_rebind and self.upstream_paused and frame.get("type") == "bridge.failover.progress":
+                    self.waiting(frame["progress"]["stage"])
+                    continue
+                if self.ingress_rebind and frame.get("type") == "bridge.failover.device-ready":
+                    if self.upstream_paused:
+                        self.upstream_paused = False
+                        self.computer.terminals.send = self.send
+                        await announce()
+                    continue
                 if frame.get("type") == "heartbeat_ack":
                     pending = self.heartbeat.get(frame["id"])
                     if pending and not pending.done():
@@ -281,7 +334,8 @@ async def serve(config: Path) -> None:
         network_settings = json.loads(config.read_text(encoding="utf-8"))
         async with connect(
             endpoint,
-            additional_headers={"Authorization": "Bearer " + settings["device_key"]},
+            additional_headers={"Authorization": "Bearer " + settings["device_key"],
+                                "X-Bridge-Device-Rebind": "1"},
             max_size=MAX_REQUEST_BYTES,
             proxy=proxy_for(network_settings),
             open_timeout=30,

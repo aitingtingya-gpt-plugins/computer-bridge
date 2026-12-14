@@ -48,7 +48,7 @@ are included under `src/computer_bridge/licenses/`. MathJax expands message-loca
 TeX into presentation trees; the terminal adapter reuses TeXicode's canvas
 operations without modifying that package or evaluating mathematical expressions.
 
-The browser conversation export bundle uses fflate 0.8.2 (MIT) for local ZIP creation and @noble/hashes 2.4.0 (MIT) for attachment SHA256 verification. Full dependency license texts are embedded in the generated browser bundle by build-chat.mjs.
+The browser conversation export bundle uses fflate 0.8.3 (MIT) for local ZIP creation and @noble/hashes 2.4.0 (MIT) for attachment SHA256 verification. Full dependency license texts are embedded in the generated browser bundle by build-chat.mjs.
 
 ## Super Agent domain core
 

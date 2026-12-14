@@ -1,4 +1,5 @@
 // Public metadata and compact PNGs travel with the gateway on both Node and Cloudflare.
+import {workbenchReconnectAsset} from './workbench_reconnect';
 const appPath='/workbench.webmanifest';
 const iconPath=(size:number)=>'/workbench/icon-'+size+'.png';
 const appManifest={
@@ -15,6 +16,7 @@ const icons=new Map<string,string>([
 ]);
 
 export function workbenchAppAsset(request:Request):Response|undefined {
+  const reconnect=workbenchReconnectAsset(request);if(reconnect)return reconnect;
   const path=new URL(request.url).pathname;
   const png=icons.get(path);
   if((path!==appPath&&!png)||!['GET','HEAD'].includes(request.method))return;

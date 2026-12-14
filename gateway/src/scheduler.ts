@@ -11,22 +11,35 @@ export class HubScheduler {
     return this.run(async()=>{
       const next=await this.storage.transaction(async tx=>{
         const deadlines=await tx.get<Record<string,number>>('runtime:deadlines') || {};
-        deadlines[name]=Math.min(deadlines[name]??Infinity,time);
-        await tx.put('runtime:deadlines',deadlines);
-        return Math.max(Date.now()+10,Math.min(...Object.values(deadlines)));
+        if(deadlines[name]===undefined||time<deadlines[name]){
+          deadlines[name]=time;
+          await tx.put('runtime:deadlines',deadlines);
+        }
+        const target=Math.max(Date.now()+10,Math.min(...Object.values(deadlines)));
+        // Reconcile even when the logical deadline was stable: the native alarm
+        // may have been consumed already. requestAlarm keeps an earlier alarm.
+        if(tx.requestAlarm){await tx.requestAlarm(target);return undefined;}
+        return target;
       });
-      await this.storage.setAlarm(next);
+      if(next!==undefined)await this.storage.setAlarm(next);
     });
   }
   async fired():Promise<Set<string>>{
-    const due=new Set<string>();
+    let due=new Set<string>();
     await this.run(async()=>{
-      const deadlines=await this.storage.transaction(async tx=>{
+      const result=await this.storage.transaction(async tx=>{
         const deadlines=await tx.get<Record<string,number>>('runtime:deadlines') || {};
-        for(const [name,time] of Object.entries(deadlines))if(time<=Date.now()){due.add(name);delete deadlines[name];}
-        await tx.put('runtime:deadlines',deadlines);return deadlines;
+        const fired=new Set<string>(),now=Date.now();
+        for(const [name,time] of Object.entries(deadlines))if(time<=now){fired.add(name);delete deadlines[name];}
+        if(fired.size)await tx.put('runtime:deadlines',deadlines);
+        const remaining=Object.values(deadlines);
+        if(!remaining.length)return {fired};
+        const target=Math.max(Date.now()+10,Math.min(...remaining));
+        if(tx.requestAlarm){await tx.requestAlarm(target);return {fired};}
+        return {fired,target};
       });
-      if(Object.keys(deadlines).length)await this.storage.setAlarm(Math.max(Date.now()+10,Math.min(...Object.values(deadlines))));
+      due=result.fired;
+      if(result.target!==undefined)await this.storage.setAlarm(result.target);
     });
     return due;
   }

@@ -15,6 +15,23 @@ import {workbenchAppAsset} from './workbench_app';
 
 type AuthEnv = ApplicationEnv & {OAUTH_PROVIDER: OAuthHelpers};
 const page = (title: string, body: string, headers?: HeadersInit, pageClass = '') => renderPage(title, body, headers, styles+cardStyles+accountStyles+chatStyles+mobileStyles,pageClass);
+/** Preserve a server-side pause rather than rendering a false authentication
+ * error or treating its body as a normal account/device projection. */
+function browserMigrationPause(response:Response,data:Data):Response|undefined{
+  if(response.status!==503||data.error!=='migration_pending'||data.executed!==false)return;
+  const labels:Record<string,string>={accounts:'账户',devices:'设备',chat:'聊天',remote:'远控'};
+  const modules=Array.isArray(data.migration?.modules)?data.migration.modules:[];
+  const list=modules.filter((module:Data)=>Object.hasOwn(labels,module.name)).map((module:Data)=>{
+    const label=escape(labels[module.name]);
+    const state=module.phase==='open'?'已完成':module.phase==='copying'?
+      typeof module.percent==='number'&&Number.isFinite(module.percent)?'正在切换 '+Math.floor(module.percent)+'%':'正在准备':
+      '等待切换';
+    return '<li>'+label+'：'+state+'</li>';
+  }).join('');
+  const view=page('服务器切换中','<section class="auth-card"><p role="status">服务器切换中；请求未执行</p>'+
+    (list?'<ul>'+list+'</ul>':'')+'</section>',{'Cache-Control':'no-store'});
+  return new Response(view.body,{status:503,headers:view.headers});
+}
 const cookieAttributes='HttpOnly; Secure; SameSite=Strict; Path=/';
 const expiredCookie=`bridge_admin=; ${cookieAttributes}; Max-Age=0`;
 const rememberedSessionSeconds=30*24*60*60;
@@ -62,10 +79,11 @@ async function management(request: Request, env: ApplicationEnv): Promise<Respon
   const form = request.method === "POST" ? await request.formData() : null;
   if(!actor) {
     const logged=form && await login(form,env);
-    if(logged) return new Response(null,{status:303,headers:{Location:'/manage?code='+encodeURIComponent(String(form!.get('code') || '')),
+    if(logged) return new Response(null,{status:303,headers:{Location:env.migrationOpen&&!env.migrationOpen.includes('devices')?'/manage/settings':'/manage?code='+encodeURIComponent(String(form!.get('code') || '')),
       'Set-Cookie':await sessionCookie(env,logged,rememberLogin(form)),'Cache-Control':'no-store'}});
     return loginPage('设备管理',form,`<input type="hidden" name="code" value="${escape(url.searchParams.get('code') || '')}">${url.searchParams.get('notice')==='password_changed'?'<p class="notice">密码已更新，请重新登录。</p>':''}`,true);
   }
+  if(!form&&env.migrationOpen&&!env.migrationOpen.includes('devices'))return Response.redirect(env.PUBLIC_URL+'/manage/settings',303);
   let error = "", errorStatus=400;
   const view:Data={device:url.searchParams.get('device') || '',actor};
   if (form) {
@@ -104,13 +122,21 @@ async function management(request: Request, env: ApplicationEnv): Promise<Respon
         if(result.offline) view.notice='workspace_pending';
       }
     } else if(action!=='workspace_cancel') return json({error:'unknown_action'},400);
-    if(response && !response.ok) {error=(await response.json<Data>()).error;errorStatus=response.status;}
+    if(response && !response.ok) {
+      const value=await response.json<Data>();
+      const paused=browserMigrationPause(response,value);
+      if(paused)return paused;
+      error=value.error;errorStatus=response.status;
+    }
     if (!error && !view.confirmation && action!=='workspace_cancel') return Response.redirect(
       env.PUBLIC_URL + '/manage?notice=' + encodeURIComponent(view.notice || action)+'&device='+encodeURIComponent(view.device),303);
   }
   view.error=error;
   if(actor.role==='admin') view.users=(await (await control(env,'accounts-list',{},actor)).json<Data>()).users;
-  const list = await (await control(env, "list",{},actor)).json<Data>();
+  const listResponse=await control(env,"list",{},actor);
+  const list=await listResponse.json<Data>();
+  const paused=browserMigrationPause(listResponse,list);
+  if(paused)return paused;
   const response = page("设备", devicesPage(list.computers, actor.nonce,
     url.searchParams.get("code") || "", url.searchParams.get("notice") || "", error,view),undefined,'management-page');
   return error ? new Response(response.body, {status:errorStatus, headers: response.headers}) : response;
@@ -134,6 +160,8 @@ async function accountManagement(request:Request,env:ApplicationEnv):Promise<Res
     else return json({error:'unknown_action'},400);
     const response=await control(env,route,body,actor);
     const value=await response.json<Data>();
+    const paused=browserMigrationPause(response,value);
+    if(paused)return paused;
     if(response.ok) result=value;else error=value.error;
   }
   return settingsPage(env,actor,'accounts',result,error);
@@ -151,6 +179,8 @@ async function profile(request:Request,env:ApplicationEnv):Promise<Response> {
     const password=String(form.get('password') || '');
     const response=await control(env,'accounts-profile',{username:String(form.get('username') || ''),...(password?{password}:{})},actor);
     const value=await response.json<Data>();
+    const paused=browserMigrationPause(response,value);
+    if(paused)return paused;
     if(!response.ok) error=value.error;
     else if(password) return new Response(null,{status:303,headers:{Location:'/manage?notice=password_changed','Set-Cookie':expiredCookie}});
     else {actor={...actor,...(value.user || value.actor)};saved=true;}
@@ -162,13 +192,13 @@ async function profile(request:Request,env:ApplicationEnv):Promise<Response> {
 async function settingsPage(env:ApplicationEnv,actor:Data,focus='profile',result?:Data,error='',saved=false):Promise<Response>{
   const admin=actor.role==='admin';
   const [people,update]=await Promise.all([admin?control(env,'accounts-list',{},actor).then(r=>r.json<Data>()):null,
-    admin?control(env,'update-view',{},actor).then(r=>r.json<Data>()):null]);
+    admin&&(!env.migrationOpen||env.migrationOpen.includes('remote'))?control(env,'update-view',{},actor).then(r=>r.json<Data>()):null]);
   const section=(id:string,title:string,inner:string)=>`<details class="wb-group" id="${id}" ${focus===id?'open':''}><summary>${title}</summary><div>${inner}</div></details>`;
   const form=(html:string,target:string)=>html.slice(html.indexOf('</nav>')+6).replaceAll('<form method="post"','<form method="post" action="'+target+'"');
   const contents=section('profile','我的账号',form(profilePage(actor,actor.nonce,focus==='profile'?error:'',saved),'/manage/profile')+
     `<form method="post" action="/manage"><input type="hidden" name="csrf" value="${escape(actor.nonce)}"><button class="text-button" name="action" value="logout">退出登录</button></form>`)+
     (admin?section('accounts','账号管理',form(accountsPage(actor,people?.users||[],actor.nonce,result,focus==='accounts'?error:''),'/manage/accounts'))+
-    section('server','服务器版本与更新',updatesPanel(update!,actor.nonce))+updatesScript:'');
+    (update?section('server','服务器版本与更新',updatesPanel(update,actor.nonce))+updatesScript:''):'');
   const response=page('设置',accountNavigation(actor)+contents,undefined,'management-page settings-page');
   return error?new Response(response.body,{status:400,headers:response.headers}):response;
 }
@@ -227,7 +257,7 @@ async function download(request:Request,env:ApplicationEnv):Promise<Response> {
   return env.service(new Request(request,{headers}));
 }
 
-const chatActions=new Set(['unread','read','list','create','connect','disconnect','channel','get','history','context','repository','task','interaction','goal','plan','sync','timing','send','rename','delete','upload-start','upload-chunk',
+const chatActions=new Set(['unread','read','list','create','connect','disconnect','channel','get','history','context','repository','task','interaction','goal','plan','sync','timing','timer','send','rename','delete','upload-start','upload-chunk',
   'upload-complete','attachment','read-attachment','devices','approvals','approval-details','approval-decide','approval-claim','device-access','device-access-save','cua']);
 
 /** Native device credentials are supplied in headers, never in a URL or browser cookie. */

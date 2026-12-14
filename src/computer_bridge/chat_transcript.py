@@ -19,6 +19,7 @@ from .chat_cells import cell_width as cell_width
 from .chat_cells import graphemes, source_lines
 from .chat_markdown import Body, MarkdownWorker
 from .chat_status import clipped
+from .chat_timers import entry_heading, format_proposal
 from .common import Json
 
 
@@ -166,6 +167,10 @@ class ChatTranscript(UIControl):
         self.status, self.open_review = status, open_review
         self.messages: dict[int, Json] = {}
         self.maintenance_statuses: dict[str, Json] = {}
+        self.timer_revision = 0
+        self.timer_entries: dict[str, Json] = {}
+        self.timer_proposals: list[Json] = []
+        self.open_timers: set[str] = set()
         self.plan_reviews: dict[str, Json] = {}
         self.plans_at: dict[int, set[str]] = {}
         self.plan_documents: dict[str, tuple[str, int, Body]] = {}
@@ -319,6 +324,26 @@ class ChatTranscript(UIControl):
             rows.append(self.row(""))
         return rows
 
+    def timer_cursor(self) -> dict[str, int]:
+        return {"timer_revision": self.timer_revision} if self.timer_revision else {}
+
+    def _timer_rows(self, sequence: int) -> list[Row]:
+        rows: list[Row] = []
+        for identifier, event in self.timer_entries.items():
+            if event["anchor_sequence"] != sequence:
+                continue
+            expanded = identifier in self.open_timers
+            label = ("▾ " if expanded else "▸ ") + entry_heading(event)
+            rows.append([("class:maintenance", label, (identifier, "timer"))])
+            if expanded:
+                rows.extend(self.row("  " + line) for _, line in source_lines(event["text"]))
+            rows.append(self.row(""))
+        for proposal in self.timer_proposals:
+            if proposal["anchor_sequence"] == sequence:
+                rows.extend(self.row(line, "class:approval.heading") for _, line in source_lines(format_proposal(proposal)))
+                rows.append(self.row(""))
+        return rows
+
     def _plan_rows(self, sequence: int, start: int) -> list[Row]:
         rows: list[Row] = []
         for item in sorted((self.plan_reviews[identifier] for identifier in self.plans_at.get(sequence, ())),
@@ -380,7 +405,7 @@ class ChatTranscript(UIControl):
     def _format(self, message: Json) -> list[Row]:
         rows = self._format_message(message)
         sequence = int(message["sequence"])
-        maintenance = self._maintenance_rows(sequence)
+        maintenance = self._maintenance_rows(sequence) + self._timer_rows(sequence)
         reviews = self._plan_rows(sequence, len(rows) + len(maintenance))
         if sequence in self.source_positions:
             positions = self.source_positions[sequence][:len(rows)]
@@ -456,7 +481,7 @@ class ChatTranscript(UIControl):
     def update(self, messages: Iterable[Json] = (), *, reset: bool = False,
                older: bool = False, history_state: str = "", history_complete: bool = False,
                maintenance_statuses: Iterable[Json] | None = None,
-               plan_reviews: Iterable[Json] = ()) -> None:
+               plan_reviews: Iterable[Json] = (), timers: Json | None = None) -> None:
         anchor = self._anchor()
         changed = reset
         if reset:
@@ -464,6 +489,10 @@ class ChatTranscript(UIControl):
             self.source_positions.clear()
             self.messages.clear(); self.order.clear(); self.lines.clear()
             self.maintenance_statuses.clear()
+            self.timer_revision = 0
+            self.timer_entries.clear()
+            self.timer_proposals.clear()
+            self.open_timers.clear()
             self.plan_reviews.clear(); self.plans_at.clear()
             self.review_offsets.clear(); self.review_positions.clear()
             self.approval_sequences.clear()
@@ -474,6 +503,14 @@ class ChatTranscript(UIControl):
             self.clear_selection()
             self.following = True
         refresh: set[int] = set()
+        if timers and timers.get("timer_revision", 0) > self.timer_revision:
+            self.timer_revision = timers["timer_revision"]
+            refresh.update(item["anchor_sequence"] for item in (*self.timer_entries.values(), *self.timer_proposals))
+            self.timer_entries = {item["trigger_id"]: item for item in timers["timer_entries"]}
+            self.timer_proposals = timers["timer_proposals"]
+            self.open_timers.intersection_update(self.timer_entries)
+            refresh.update(item["anchor_sequence"] for item in (*self.timer_entries.values(), *self.timer_proposals))
+            changed = True
         if maintenance_statuses is not None:
             for item in maintenance_statuses:
                 identifier = str(item["id"])
@@ -591,6 +628,7 @@ class ChatTranscript(UIControl):
                 "已到最早消息" if self.history_complete else ""), "class:hint"))
         if not self.older:
             self.leading_rows.extend(self._maintenance_rows(0))
+            self.leading_rows.extend(self._timer_rows(0))
             self.leading_rows.extend(self._plan_rows(0, len(self.leading_rows)))
         self.actions.extend((action, offset) for offset, row in enumerate(self.leading_rows)
                             for _, _, action in row if action)
@@ -847,6 +885,15 @@ class ChatTranscript(UIControl):
         if not action:
             return
         identifier, entry = action
+        if entry == "timer":
+            anchor = self._anchor()
+            self.open_timers.symmetric_difference_update([identifier])
+            sequence = self.timer_entries[identifier]["anchor_sequence"]
+            if sequence in self.messages:
+                self._refresh_segment(sequence)
+            self._index(anchor)
+            get_app().invalidate()
+            return
         if identifier not in self.busy:
             self.open_review(identifier, entry)
 

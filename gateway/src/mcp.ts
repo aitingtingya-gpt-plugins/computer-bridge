@@ -1,3 +1,4 @@
+import {toolMigrationModule} from './migration-admission';
 import {McpServer, createMcpHandler, inputRequired, isLegacyRequest,
   WebStandardStreamableHTTPServerTransport, type ServerContext, CLIENT_CAPABILITIES_META_KEY,ProtocolError} from "@modelcontextprotocol/server";
 import {z} from "zod";
@@ -27,6 +28,7 @@ export function handler(hub: ComputerHubCore) {
     for(const method of ['list','subscribe','unsubscribe'] as const)server.server.setRequestHandler('events/'+method,
       {params:z.record(z.string(),z.unknown()),result:z.record(z.string(),z.unknown())},async(args,ctx)=>{
         try{
+          await hub.requireMigrationModule('chat');
           const actor=await hub.identity(String(ctx.http?.authInfo?.extra?.bridgeAccount || ''),Number(ctx.http?.authInfo?.extra?.bridgeEpoch));
           const caller=String(ctx.http?.authInfo?.extra?.bridgeCaller || '');
           return await hub.chats.events(method,args,actor,caller);
@@ -64,6 +66,7 @@ export function handler(hub: ComputerHubCore) {
           return finish(toolResult(result),result);
         };
         try {
+          await hub.requireMigrationModule(toolMigrationModule(name,args));
           caller=String(ctx.http?.authInfo?.extra?.bridgeCaller || '');
           actor=await hub.identity(String(ctx.http?.authInfo?.extra?.bridgeAccount || ''),Number(ctx.http?.authInfo?.extra?.bridgeEpoch));
           if(name.startsWith('computer.')&&args.chat_context!==undefined){
@@ -128,6 +131,7 @@ export function handler(hub: ComputerHubCore) {
         } catch (error) {
           const detail={error: {
             code: (error as any).code || "computer_error", message: String((error as Error).message),
+            ...((error as any).code==='migration_pending'?(error as any).data:{}),
             ...((error as any).request_state?{request_state:(error as any).request_state}:{}),
             ...((error as any).request_id?{request_id:(error as any).request_id,request_key:(error as any).request_key,device_id:(error as any).device_id,
               recover:(error as any).recover}:{})}};

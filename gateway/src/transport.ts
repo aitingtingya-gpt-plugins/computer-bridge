@@ -216,7 +216,9 @@ export class DeviceTransport {
       ...(receipt?{request_id:receipt.id,fingerprint:receipt.fingerprint}:{})},validate).then(()=>{
         if(!this.pending.has(id)) return;
         if(a.transport_v2) {
-          if(!this.pending.get(id)?.accepted) delivery=setTimeout(()=>this.invalidate(ws,'delivery_timeout'),10_000);
+          // A one-shot RTT probe uses its response and caller deadline, not a delivery ACK.
+          if((method!=='bridge.ping' || receipt) && !this.pending.get(id)?.accepted)
+            delivery=setTimeout(()=>this.invalidate(ws,'delivery_timeout'),10_000);
         } else if(method!=='bridge.ping') {
           // Older devices can prove their application channel using the existing ping method.
           void this.once(ws,device,'bridge.ping',{},false,signal,Math.min(deadline,Date.now()+10_000))

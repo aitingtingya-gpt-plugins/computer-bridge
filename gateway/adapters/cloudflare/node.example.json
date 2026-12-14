@@ -1,0 +1,12 @@
+{
+  "nodeId": "second",
+  "accountId": "REPLACE_WITH_ACCOUNT_ID",
+  "projectName": "REPLACE_WITH_EXISTING_PAGES_PROJECT",
+  "generation": 1,
+  "branch": "main",
+  "tokenEnv": "SECOND_PAGES_TOKEN",
+  "publicOrigin": "https://bridge.example.com",
+  "hubScript": "REPLACE_WITH_EXISTING_HUB_WORKER",
+  "hubClass": "FailoverPilotHub",
+  "oauthNamespaceId": "REPLACE_WITH_EXISTING_OAUTH_KV_ID"
+}

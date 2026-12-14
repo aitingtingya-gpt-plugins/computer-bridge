@@ -1,0 +1,14 @@
+{
+  "publicOrigin": "https://bridge.example.com",
+  "sourceId": "first",
+  "listen": {"host":"127.0.0.1","port":8787},
+  "statePath": "./private/cluster.sqlite",
+  "window": {"offsetMinutes":480,"startMinute":360,"endMinute":480},
+  "snapshot": {"maxRows":8000,"maxBytes":8388608,"ttlMs":3600000},
+  "nodes": [
+    {"id":"first","adapter":"./build/adapters/node.mjs","pool":"first-server","tokenEnv":"FIRST_STAGE","businessTokenEnv":"FIRST_REPLICA",
+     "generations":{"0":{"origin":"https://first-0.example.com"},"2":{"origin":"https://first-2.example.com"}}},
+    {"id":"second","adapter":"./build/adapters/node.mjs","pool":"second-server","tokenEnv":"SECOND_STAGE","businessTokenEnv":"SECOND_REPLICA",
+     "generations":{"1":{"origin":"https://second-1.example.com"}}}
+  ]
+}

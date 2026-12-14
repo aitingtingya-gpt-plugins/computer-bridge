@@ -52,18 +52,36 @@ export const attachmentScript=String.raw`
       if(!b&&!run.signal.aborted){const cached=await v.cachedBlob(d.scope,d.key);if(cached&&!run.signal.aborted){saveUrl=URL.createObjectURL(cached);fileSave.href=saveUrl;}}
     }catch(e){if(!run.signal.aborted)fileSurface.textContent='无法打开附件：'+e.message;}
   }
+  const messageFileKeys=new WeakMap(),draftThumbs=new Map();
+  function imageFile(mime,name){return /^image\/(png|jpeg|gif|webp|avif|apng|bmp|svg\+xml|x-icon)$/i.test(mime||'')||/\.(png|jpe?g|gif|webp|avif|apng|bmp|svg|ico)$/i.test(name||'');}
+  function addDraftThumb(parent,key,file,used){
+    if(!file||!(/^image\//i.test(file.type||'')||imageFile(file.type,file.name)))return;
+    used.add(key);
+    if(!draftThumbs.has(key))draftThumbs.set(key,URL.createObjectURL(file));
+    const img=document.createElement('img');img.className='chat-draft-thumb';img.alt='';img.decoding='async';
+    img.onerror=()=>{img.hidden=true;};img.src=draftThumbs.get(key);parent.append(img);
+  }
+  function releaseDraftThumbs(used=new Set()){
+    for(const [key,url] of draftThumbs)if(!used.has(key)){URL.revokeObjectURL(url);draftThumbs.delete(key);}
+  }
   function renderMessageFiles(node,files,id){
+    const key=JSON.stringify(files.map(f=>[f.id,f.name,f.size,f.mime_type]));
+    if(messageFileKeys.get(node)===key)return false;
+    messageFileKeys.set(node,key);
+    const old=node.querySelector('.chat-message-files');
+    if(old){for(const image of old.querySelectorAll('img')){fileObserver?.unobserve(image);dropThumb(image);}old.remove();}
+    if(!files.length)return !!old;
     const box=document.createElement('div');box.className='chat-message-files';
     for(const f of files){const d=describeFile(id,f),b=document.createElement('button');b.type='button';b.className='chat-file';b.setAttribute('aria-label','预览 '+f.name);b.onclick=()=>void viewAttachment(d,b);
       // A large remote image requires an explicit open. Local images have no transfer cost.
-      if((/^image\/(png|jpeg|gif|webp|avif|apng|bmp|svg\+xml|x-icon)$/i.test(d.mime)||/\.(png|jpe?g|gif|webp|avif|apng|bmp|svg|ico)$/i.test(d.name))&&(pickedFiles.has(d.key)||d.size<=4*1024*1024)){
+      if(imageFile(d.mime,d.name)&&(pickedFiles.has(d.key)||d.size<=4*1024*1024)){
         const img=document.createElement('img');img.alt='';img.decoding='async';b.classList.add('chat-file-preview');b.append(img);thumbInfo.set(img,d);fileObserver?.observe(img);
       }
       const label=document.createElement('span');label.textContent=f.name+' · '+bytes(f.size);b.append(label);box.append(b);
-    }node.append(box);
+    }node.append(box);return true;
   }
   function releaseChatFiles(){closeFile();fileObserver?.disconnect();for(const image of visibleThumbs.keys())dropThumb(image);}
   function wakeThumbs(){if(!paneHidden())for(const image of messages.querySelectorAll('.chat-file-preview img:not([src])')){fileObserver?.unobserve(image);fileObserver?.observe(image);}}
   window.addEventListener('workbench:activate',wakeThumbs);document.addEventListener('visibilitychange',wakeThumbs);
-  window.addEventListener('workbench:clear',()=>{attachmentEpoch++;pickedFiles.clear();pickedBytes=0;releaseChatFiles();if(previewModule)void previewModule.then(v=>v.clearPreviewCache(sessionScope())).catch(()=>{});});
+  window.addEventListener('workbench:clear',()=>{attachmentEpoch++;releaseDraftThumbs();pickedFiles.clear();pickedBytes=0;releaseChatFiles();if(previewModule)void previewModule.then(v=>v.clearPreviewCache(sessionScope())).catch(()=>{});});
 `;

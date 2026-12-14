@@ -1,4 +1,8 @@
-# Computer Bridge 0.2.7
+# Computer Bridge 0.2.8-alpha
+
+[本版更新](docs/release-0.2.8-alpha.md) · [下载预发布版](https://github.com/aitingtingya-gpt-plugins/computer-bridge/releases/tag/v0.2.8-alpha) · [多服务器部署与跨云适配](docs/multi-server.md)
+
+Chat 和 Super Agent 支持[定时消息](docs/chat-modes.md#定时消息)。点击网页附件右侧的闹钟或输入 `/timer`，可在未来发送一次，或设置最短 30 秒的循环。循环可选首次时间和截止时间。
 
 网页和终端聊天支持 Markdown 与科研公式。网页使用 MathJax 完整数学排版；终端默认显示二维字符公式，可用 `/render` 切换为原文显示并保存偏好。`/math` 在两种模式下都可在本机打开完整 SVG 排版，无需再次登录或安装 TeX。公式资源随产品提供，不依赖第三方渲染服务。
 

@@ -1,5 +1,6 @@
 import {serveApplication} from "./application";
 import type {Env} from "./types";
+import {sharedHubReplicationPrefix} from '../failover/shared-hub-replication';
 import {WorkerEntrypoint} from 'cloudflare:workers';
 export {ComputerHub} from "./cloudflare";
 
@@ -17,6 +18,10 @@ export class Maintenance extends WorkerEntrypoint<Env> {
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const service = env.HUB.get(env.HUB.idFromName("shared"));
+    if(new URL(request.url).pathname.startsWith(sharedHubReplicationPrefix)){
+      if(env.BRIDGE_SHARED_HUB_REPLICATION!=='1')return Promise.resolve(new Response(null,{status:404}));
+      return service.fetch(request);
+    }
     return serveApplication(request, {PUBLIC_URL: env.PUBLIC_URL, BRIDGE_SECRET: env.BRIDGE_SECRET,
       OAUTH_KV: env.OAUTH_KV, service: request => service.fetch(request)}, ctx);
   },

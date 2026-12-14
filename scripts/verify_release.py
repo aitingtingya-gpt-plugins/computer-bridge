@@ -14,16 +14,17 @@ EXPECTED={
  f'computer-bridge-work-tree-server-{VERSION}.mjs',
  f'computer_bridge_work_tree-{Version(VERSION)}-py3-none-any.whl',
  'release-manifest.json','SHA256SUMS'}
-FORBIDDEN_PARTS={'.git','.venv','node_modules','__pycache__','.wrangler','.pytest_cache','validation'}
-FORBIDDEN_NAMES={'AGENTS.md','.env','.dev.vars','.DS_Store','test-targeted.mjs','inspect_input_keys.py'}
+FORBIDDEN_PARTS={'.git','.venv','node_modules','__pycache__','.wrangler','.pytest_cache','validation','tests','__tests__','__MACOSX'}
+FORBIDDEN_NAMES={'AGENTS.md','.env','.dev.vars','.DS_Store','.npmrc','.netrc','.git-credentials'}
 SECRET=re.compile(rb'(?:ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)')
 def check(name,data):
  parts=Path(name).parts
  if any(p in FORBIDDEN_PARTS for p in parts) or Path(name).name in FORBIDDEN_NAMES:raise ValueError('Forbidden release path: '+name)
  if '..' in parts or name.startswith(('/',chr(92))):raise ValueError('Unsafe archive path: '+name)
- if name.endswith(('.pyc','.log','.map')):raise ValueError('Development output: '+name)
+ if name.endswith(('.pyc','.log','.map','.pem','.key','.sqlite','.sqlite3')):raise ValueError('Development output: '+name)
  if SECRET.search(data):raise ValueError('Possible credential in '+name)
- if ('tests' in parts or '__tests__' in parts) and 'third_party' not in parts:raise ValueError('Development tests in '+name)
+ if re.search(r'\.(?:test|spec)\.',parts[-1]):raise ValueError('Development tests in '+name)
+ if parts[-1].startswith(('.env.','.dev.vars.')) and parts[-1]!='.env.example':raise ValueError('Local environment in '+name)
 def verify(folder):
  actual={p.name for p in folder.iterdir() if p.is_file()}
  if actual!=EXPECTED:raise ValueError('Unexpected release assets: '+str(sorted(actual^EXPECTED)))

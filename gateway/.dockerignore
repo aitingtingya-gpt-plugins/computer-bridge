@@ -4,3 +4,9 @@ build
 .env
 .dev.vars
 data
+private
+cluster.json
+cluster.nodes.json
+.env.*
+!.env.example
+.dev.vars.*

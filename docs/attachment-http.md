@@ -26,5 +26,4 @@ bounded chunks into `chat-attachment-chunks.sqlite3` with SQLite FULL synchronou
 commits before acknowledging the metadata offset. It continues to read legacy
 disk chunks when no replacement exists in SQLite. Each operation closes its
 database handle. This preserves Windows server support without claiming that an
-unsupported directory fsync succeeded. Real Windows filesystem verification is
-still part of release qualification.
+unsupported directory fsync succeeded.

@@ -1,3 +1,4 @@
+import {saveChunkedSnapshot,snapshotPart,type ChunkedSnapshot,type SnapshotBaseline} from './chunked-snapshot';
 /** Bridge adapter for the unmodified DeepSeek Super Agent domain core. No model, credentials or repository service is embedded. */
 import type {KeyStore} from '../../runtime';
 import type {ChatIdentity} from '../../chat_identity';
@@ -244,11 +245,11 @@ class Runtime {
 }
 
 async function load(tx:KeyStore,scope:SuperAgentScope,at?:string) {
-  const saved=await tx.get<State|StoredSnapshot>(PREFIX+scope.chatId);
-  const state=saved&&'storage' in saved?await readSnapshot(tx,scope.chatId,saved):saved??empty(scope);
+  const baseline:SnapshotBaseline={},saved=await tx.get<State|ChunkedSnapshot>(PREFIX+scope.chatId);
+  const state=saved&&'storage' in saved?await readSnapshot(tx,scope.chatId,saved,baseline):saved??empty(scope);
   if(state.version!==1)throw fail('super_agent_version','不支持的 Super Agent 数据版本');
   if(state.deviceId!==scope.deviceId||state.chatId!==scope.chatId)throw fail('device_forbidden','任务不属于当前电脑对话');
-  return new Runtime(clone(state),scope,at);
+  return {runtime:new Runtime(clone(state),scope,at),baseline};
 }
 
 async function authorizeOrigin(tx:KeyStore,runtime:Runtime,triggerId:string):Promise<void> {
@@ -261,27 +262,26 @@ function compactResult(result:any):any {
 }
 
 /** Durable Object KV has a per-value limit. Chunk inside the same transaction, without dropping any history. */
-interface StoredSnapshot {storage:'chunks-v1';chunks:number;length:number;digest:string}
-const partKey=(chatId:string,index:number)=>PREFIX+chatId+':part:'+String(index).padStart(8,'0');
-async function readSnapshot(tx:KeyStore,chatId:string,saved:StoredSnapshot):Promise<State> {
-  let json='';
+async function readSnapshot(tx:KeyStore,chatId:string,saved:ChunkedSnapshot,baseline?:SnapshotBaseline):Promise<State> {
+  const parts:string[]=[];
   for(let index=0;index<saved.chunks;index++){
-    const part=await tx.get<string>(partKey(chatId,index));
-    if(typeof part!=='string')throw fail('super_agent_state_corrupt','任务快照不完整，已停止执行');json+=part;
+    const part=await tx.get<string>(snapshotPart(PREFIX+chatId,index));
+    if(typeof part!=='string')throw fail('super_agent_state_corrupt','任务快照不完整，已停止执行');
+    parts.push(part);
   }
+  const json=parts.join('');
   if(json.length!==saved.length||key(json)!==saved.digest)throw fail('super_agent_state_corrupt','任务快照校验失败，已停止执行');
+  if(baseline){baseline.header=saved;baseline.parts=parts;}
   return JSON.parse(json) as State;
 }
-async function saveSnapshot(tx:KeyStore,state:State):Promise<void> {
-  const previous=await tx.get<State|StoredSnapshot>(PREFIX+state.chatId),json=JSON.stringify(state),size=16000,chunks=Math.ceil(json.length/size);
-  for(let index=0;index<chunks;index++)await tx.put(partKey(state.chatId,index),json.slice(index*size,(index+1)*size));
-  if(previous&&'storage' in previous)for(let index=chunks;index<previous.chunks;index++)await tx.delete(partKey(state.chatId,index));
-  await tx.put(PREFIX+state.chatId,{storage:'chunks-v1',chunks,length:json.length,digest:key(json)} satisfies StoredSnapshot);
+async function saveSnapshot(tx:KeyStore,state:State,baseline:SnapshotBaseline):Promise<void> {
+  const json=JSON.stringify(state);
+  await saveChunkedSnapshot(tx,PREFIX+state.chatId,json,key(json),baseline);
 }
 
 /** Caller must authorize the principal against the conversation/device in THIS transaction. Only newly saved human messages enter here. */
 export async function superAgentMessage(tx:KeyStore,message:SuperAgentMessage):Promise<any> {
-  const runtime=await load(tx,message,message.at),fingerprint=key(message.text,JSON.stringify(message.attachments??[])),id='message:'+message.messageId;
+  const {runtime,baseline}=await load(tx,message,message.at),fingerprint=key(message.text,JSON.stringify(message.attachments??[])),id='message:'+message.messageId;
   const previous=runtime.state.seen[id];if(previous){if(previous.fingerprint!==fingerprint)throw fail('request_key_conflict','同一消息 ID 内容发生变化');return {...clone(previous.result),...runtime.snapshot()};}
   runtime.state.authorities[key('bridge-trigger',message.chatId,message.messageId)]=normalizeIdentity(message.principal);
   // Invalid slash commands are durable human-visible feedback, not a lost human message. No partial core changes are retained.
@@ -298,12 +298,12 @@ export async function superAgentMessage(tx:KeyStore,message:SuperAgentMessage):P
     for(const name of Object.keys(runtime.state))delete (runtime.state as any)[name];
     Object.assign(runtime.state,clean.state);
   }
-  runtime.state.seen[id]={fingerprint,result:clone(compactResult(result))};await saveSnapshot(tx,runtime.state);return result;
+  runtime.state.seen[id]={fingerprint,result:clone(compactResult(result))};await saveSnapshot(tx,runtime.state,baseline);return result;
 }
 
 /** Caller must revalidate live chat ACL and (for HOST_ACTIONS) the writer credential in THIS transaction, including on retries. */
 export async function superAgentTask(tx:KeyStore,scope:SuperAgentScope,request:TaskRequest,hostId?:string):Promise<any> {
-  const runtime=await load(tx,scope);
+  const {runtime,baseline}=await load(tx,scope);
   if(HOST_ACTIONS.has(request.action)&&!hostId)throw fail('model_connection_required','需要已验证的当前模型连接');
   const changing=MUTATING_ACTIONS.has(request.action)||request.action==='inputs';
   const requestKey=changing?required(request.request_key,'request_key',200):null;
@@ -328,13 +328,13 @@ export async function superAgentTask(tx:KeyStore,scope:SuperAgentScope,request:T
   }
   const result=runtime.dispatch(request,hostId);
   if(id)runtime.state.seen[id]={fingerprint,result:clone(compactResult(result))};
-  if(changing)await saveSnapshot(tx,runtime.state);
+  if(changing)await saveSnapshot(tx,runtime.state,baseline);
   return result;
 }
 
 export async function superAgentErase(tx:KeyStore,chatId:string):Promise<void>{
-  const saved=await tx.get<State|StoredSnapshot>(PREFIX+chatId);
-  if(saved&&'storage' in saved)for(let index=0;index<saved.chunks;index++)await tx.delete(partKey(chatId,index));
+  const saved=await tx.get<State|ChunkedSnapshot>(PREFIX+chatId);
+  if(saved&&'storage' in saved)for(let index=0;index<saved.chunks;index++)await tx.delete(snapshotPart(PREFIX+chatId,index));
   await tx.delete(PREFIX+chatId);
 }
 
@@ -345,7 +345,7 @@ export async function superAgentErase(tx:KeyStore,chatId:string):Promise<void>{
  */
 export async function superAgentDrainOutbox(tx:KeyStore,scope:SuperAgentScope,
   saveReply:(message:SuperAgentOutbound)=>Promise<{messageId:string}>):Promise<{reply_id:string;message_id:string;saved:true;delivery_confirmed:false}[]> {
-  const runtime=await load(tx,scope),receipts:{reply_id:string;message_id:string;saved:true;delivery_confirmed:false}[]=[];
+  const {runtime,baseline}=await load(tx,scope),receipts:{reply_id:string;message_id:string;saved:true;delivery_confirmed:false}[]=[];
   for(const row of Object.values(runtime.state.outbox)){
     if(row.status!=='pending')continue;
     const message=row.message;
@@ -358,6 +358,6 @@ export async function superAgentDrainOutbox(tx:KeyStore,scope:SuperAgentScope,
     row.status='sent';row.savedMessageId=required(saved.messageId,'saved message id',100);
     receipts.push({reply_id:message.id,message_id:row.savedMessageId,saved:true,delivery_confirmed:false});
   }
-  if(receipts.length)await saveSnapshot(tx,runtime.state);
+  if(receipts.length)await saveSnapshot(tx,runtime.state,baseline);
   return receipts;
 }
