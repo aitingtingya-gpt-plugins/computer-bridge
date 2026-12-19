@@ -18,7 +18,7 @@ export const chatLayoutStyles=String.raw`
 .chat-icon-button{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:30px;height:30px;padding:0;background:transparent;border:1px solid var(--line);color:var(--accent);font-size:22px;line-height:1;border-radius:7px}.chat-icon-button:hover{background:var(--soft);color:var(--accent)}
 .chat-thread{display:flex;flex-direction:column;min-height:0;min-width:0;overflow:hidden}
 .chat-device-row{display:flex;align-items:center;gap:8px;min-width:0}.chat-device-row select{min-width:0;flex:1}.chat-device-row .connection-quality{flex:none;font-size:11px;max-width:48%;overflow-wrap:anywhere}
-.chat-message-pane{position:relative;display:flex;flex:1;min-height:0;min-width:0}
+.chat-message-pane{position:relative;display:flex;flex:1;min-height:0;min-width:0;overflow:hidden}
 #chat-sidebar-open{position:absolute;top:6px;left:6px;z-index:2;width:44px;height:44px;background:var(--bg);box-shadow:0 2px 6px #12281d16}
 .chat-messages{flex:1;overflow:auto;min-height:0;padding:20px;overscroll-behavior:contain;overflow-anchor:none}
 .chat-message{width:fit-content;max-width:94%}.chat-message-body{line-height:1.7}
@@ -64,12 +64,14 @@ export const chatLayoutScript=String.raw`<script>
  const $=id=>document.getElementById(id),layout=document.querySelector('.chat-layout'),sidebar=$('chat-sidebar'),messages=$('chat-messages'),composer=$('chat-compose'),thread=document.querySelector('.chat-thread');
  const editor=$('chat-text'),measure=document.createElement('textarea');
  measure.className='chat-compose-measure';measure.tabIndex=-1;measure.setAttribute('aria-hidden','true');composer.append(measure);
+ const threadRows=[$('chat-approval-picker'),$('chat-claim-status')];
  const composerRows=['chat-compose-tools','chat-quote-preview','chat-goal-state','chat-compose-actions'].map($);
  const open=$('chat-sidebar-open'),close=$('chat-sidebar-close'),backdrop=$('chat-sidebar-backdrop'),sideHandle=$('chat-sidebar-resize'),composeHandle=$('chat-compose-resize');
  const initial=JSON.parse($('chat-initial').textContent),key='computer-bridge:chat-layout:'+initial.account_id;
  const narrow=matchMedia(${JSON.stringify(compactMedia)}),viewport=window.visualViewport,defaults={width:280,height:160,mobileHeight:120,collapsed:false};
  let prefs={...defaults},drawer=false,reading=null,restoring=false,applyFrame=0,restoreFrame=0,scrollFrame=0,stopped=false;
- try{const stored=JSON.parse(localStorage.getItem(key));if(stored){prefs.width=Number(stored.width)||280;prefs.height=Number(stored.height)||160;prefs.mobileHeight=Number(stored.mobileHeight)||120;prefs.collapsed=stored.collapsed===true;}}catch{}
+ try{const stored=JSON.parse(localStorage.getItem(key));if(stored){prefs.width=Number(stored.width)||280;prefs.height=Number(stored.height)||160;prefs.mobileHeight=Number(stored.mobileHeight)||120;prefs.collapsed=stored.collapsed===true;prefs.manual=stored.manual===true;prefs.mobileManual=stored.mobileManual===true;}}catch{}
+ const manualKey=()=>narrow.matches?'mobileManual':'manual';
  const clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
  function save(){try{localStorage.setItem(key,JSON.stringify(prefs));}catch{}}
  function remember(){
@@ -100,22 +102,27 @@ export const chatLayoutScript=String.raw`<script>
   const visibleHeight=viewport?.height || innerHeight;
   const keyboard=compact&&editable&&(visibleHeight<innerHeight-80||visibleHeight<420);
   const maxWidth=Math.max(200,Math.min(480,layout.clientWidth-368)),width=clamp(prefs.width,200,maxWidth);
-  const fixed=composeHandle.offsetHeight;
+  const fixed=composeHandle.offsetHeight+threadRows.reduce((sum,node)=>{
+   if(node.hidden)return sum;
+   const css=getComputedStyle(node);
+   return sum+node.offsetHeight+parseFloat(css.marginTop)+parseFloat(css.marginBottom);
+  },0);
+  const maxHeight=Math.max(0,Math.floor(Math.min(thread.clientHeight,visibleHeight)-fixed));
   const attached=$('chat-attachments'),computed=getComputedStyle(composer),hasAttachments=attached.childElementCount>0;
   const attachmentHeight=compact?Math.min(64,Math.max(30,(thread.clientHeight-fixed)*.2)):64;
   const rows=composerRows.filter(node=>!node.hidden);
-  const gap=parseFloat(computed.gap),minHeight=Math.ceil(parseFloat(computed.paddingTop)+parseFloat(computed.paddingBottom)+30+
-    rows.reduce((height,node)=>height+node.offsetHeight+gap,0)+(hasAttachments?Math.min(attached.scrollHeight,attachmentHeight)+gap:0));
-  const readingRoom=compact?Math.min(96,Math.max(24,thread.clientHeight-fixed-minHeight)):120;
-  const presetHeight=compact?defaults.mobileHeight:defaults.height;
-  const maxHeight=Math.max(minHeight,Math.min(presetHeight*2,thread.clientHeight*.6,thread.clientHeight-fixed-readingRoom));
+  const gap=parseFloat(computed.gap),minHeight=Math.min(maxHeight,Math.ceil(parseFloat(computed.paddingTop)+parseFloat(computed.paddingBottom)+30+
+    rows.reduce((height,node)=>height+node.offsetHeight+gap,0)+(hasAttachments?Math.min(attached.scrollHeight,attachmentHeight)+gap:0)));
+  const autoMax=(compact?defaults.mobileHeight:defaults.height)*4;
   const measureWidth=editor.clientWidth+'px';if(measure.style.width!==measureWidth)measure.style.width=measureWidth;
   if(measure.value!==editor.value)measure.value=editor.value;
   const autoHeight=minHeight+Math.max(0,measure.scrollHeight-30);
-  const height=clamp(Math.max(compact?prefs.mobileHeight:prefs.height,autoHeight),minHeight,maxHeight);
+  const preferred=compact?prefs.mobileHeight:prefs.height;
+  // A manual size takes precedence even when the draft is taller than the editor.
+  const height=clamp(prefs[manualKey()]?preferred:Math.min(autoMax,Math.max(preferred,autoHeight)),minHeight,maxHeight);
   if(!viewport||Math.abs(viewport.scale-1)<.01){for(const [name,value] of [['--chat-visible-height',compact?visibleHeight+'px':''],['--chat-visible-top',compact?(viewport?.offsetTop || 0)+'px':'']])if(document.body.style.getPropertyValue(name)!==value)document.body.style.setProperty(name,value);}
   attr(document.body,'data-keyboard',!!keyboard);
-  style('--chat-attachment-height',attachmentHeight+'px');
+  style('--chat-attachment-height',attachmentHeight+'px');style('--chat-available-height',maxHeight+'px');
   style('--sidebar-width',width+'px');style('--compose-height',height+'px');attr(layout,'data-collapsed',prefs.collapsed);attr(layout,'data-drawer',drawer&&narrow.matches);
   const inert=narrow.matches?!drawer:prefs.collapsed;if(sidebar.inert!==inert)sidebar.inert=inert;attr(sidebar,'aria-hidden',inert);backdrop.hidden=!narrow.matches||!drawer;attr(open,'aria-expanded',!inert);
   for(const [handle,value,min,max] of [[sideHandle,width,200,maxWidth],[composeHandle,height,minHeight,maxHeight]]){attr(handle,'aria-valuenow',Math.round(value));attr(handle,'aria-valuemin',min);attr(handle,'aria-valuemax',Math.round(max));}
@@ -136,13 +143,14 @@ export const chatLayoutScript=String.raw`<script>
  function resize(handle,field,axis,direction){
   let drag=null;
   const preference=()=>field==='height'&&narrow.matches?'mobileHeight':field;
-  function set(value){prefs[preference()]=clamp(value,Number(handle.getAttribute('aria-valuemin')),Number(handle.getAttribute('aria-valuemax')));schedule();}
-  handle.addEventListener('pointerdown',event=>{if(event.button!==0)return;event.preventDefault();remember();handle.focus();drag={position:event[axis],size:Number(handle.getAttribute('aria-valuenow'))};handle.setPointerCapture(event.pointerId);handle.dataset.dragging='true';});
+  function reset(){remember();const name=preference();prefs[name]=defaults[name];if(field==='height')prefs[manualKey()]=false;schedule();save();}
+  function set(value){if(field==='height')prefs[manualKey()]=true;prefs[preference()]=clamp(value,Number(handle.getAttribute('aria-valuemin')),Number(handle.getAttribute('aria-valuemax')));schedule();}
+  handle.addEventListener('pointerdown',event=>{if(event.button!==0)return;event.preventDefault();remember();if(field!=='height'||document.activeElement!==editor)handle.focus({preventScroll:true});drag={position:event[axis],size:Number(handle.getAttribute('aria-valuenow'))};handle.setPointerCapture(event.pointerId);handle.dataset.dragging='true';});
   handle.addEventListener('pointermove',event=>{if(drag)set(drag.size+(event[axis]-drag.position)*direction);});
   function finish(){if(drag){drag=null;delete handle.dataset.dragging;save();}}
   handle.addEventListener('pointerup',finish);handle.addEventListener('pointercancel',finish);handle.addEventListener('lostpointercapture',finish);
-  handle.addEventListener('dblclick',()=>{remember();const name=preference();prefs[name]=defaults[name];schedule();save();});
-  handle.addEventListener('keydown',event=>{const delta=field==='width'?{ArrowLeft:-10,ArrowRight:10}:{ArrowDown:-10,ArrowUp:10};if(event.key in delta){event.preventDefault();remember();set(Number(handle.getAttribute('aria-valuenow'))+delta[event.key]);save();}else if(event.key==='Home'){event.preventDefault();remember();const name=preference();prefs[name]=defaults[name];schedule();save();}});
+  handle.addEventListener('dblclick',reset);
+  handle.addEventListener('keydown',event=>{const delta=field==='width'?{ArrowLeft:-10,ArrowRight:10}:{ArrowDown:-10,ArrowUp:10};if(event.key in delta){event.preventDefault();remember();set(Number(handle.getAttribute('aria-valuenow'))+delta[event.key]);save();}else if(event.key==='Home'){event.preventDefault();reset();}});
  }
  resize(sideHandle,'width','clientX',1);resize(composeHandle,'height','clientY',-1);
  narrow.addEventListener('change',()=>{drawer=false;schedule();});
@@ -150,7 +158,7 @@ export const chatLayoutScript=String.raw`<script>
  viewport?.addEventListener('resize',schedule);viewport?.addEventListener('scroll',schedule);
  window.addEventListener('workbench:activate',schedule);window.addEventListener('resize',schedule);document.addEventListener('focusin',schedule);document.addEventListener('focusout',schedule);
  editor.addEventListener('input',schedule);
- const observed=[layout,editor,$('chat-attachments'),...composerRows];
+ const observed=[layout,thread,editor,$('chat-attachments'),...composerRows,...threadRows];
  const observer=new ResizeObserver(schedule);for(const node of observed)observer.observe(node);
  window.addEventListener('pagehide',()=>{stopped=true;observer.disconnect();contentObserver.disconnect();cancelAnimationFrame(applyFrame);cancelAnimationFrame(restoreFrame);cancelAnimationFrame(scrollFrame);applyFrame=restoreFrame=scrollFrame=0;});
  window.addEventListener('pageshow',event=>{if(event.persisted){stopped=false;for(const node of window.bridgeChatView.nodes())watch(node);for(const node of observed)observer.observe(node);schedule();}});

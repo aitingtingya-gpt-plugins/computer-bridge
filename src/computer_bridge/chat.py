@@ -74,6 +74,7 @@ from .chat_status import (
     format_status_line,
     latency_status,
 )
+from .chat_search import search_dialog
 from .chat_themes import (
     load_render_mode,
     load_theme,
@@ -113,7 +114,7 @@ CHANNEL_DIAG_TEXT = {
 SUPER_AGENT_COMMANDS = {"/tasks", "/task", "/task-new", "/task-resume", "/pause", "/cancel", "/stop", "/retry"}
 
 STATES = {"waiting": "等待模型连接", "connected": "模型已连接", "expired": "模型连接已到期"}
-NOTIFICATIONS = {"waiting": "等待接收方上线", "pending": "等待通知", "retrying": "正在重试", "unreachable": "暂不可达",
+NOTIFICATIONS = {"waiting": "等待接收方上线", "pending": "正在发送中", "retrying": "正在发送中",
                  "received": "宿主已接收", "blocked": "通知配置异常", "failed": "通知未送达", "none": ""}
 
 def message_status(message: Json) -> str:
@@ -1239,6 +1240,26 @@ class ChatTerminal:
         self.slash.close()
         return await self.dialogs.present(Dialog(title=title, body=body, width=96), control, decision)
 
+    async def search_messages(self, argument: str) -> None:
+        if not self.chat and not self.selected_device and not await self.choose_computer():
+            return
+        own = self.view_key()
+        self.slash.close()
+        hit = await search_dialog(self.dialogs, self.client, str(self.selected_device["id"]), own[2], argument)
+        if not hit or self.view_key() != own:
+            return
+        self.notice = f'正在定位 {hit["chat_id"]} · {hit["id"]}…'
+        if hit["chat_id"] != own[2]:
+            await self.open(hit["chat_id"])
+        target = self.view_key()
+        sequence = int(hit["sequence"])
+        await self.reveal_history_anchor(target, sequence)
+        if self.view_key() == target and target[2] == hit["chat_id"]:
+            if self.messages.get(sequence, {}).get("id") != hit["id"]:
+                raise Error("chat_not_found", "未能加载原消息，请重试")
+            self.transcript.reveal_message(sequence)
+            self.notice = f'已定位 {hit["chat_id"]} · {hit["id"]}。'
+
     async def choose_chat(self) -> None:
         try:
             await self._choose_chat()
@@ -1756,7 +1777,7 @@ class ChatTerminal:
                 self.render(plan_reviews=page['plan_reviews'])
             cursor = page.get('review_next_cursor')
 
-    async def reveal_review_anchor(self, own: tuple[str, int, str], sequence: int) -> None:
+    async def reveal_history_anchor(self, own: tuple[str, int, str], sequence: int) -> None:
         while own == self.view_key() and self.has_older and sequence < self.first_cursor:
             before = self.first_cursor
             if self.history_task:
@@ -1768,7 +1789,7 @@ class ChatTerminal:
                 break
 
     async def focus_bound_approval(self, own: tuple[str, int, str], identifier: str, sequence: int) -> None:
-        await self.reveal_review_anchor(own, sequence)
+        await self.reveal_history_anchor(own, sequence)
         if own == self.view_key() and not self.dialogs.active and not self.review.active:
             self.transcript.reveal_approval(identifier)
             self.open_transcript_review(identifier, 'approval')
@@ -1827,7 +1848,7 @@ class ChatTerminal:
                 self.pending_review_cursor = destination
             if plan and destination and destination[0] == 'plan':
                 item = self.transcript.plan_reviews.get(str(plan['id']), plan)
-                await self.reveal_review_anchor(own, int(item.get('anchor_sequence', 0)))
+                await self.reveal_history_anchor(own, int(item.get('anchor_sequence', 0)))
                 if (own != self.view_key() or self.dialogs.active or self.review.active
                         or (self.pending_plan_review() or {}).get('id') != plan['id']):
                     return
@@ -2490,6 +2511,8 @@ class ChatTerminal:
             self.application.exit()
         elif name == "/quote":
             await self.quote_message(argument)
+        elif name == "/search":
+            await self.search_messages(argument)
         elif name == "/timer":
             await self.timer_command(argument)
         elif name in {"/goal", "/plan"}:

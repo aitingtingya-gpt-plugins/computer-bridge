@@ -846,11 +846,14 @@ class ChatTranscript(UIControl):
         sequence = self.approval_sequences.get(identifier)
         return self.messages[sequence]["approval"] if sequence is not None else None
 
-    def reveal_approval(self, identifier: str) -> None:
+    def reveal_message(self, sequence: int) -> None:
         self._layout(self.width, self.height)
+        self._reveal(self.starts[bisect_left(self.order, sequence)])
+
+    def reveal_approval(self, identifier: str) -> None:
         sequence = self.approval_sequences.get(identifier)
         if sequence is not None:
-            self._reveal(self.starts[bisect_left(self.order, sequence)])
+            self.reveal_message(sequence)
 
     def reveal_plan(self, identifier: str) -> None:
         self._layout(self.width, self.height)

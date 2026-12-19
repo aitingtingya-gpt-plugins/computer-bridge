@@ -206,7 +206,7 @@ export class CommandApprovals {
   async decide(id: string, decision: string, caller?: string,
     notification?: ApprovalNotificationTarget,
     authorize?: (tx: KeyStore, record: Data) => Promise<void>): Promise<{record: Data; result: Data}> {
-    if (!['allowed-once', 'rejected', 'cancelled'].includes(decision)) throw new Error('未知审批决定')
+    const requested = decision
     const record = await this.store.transaction(async tx => {
       const key = 'command-approval:' + id
       const value = await tx.get<Data>(key)
@@ -216,6 +216,9 @@ export class CommandApprovals {
       if(value.chat_id && notification && notification.chat_id!==value.chat_id)throw new Error('审批目标对话不能变更')
       // A late host form must return the decision already made in chat, not replace it.
       if (value.decision) return value
+      decision = requested
+      if(value.tool?.cua_choices)decision='cancelled'
+      if (!['allowed-once', 'rejected', 'cancelled'].includes(decision)) throw new Error('未知审批决定')
       if (decision === 'allowed-once') {
         await this.authorize(tx, value)
         if(value.projection.auto_tool_grant)await this.authorizeAuto?.(tx,value)
@@ -329,11 +332,25 @@ export class CommandApprovals {
   }
 
   async invalidateTools(device:string,revision:number):Promise<void> {
+    await this.invalidate(device,record=>record.revision!==revision,true)
+  }
+
+  async invalidateDesktop(device:string):Promise<void>{
+    await this.invalidate(device,record=>!!record.projection.cua||record.projection.args?.module==='cua',false)
+  }
+
+  async endDesktopQuestions(device:string,ids:string[]):Promise<void> {
+    if(!ids.length)return
+    const ended=new Set(ids)
+    await this.invalidate(device,record=>!!record.tool.cua_choices&&ended.has(record.projection.request_id),false)
+  }
+
+  private async invalidate(device:string,applies:(record:Data)=>boolean,deliver:boolean):Promise<void>{
     const changed=await this.store.transaction(async tx=>{
       const result:Data[]=[]
       for(const [key,record] of await tx.list<Data>({prefix:'command-approval:'})){
-        if(record.device!==device || record.revision===revision || !record.tool || record.state!=='pending')continue
-        const updated={...record,state:'invalidated',decision:'cancelled',delivery_pending:true}
+        if(record.device!==device || !record.tool || record.state!=='pending' || !applies(record))continue
+        const updated={...record,state:'invalidated',decision:'cancelled',delivery_pending:deliver}
         await this.projectCard?.(tx,updated)
         await tx.put(key,updated)
         if(record.channel==='unassigned')await this.indexClaimable(tx,updated)
@@ -342,7 +359,7 @@ export class CommandApprovals {
       return result
     })
     await this.notify(changed)
-    if(changed.length){
+    if(deliver&&changed.length){
       const delivery=this.flush(device)
       if(this.schedule)this.schedule(delivery)
       else void delivery

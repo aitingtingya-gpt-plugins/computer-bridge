@@ -1,4 +1,4 @@
-import {cloudflareQuotaVerdict,cloudflareSyncPolicy} from './billing-window.mjs';
+import {cloudflareQuotaVerdict,cloudflareSyncPolicy,cloudflareDailyEvent} from './billing-window.mjs';
 import {configNodes} from '../../failover/rotation.mjs';
 
 const worker=/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -14,7 +14,7 @@ const isConfig=(v,allowed)=>!!v&&typeof v==='object'&&!Array.isArray(v)&&Object.
  * and at least one quota dimension. Multiple Workers in the same Cloudflare
  * account share one quota pool. No default account, routing, or credentials.
  *
- * Provide readMetrics({accountId, dimensions}) -> {pool, at, used} using
+ * Provide readMetrics({accountId, dimensions, confirmAt?}) -> {pool, at, used} using
  * account-wide counters; pool must be the pinned accountId, at Unix ms, and
  * used keyed by dimension. Invalid or unavailable readings return null to
  * quota-cutover. Example: wrap cloudflareUsage with your account credential
@@ -42,7 +42,8 @@ export function createCloudflareAdapter(config,{readMetrics,transport,makeBusine
   if(typeof readMetrics!=='function'||typeof transport!=='function')
     throw new TypeError('Cloudflare metrics and transport must be injected');
   const {id,accountId,workerName}=config;
-  const dimensions=Object.freeze(config.dimensions.map(d=>Object.freeze({...d})));
+  const metricsDimensions=Object.freeze(config.dimensions.map(d=>Object.freeze({...d})));
+  const dimensions=Object.freeze(metricsDimensions.map(d=>Object.freeze({...d,threshold:d.threshold??.9})));
   configNodes([{id,pool:accountId,dimensions}]);
   const node=Object.freeze({id,accountId,workerName,origin:origin.origin});
   const adapterIdentity={id,pool:accountId};
@@ -55,18 +56,19 @@ export function createCloudflareAdapter(config,{readMetrics,transport,makeBusine
   const methods=list=>Object.freeze({...adapterIdentity,...Object.fromEntries(list.map(operation=>[
     operation,async input=>transport({node,operation,input}),
   ]))});
-  const measure=async claimed=>{
+  const measure=async (claimed,options)=>{
     if(claimed!==undefined&&(claimed?.id!==id||claimed?.pool!==accountId))
       throw new TypeError('Cloudflare metrics node pin mismatch');
     try{
-      const metrics=await readMetrics({accountId,dimensions});
+      const metrics=await readMetrics({...options,accountId,dimensions:metricsDimensions});
       if(metrics?.pool!==accountId||!Number.isSafeInteger(metrics.at)||metrics.at<0||
         !dimensions.every(({key})=>Object.hasOwn(metrics.used??{},key)&&
           Number.isFinite(metrics.used[key])&&metrics.used[key]>=0))return null;
       return {pool:accountId,at:metrics.at,used:Object.fromEntries(dimensions.map(({key})=>[key,metrics.used[key]]))};
     }catch{return null;}
   };
-  return Object.freeze({...adapterIdentity,dimensions,calendar:Object.freeze(cloudflareSyncPolicy(config.schedule)),dailyEvent:now=>cloudflareDailyEvent(now,config.schedule),
+  const calendar=Object.freeze(cloudflareSyncPolicy(config.schedule));
+  return Object.freeze({...adapterIdentity,dimensions,calendar,billingWindow:calendar.billingWindow,dailyEvent:now=>cloudflareDailyEvent(now,config.schedule),
     measure,quotaVerdict:cloudflareQuotaVerdict,...(businessReplica?{businessReplica}:{}),source:methods(['getBounds','readSnapshot','readDelta']),
     replica:methods(['getCursor','replaceSnapshot','applyDelta'])});
 }

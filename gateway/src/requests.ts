@@ -62,9 +62,9 @@ export class RequestRecords {
     });
   }
 
-  async list(device:string,account:string):Promise<Data[]> {
+  async list(device:string,account:string,visible:(projection:Data)=>boolean):Promise<Data[]> {
     const records=await this.store.list<Data>({prefix:'request:'});
-    return Promise.all([...records.values()].filter(r=>r.device===device && (r.projection.account || 'u1')===account && !r.claimed && (r.state!=='completed' || r.completed>Date.now()-86400_000)).sort((a,b)=>b.created-a.created).slice(0,100).map(async r=>({
+    return Promise.all([...records.values()].filter(r=>r.device===device && (r.projection.account || 'u1')===account && visible(r.projection) && !r.claimed && (r.state!=='completed' || r.completed>Date.now()-86400_000)).sort((a,b)=>b.created-a.created).slice(0,100).map(async r=>({
       request_id:await this.refs.assign('x',r.id,'',{device}),method:r.method,state:r.state,
       created_at:new Date(r.created).toISOString(),
     })));

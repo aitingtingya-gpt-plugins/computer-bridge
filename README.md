@@ -1,6 +1,6 @@
-# Computer Bridge 0.2.8-alpha
+# Computer Bridge 0.2.8-beta
 
-[本版更新](docs/release-0.2.8-alpha.md) · [下载预发布版](https://github.com/aitingtingya-gpt-plugins/computer-bridge/releases/tag/v0.2.8-alpha) · [多服务器部署与跨云适配](docs/multi-server.md)
+[本版更新](docs/release-0.2.8-beta.md) · [下载预发布版](https://github.com/aitingtingya-gpt-plugins/computer-bridge/releases/tag/v0.2.8-beta) · [多服务器部署与跨云适配](docs/multi-server.md)
 
 Chat 和 Super Agent 支持[定时消息](docs/chat-modes.md#定时消息)。点击网页附件右侧的闹钟或输入 `/timer`，可在未来发送一次，或设置最短 30 秒的循环。循环可选首次时间和截止时间。
 
@@ -29,9 +29,13 @@ GPT / Dot → MCP + OAuth → 中转服务
 
 ## 安装与升级
 
-**可选桌面操作（CUA）**：在设备卡或本机 `cs /cua` 中检测已有驱动，也可以从[官方仓库](https://github.com/trycua/cua)安装或手动指定目标电脑上的可执行文件。安装与注册是两步；仅被发现不会向模型开放。注册后，模型需要操作桌面时才通过 `computer.module_tools` 查询这台电脑的动作和参数，普通聊天不加载动作目录。「解除注册」保留驱动；Bridge 只卸载自己安装的副本。
+**桌面操作（DSH CUA）** 随电脑端安装，在 macOS 和 Windows x64 上默认开启。安装器优先复用同一用户已有的兼容原生组件。仅在设备已开启完全访问且桌面操作开关打开时可用。无需逐应用确认，已有的应用拒绝记录继续生效。设备卡和终端 `/cua` 可以管理开关、已拒绝的应用和系统权限。旧版电脑仍可管理已安装的 Trycua 驱动。
 
-下载对应 Release 中的 `computer-bridge-<版本号>-install.zip`。里面仅包含服务端、Windows、Mac 的源码安装入口，不含运行数据、密钥、依赖目录或嵌套 ZIP。
+模型按需调用 `computer.module_tools` 查询 `cua`。新版电脑提供 `cua_get_api_reference`、`cua_run_code`、`cua_reset`。程序状态按账号、调用方、工作区会话和已绑定的对话隔离。长操作返回进度时，按返回的 `computer.recover` 参数查询原结果，避免重复点击或提交。
+
+下载 [0.2.8-beta 安装包](https://github.com/aitingtingya-gpt-plugins/computer-bridge/releases/download/v0.2.8-beta/computer-bridge-0.2.8-beta-install.zip)。包内含服务端和电脑端源码、安装脚本及按平台打包的 DSH CUA 原生组件。部署时填写自己的服务地址和凭据。
+
+已安装的用户可先运行 `cs update --beta --check` 查看可用版本，再用 `cs update --beta` 更新电脑组件。建议先更新服务端，再更新空闲电脑。
 
 参见[源码安装说明](源码安装说明.md)、[简易安装说明](简易安装说明.md)。普通电脑操作无需安装 Work Tree。
 
@@ -55,13 +59,15 @@ GPT / Dot → MCP + OAuth → 中转服务
 
 每个账号有永久不变的短 ID，用户名可改且不区分英文大小写。密码至少 6 位，只保存加盐哈希。密码修改、重置、账号停用或删除都会使对应旧登录及 OAuth 访问失效，需要重新登录授权；修改用户名不影响现有连接。
 
-管理员管理全部电脑。一台电脑可以授权给多个普通用户；普通用户配对的新电脑自动获得聊天权限。仅获文件权限的账号不能管理电脑配置或调用模型工具。CUA 的远程安装和注册由管理员管理，也可由该设备上的本机身份操作。
+管理员管理全部电脑。一台电脑可以授权给多个普通用户；普通用户配对的新电脑自动获得聊天权限。仅获文件权限的账号不能管理电脑配置或调用模型工具。管理员和设备本机用户可以管理桌面操作。
 
 普通用户“从我的列表移除”只撤销自身授权。删除账号不会删除设备或影响其他用户，设备始终保留在管理员列表中。GPT／Dot 的 OAuth 只连接到登录账号有权管理的电脑。
 
 `computer.present` 生成一小时有效的文件下载链接。在浏览器打开后，以生成链接的账号或管理员登录下载；其他普通用户不能复用链接，包括同一电脑的共享用户。签发账号失去设备授权、密码变更、停用或删除后，链接失效。电脑需保持在线，文件不复制到服务端。
 
 ## 双向聊天
+
+网页和终端都可用 [`/search`](docs/chat-modes.md#搜索聊天记录)。输入 `/search --device 课件` 可在本设备所有可访问的对话中查找包含“课件”的消息和附件名。结果显示会话标题、编号和高亮片段，点击或按 Enter 定位原消息。
 
 打开服务地址的 `/chat`，选择电脑后新建或打开对话。安装后新开终端输入 `cs` 或 `closesi` 进入 TUI，首次使用本机身份；`/login` 登录后重启终端会恢复账号，`/logout` 可退出账号。网页登录时可勾选「保持登录（30 天）」；`/resume` 按会话名称选择。详见[聊天说明](docs/chat.md)和[终端命令](docs/chat-terminal.md)。
 
@@ -79,7 +85,7 @@ GPT / Dot → MCP + OAuth → 中转服务
 
 ## 从源码构建
 
-需要 Python 3.12+、Node.js 24+、本机 Git。
+需要 Python 3.12+、Node.js `^24.22.3 || >=26.13.1` 和本机 Git。
 
 ```sh
 python3 -m venv .venv
@@ -90,7 +96,7 @@ npm run build --prefix src/computer_bridge/native
 npm run build --prefix gateway
 ```
 
-生成服务端、Windows、Mac 三合一源码安装包：
+构建三合一源码安装包时，构建脚本从 npm 获取清单固定的两个原生发行包，校验后分别放入 Windows 与 macOS 安装目录。直接从 Git 安装电脑端时，`install-runtime` 会在找不到已安装组件和随包资源时获取当前系统的发行包。
 
 ```sh
 .venv/bin/python scripts/package_install.py
@@ -116,7 +122,7 @@ npm run build --prefix gateway
 
 ## 连接与请求恢复
 
-电脑连接完成握手后才承接操作。电脑端每 15 秒进行应用层健康确认，10 秒未收到确认则重连；2 秒延迟探测仍只用于显示。文件传输采用双向分片确认，控制消息无需等待整份文件发送完成。
+电脑连接完成握手后才承接操作。电脑端每 15 秒发送一次应用层心跳。Windows 收到网卡变化通知时，会提前发送心跳。检查期间的连续通知共用同一次检查。收到确认后保持原连接，10 秒未收到确认则重连。2 秒延迟探测只用于显示。文件传输采用双向分片确认，控制消息无需等待整份文件发送完成。
 
 `computer.recover(device_id, request_id, seconds)` 的 1–30 秒是包含网络和重连的总等待期限。省略或传 0 时不等待原业务结束，网络查询最多 5 秒。等待结束返回原请求与恢复参数：`delivery_unconfirmed` 表示未确认送达，`received` 表示此前已登记，`completed_unclaimed` 表示已确认完成但结果尚未取回。只有电脑实际查明没有记录才返回 `not_received`；`unknown` 表示结果待核实。继续查询原请求，不换请求号重做操作。
 

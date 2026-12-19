@@ -1,4 +1,4 @@
-import {configNodes,quotaStatus} from './rotation.mjs';
+import {configNodes,createQuotaReader} from './rotation.mjs';
 
 /**
  * Explicit opt-in quota policy; not used by scheduled replication. Intended
@@ -6,7 +6,7 @@ import {configNodes,quotaStatus} from './rotation.mjs';
  * readActive() is the authority, including the routing/writer generation.
  */
 export function createQuotaCutover({nodes,readActive,measure,canPrepare,perform,now=Date.now,
-  maxAgeMs=60000,reserveWindowMs=300000,enabled=false,quotaVerdict,withControlLease,resume,observe=()=>{}}){
+  maxAgeMs=60000,reserveWindowMs=300000,enabled=false,quotaVerdict,quotaWindow,withControlLease,resume,observe=()=>{}}){
   const order=configNodes(nodes);
   // Share the lease with replication and writer changes.
   if(withControlLease&&[withControlLease,resume,quotaVerdict].some(fn=>typeof fn!=='function'))
@@ -33,32 +33,32 @@ export function createQuotaCutover({nodes,readActive,measure,canPrepare,perform,
     const i=order.findIndex(node=>node.id===active?.id);
     if(i<0||!Number.isSafeInteger(active.generation))throw Error('invalid routing authority');
     const origin=order[i];
-    const cache=new Map();
-    const state=async node=>{
-      if(!node.dimensions.length)return {known:true,accepts:true,due:false};
-      if(!cache.has(node.pool))cache.set(node.pool,Promise.resolve().then(()=>measure(node)).catch(()=>null));
-      const result=await cache.get(node.pool);
-      const sample=result?.pool===node.pool?result:null;
-      round.measurements[node.id]=sample?{pool:node.pool,at:sample.at,used:sample.used}:null;
-      const status=quotaStatus(node.dimensions,sample,now(),{maxAgeMs,reserveWindowMs});
-      if(!quotaVerdict||!status.known)return status;
-      const verdict=quotaVerdict(node,sample,status);
-      return {known:true,due:verdict?.due===true,accepts:verdict?.accepts===true};
-    };
-    const [current,available]=await Promise.all([state(origin),Promise.resolve()
-      .then(()=>origin.availability?.(active.generation)).catch(()=>null)]);
-    round.availability=available===true||available===false?available:null;
-    if(available!==false&&!current.known)return {status:'quota_unknown',node:active.id};
-    if(available!==false&&!current.due)return {status:'unchanged',node:active.id};
+    const quota=createQuotaReader({measure,now,quotaVerdict,quotaWindow,maxAgeMs,reserveWindowMs},round.measurements);
+    const current=await quota.source(origin,active);
+    round.reason=round.measurements[origin.id].reason;
+    if(!current.known)return {status:'quota_unknown',node:active.id};
+    if(!current.due)return {status:'unchanged',node:active.id};
     for(let offset=1;offset<order.length;offset++){
       const target=order[(i+offset)%order.length];
       const record={id:target.id};round.candidates.push(record);
       if(origin.pool&&origin.pool===target.pool){record.reason='shared_quota_pool';continue;}
-      const metric=await state(target);
+      const metric=await quota.read(target);
       if(!metric.accepts){record.reason=metric.known?'insufficient_capacity':'quota_unknown';continue;}
-      if(!await Promise.resolve().then(()=>canPrepare(target,active)).catch(()=>false)){
-        record.reason='target_not_ready';continue;
+      try{
+        if(!await canPrepare(target,active)){record.reason='target_not_ready';continue;}
+      }catch(error){
+        record.reason='target_check_failed';
+        record.error=error?.name??'Error';
+        if(error?.status)record.httpStatus=error.status;
+        if(error?.code)record.code=error.code;
+        continue;
       }
+      // Admission may outlive a sample or cross the billing boundary.
+      if(!quota.valid(origin)){
+        round.reason=round.measurements[origin.id].reason;record.reason='source_quota_expired';
+        return {status:'quota_unknown',node:active.id};
+      }
+      if(!quota.valid(target)){record.reason='quota_unknown';continue;}
       record.reason='selected';
       const decision={from:origin.id,to:target.id,expectedGeneration:active.generation};
       // Caller performs its own durable compare against the authority before fencing.

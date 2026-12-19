@@ -69,6 +69,42 @@ function proxyEnvironmentForChild() {
 // third_party/dsh-tools/packages/subprocess/subprocess/src/types.ts
 var DSH_ENV_PREFIX = "DSH_";
 
+// third_party/dsh-tools/packages/util/error/src/index.ts
+var HarnessError = class extends Error {
+  /** Stable machine-routable failure class (e.g. `RATE_LIMIT`); route on this, never by parsing `message`. */
+  code;
+  constructor(message, code, options) {
+    super(message, options);
+    this.code = code;
+    this.name = new.target.name;
+  }
+};
+
+// third_party/dsh-tools/packages/subprocess/subprocess/src/error.ts
+var SubprocessError = class extends HarnessError {
+  code;
+  /**
+   * @param message - names the process operation and the safe next step.
+   * @param code - the failure class consumers route on.
+   * @param options - standard `cause` chaining; foreign errno and Win32 codes stay there and in `message`.
+   */
+  constructor(message, code, options) {
+    super(message, code, options);
+    this.name = "SubprocessError";
+    this.code = code;
+  }
+};
+var SubprocessExecutableNotFoundError = class extends SubprocessError {
+  /**
+   * @param message - provider-specific lookup diagnostic.
+   * @param options - original provider failure, when available.
+   */
+  constructor(message, options) {
+    super(message, "SUBPROCESS_EXECUTABLE_NOT_FOUND", options);
+    this.name = "SubprocessExecutableNotFoundError";
+  }
+};
+
 // third_party/dsh-tools/packages/subprocess/subprocess/src/index.ts
 var SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i;
 function scrubbedParentEnv() {
@@ -85,16 +121,6 @@ function scrubbedParentEnv() {
 var SubprocessRuntime = class extends Service {
   constructor(ctx2) {
     super(ctx2, "subprocess");
-  }
-};
-var SubprocessExecutableNotFoundError = class extends Error {
-  /**
-   * @param message - provider-specific lookup diagnostic.
-   * @param options - original provider failure, when available.
-   */
-  constructor(message, options) {
-    super(message, options);
-    this.name = "SubprocessExecutableNotFoundError";
   }
 };
 
@@ -388,7 +414,11 @@ function readLinuxTerminalDevice(internals, pid, ttyDevice, tid) {
     return void 0;
   }
 }
-function linuxProcessGroupHasLiveMembers(processGroupId, internals = DEFAULT_INTERNALS) {
+function linuxProcessGroupLiveMember(processGroupId, knownMember, internals = DEFAULT_INTERNALS) {
+  if (knownMember !== void 0) {
+    const known = readLinuxStat(internals, knownMember);
+    if (known?.pgrp === processGroupId && !quiescent(known.state)) return knownMember;
+  }
   let entries;
   try {
     entries = internals.readDir("/proc");
@@ -401,7 +431,7 @@ function linuxProcessGroupHasLiveMembers(processGroupId, internals = DEFAULT_INT
     const stat2 = readLinuxStat(internals, Number(entry));
     if (stat2?.pgrp !== processGroupId) continue;
     matched = true;
-    if (!/^[ZXx]$/.test(stat2.state)) return true;
+    if (!quiescent(stat2.state)) return stat2.pid;
   }
   return matched ? false : void 0;
 }
@@ -648,7 +678,7 @@ process.once("exit", () => {
   if (defaultSpillDir === void 0) return;
   try {
     rmdirSync(defaultSpillDir);
-  } catch {
+  } catch (_spillDirKept) {
   }
 });
 function reportSpillFailureToStderr(error, label) {
@@ -771,7 +801,7 @@ var OutputCollector = class {
     if (file !== void 0) {
       try {
         unlinkSync(file);
-      } catch {
+      } catch (_spillUnlinkFailed) {
       }
     }
   }
@@ -865,7 +895,7 @@ function signalTree(platform, pid, sig, child, taskkill) {
   } catch {
     try {
       child.kill(sig);
-    } catch {
+    } catch (_childAlreadyExited) {
     }
   }
 }
@@ -877,13 +907,15 @@ function validateSubprocessSpec(spec) {
     let reason = "aborted";
     try {
       reason = String(spec.signal.reason ?? reason);
-    } catch {
+    } catch (_reasonNotStringifiable) {
     }
-    throw new Error(`aborted before spawn: ${reason}`);
+    const error = new Error(`aborted before spawn: ${reason}`);
+    error.name = "AbortError";
+    throw error;
   }
   const [program] = spec.argv;
   if (program === void 0 || program.length === 0) {
-    throw new Error("invalid argv: expected a non-empty program name at argv[0]");
+    throw new SubprocessError("invalid argv: expected a non-empty program name at argv[0]", "SUBPROCESS_INVALID_ARGV");
   }
 }
 function directChildResult(child) {
@@ -901,10 +933,11 @@ function directChildResult(child) {
     });
   });
 }
-function fallbackOwner(platform, pid, child, taskkill, linuxGroupHasLiveMembers, direct) {
+function fallbackOwner(platform, pid, child, taskkill, linuxGroupLiveMember, direct) {
   let stopped = false;
   let directSettled = false;
   let observation;
+  let liveMember;
   void direct.then(
     () => {
       directSettled = true;
@@ -918,7 +951,11 @@ function fallbackOwner(platform, pid, child, taskkill, linuxGroupHasLiveMembers,
     if (platform === "win32") return child.exitCode === null && child.signalCode === null;
     try {
       process.kill(-pid, 0);
-      if (directSettled && platform === "linux" && linuxGroupHasLiveMembers(pid) === false) return false;
+      if (directSettled && platform === "linux") {
+        const member = linuxGroupLiveMember(pid, liveMember);
+        if (member === false) return false;
+        if (member !== void 0) liveMember = member;
+      }
       return true;
     } catch (error) {
       const code = error.code;
@@ -1133,7 +1170,7 @@ function spawnSubprocess(spec, internals = {}) {
     pid,
     child,
     internals.taskkill ?? taskkillProcessTree,
-    internals.linuxProcessGroupHasLiveMembers ?? linuxProcessGroupHasLiveMembers,
+    internals.linuxProcessGroupLiveMember ?? linuxProcessGroupLiveMember,
     direct
   );
   return bindManagedProcess(spec, {
@@ -1160,6 +1197,9 @@ var STANDARD_FILE_DESCRIPTORS = [0, 1, 2];
 var F_GETFD = 1;
 var F_SETFD = 2;
 var FD_CLOEXEC = 1;
+var F_GETFL = 3;
+var F_SETFL = 4;
+var O_NONBLOCK = 2048;
 var cachedExecve;
 function systemError(errno, syscall, path) {
   const uvError = -errno;
@@ -1183,13 +1223,20 @@ function loadLinuxExecve() {
   const nativeFcntl = libc.func(
     "int fcntl(int fd, int cmd, int arg)"
   );
-  cachedExecve = (file, argv, env, control) => {
+  cachedExecve = (file, argv, env, control, pipeFds = []) => {
     const descriptors = control === "pipe" ? [...STANDARD_FILE_DESCRIPTORS, SUBPROCESS_CONTROL_FD] : STANDARD_FILE_DESCRIPTORS;
     for (const fd of descriptors) {
       const flags = nativeFcntl(fd, F_GETFD, 0);
       if (flags === -1) throw systemError(koffi.errno(), "fcntl");
       if ((flags & FD_CLOEXEC) === 0) continue;
       if (nativeFcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) === -1) {
+        throw systemError(koffi.errno(), "fcntl");
+      }
+    }
+    for (const fd of pipeFds) {
+      const flags = nativeFcntl(fd, F_GETFL, 0);
+      if (flags === -1) throw systemError(koffi.errno(), "fcntl");
+      if ((flags & O_NONBLOCK) !== 0 && nativeFcntl(fd, F_SETFL, flags & ~O_NONBLOCK) === -1) {
         throw systemError(koffi.errno(), "fcntl");
       }
     }
@@ -1290,23 +1337,26 @@ function deserializeRunnerError(serialized) {
 }
 function cleanupLinuxLaunchFiles(files) {
   try {
-    if (lstatSync(files.directory).isSymbolicLink()) {
-      unlinkSync2(files.directory);
-      return;
-    }
-    for (const path of [
-      files.requestPath,
-      files.startupErrorPath
-    ]) {
-      try {
-        unlinkSync2(path);
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
-      }
-    }
-    rmdirSync2(files.directory);
-  } catch {
+    removeLinuxLaunchFiles(files);
+  } catch (_residueRetained) {
   }
+}
+function removeLinuxLaunchFiles(files) {
+  if (lstatSync(files.directory).isSymbolicLink()) {
+    unlinkSync2(files.directory);
+    return;
+  }
+  for (const path of [
+    files.requestPath,
+    files.startupErrorPath
+  ]) {
+    try {
+      unlinkSync2(path);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  rmdirSync2(files.directory);
 }
 
 // third_party/dsh-tools/packages/subprocess/subprocess-local/src/runner-launch.ts
@@ -1636,9 +1686,11 @@ ${result.stderr}`;
   }
   terminateForHostExit() {
     if (this.stopped) return;
-    try {
-      if (this.direct.running()) this.direct.signal("SIGKILL");
-    } catch {
+    if (this.direct.running()) {
+      try {
+        this.direct.signal("SIGKILL");
+      } catch (_directSignalFailed) {
+      }
     }
     try {
       this.runSync(this.systemctl, [
@@ -1648,7 +1700,7 @@ ${result.stderr}`;
         "--signal=SIGKILL",
         this.unit
       ], { env: managerEnvironment(), stdio: "ignore", timeout: SYSTEMCTL_TIMEOUT_MS });
-    } catch {
+    } catch (_scopeKillFailed) {
     }
   }
   observeRequestConsumption() {
@@ -1684,7 +1736,7 @@ ${result.stderr}`;
         stdio: "ignore",
         timeout: SYSTEMCTL_TIMEOUT_MS
       });
-    } catch {
+    } catch (_scopeStopFailed) {
     }
   }
   parseUnitState(stdout) {
@@ -1844,7 +1896,7 @@ function directOutcome(child, startup) {
 function signalLinuxDirectProcess(pid, send) {
   try {
     if (send()) return true;
-  } catch {
+  } catch (_signalFailed) {
   }
   try {
     process.kill(pid, 0);
@@ -1857,7 +1909,7 @@ function signalChildGroup(child, signal) {
   let groupSignalled = false;
   try {
     groupSignalled = process.kill(-child.pid, signal);
-  } catch {
+  } catch (_groupSignalFailed) {
   }
   if (groupSignalled && signal === "SIGTERM") return true;
   return signalLinuxDirectProcess(child.pid, () => process.kill(child.pid, signal));
@@ -1889,9 +1941,11 @@ function prepareLinuxTerminalScope(spec, targetEnv, literalArgv, internals = {})
 }
 function launchLinuxScope(spec, targetEnv, literalArgv, internals = {}) {
   const invocation = internals.runnerInvocation ?? spawnRunnerInvocation();
+  const stdio = runnerStdio(spec, false);
   const files = createLinuxLaunchFiles({
     cwd: spec.cwd,
     env: targetEnv,
+    pipeFds: stdio.slice(0, 3).flatMap((disposition, fd) => disposition === "pipe" ? [fd] : []),
     ...spec.stdio.control === void 0 ? {} : { control: spec.stdio.control }
   });
   const startup = new LinuxScopeStartup(files, "subprocess");
@@ -1906,7 +1960,7 @@ function launchLinuxScope(spec, targetEnv, literalArgv, internals = {}) {
     ), {
       cwd: process.cwd(),
       env: runnerEnvironment(files.requestPath, invocation),
-      stdio: runnerStdio(spec, false),
+      stdio,
       detached: true
     });
   } catch (error) {
@@ -1993,6 +2047,7 @@ import { devNull } from "node:os";
 var FORMAT_MESSAGE_FROM_SYSTEM = 4096;
 var FORMAT_MESSAGE_IGNORE_INSERTS = 512;
 var JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 8192;
+var JOB_OBJECT_LIMIT_BREAKAWAY_OK = 2048;
 var JobObjectExtendedLimitInformation = 9;
 var JOBOBJECT_EXTENDED_LIMIT_SIZE = 144;
 var JOBOBJECT_EXTENDED_LIMIT_FLAGS_OFFSET = 16;
@@ -2000,13 +2055,19 @@ var STARTUPINFOW_SIZE = 104;
 var PROCESS_INFORMATION_SIZE = 24;
 
 // third_party/dsh-tools/packages/subprocess/win32-process/src/errors.ts
-var Win32Error = class extends Error {
+var WIN32_ERROR = "WIN32_ERROR";
+var Win32Error = class extends HarnessError {
   /** Win32 function whose checked result failed. */
   api;
   /** Exact GetLastError value or direct Win32 API error code. */
   win32Code;
+  /**
+   * @param api - Win32 function whose checked result failed.
+   * @param win32Code - exact GetLastError value or direct API error code.
+   * @param detail - optional subject, such as the path the call targeted.
+   */
   constructor(api, win32Code, detail) {
-    super(`${api} failed (Win32 ${win32Code})${detail === void 0 ? "" : `: ${detail}`}`);
+    super(`${api} failed (Win32 ${win32Code})${detail === void 0 ? "" : `: ${detail}`}`, WIN32_ERROR);
     this.name = "Win32Error";
     this.api = api;
     this.win32Code = win32Code;
@@ -2176,7 +2237,7 @@ function createKillOnCloseJob(api) {
   if (isNullPtr(job)) throwLastError(api, "CreateJobObjectW");
   const information = Buffer.alloc(JOBOBJECT_EXTENDED_LIMIT_SIZE);
   information.writeUInt32LE(
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOBOBJECT_EXTENDED_LIMIT_FLAGS_OFFSET
   );
   if (api.setInformationJobObject(
@@ -2200,6 +2261,14 @@ function closeHandleChecked(api, handle, detail) {
 }
 
 // third_party/dsh-tools/packages/subprocess/subprocess-local/src/windows-job.ts
+function runnerIpcFailure(error) {
+  if (error instanceof SubprocessError) return error;
+  return new SubprocessError(
+    `subprocess-local: Windows runner IPC failed: ${String(error)}`,
+    "SUBPROCESS_RUNNER_IPC_FAILED",
+    { cause: error }
+  );
+}
 function isWindowsStartCancellationError(error) {
   return error.name === "Error" && error.message === "subprocess target start was cancelled" && error.code === void 0 && error.syscall === void 0 && error.path === void 0;
 }
@@ -2257,7 +2326,7 @@ var WindowsJobOwner = class {
   terminateForHostExit() {
     try {
       this.runner.kill("SIGKILL");
-    } catch {
+    } catch (_runnerKillFailed) {
     }
   }
 };
@@ -2302,8 +2371,9 @@ function launchWindowsJob(spec, targetEnv, internals = {}) {
       if (!ipcDisconnected) return;
     }
     const status = signal !== null ? `signal ${signal}` : exitCode === null ? "without an exit status" : `exit code ${String(exitCode)}`;
-    failInfrastructure(new Error(
-      `subprocess-local: Windows Job runner exited with ${status} before proving its managed range empty`
+    failInfrastructure(new SubprocessError(
+      `subprocess-local: Windows Job runner exited with ${status} before proving its managed range empty`,
+      "SUBPROCESS_RUNNER_FAILED"
     ));
   };
   const owner = new WindowsJobOwner(
@@ -2314,7 +2384,7 @@ function launchWindowsJob(spec, targetEnv, internals = {}) {
   );
   child.on("message", (value) => {
     if (directResultType !== void 0) {
-      const error = new Error("subprocess-local: Windows runner emitted more than one direct result");
+      const error = new SubprocessError("subprocess-local: Windows runner emitted more than one direct result", "SUBPROCESS_RUNNER_IPC_FAILED");
       failInfrastructure(error);
       owner.terminateForHostExit();
       return;
@@ -2323,7 +2393,11 @@ function launchWindowsJob(spec, targetEnv, internals = {}) {
     try {
       result = parseWindowsRunnerResult(value);
     } catch (error) {
-      failInfrastructure(error);
+      failInfrastructure(new SubprocessError(
+        `subprocess-local: Windows runner emitted a malformed result: ${String(error)}`,
+        "SUBPROCESS_RUNNER_IPC_FAILED",
+        { cause: error }
+      ));
       owner.terminateForHostExit();
       return;
     }
@@ -2338,14 +2412,16 @@ function launchWindowsJob(spec, targetEnv, internals = {}) {
   child.once("spawn", () => {
     runnerSpawned = true;
     try {
-      if (child.send === void 0) throw new Error("subprocess-local: Windows runner has no IPC channel");
+      if (child.send === void 0) {
+        throw new SubprocessError("subprocess-local: Windows runner has no IPC channel", "SUBPROCESS_RUNNER_IPC_FAILED");
+      }
       child.send({ type: "start", cwd: spec.cwd, env: targetEnv, ...spec.stdio.control === void 0 ? {} : { control: spec.stdio.control } }, (error) => {
         if (error === null) return;
-        failInfrastructure(error);
+        failInfrastructure(runnerIpcFailure(error));
         owner.terminateForHostExit();
       });
     } catch (error) {
-      failInfrastructure(error);
+      failInfrastructure(runnerIpcFailure(error));
       owner.terminateForHostExit();
     }
   });
@@ -2355,7 +2431,11 @@ function launchWindowsJob(spec, targetEnv, internals = {}) {
       rangeExit.resolve();
       return;
     }
-    failInfrastructure(error);
+    failInfrastructure(new SubprocessError(
+      `subprocess-local: Windows Job runner failed after it started: ${String(error)}`,
+      "SUBPROCESS_RUNNER_FAILED",
+      { cause: error }
+    ));
   });
   child.once("exit", (exitCode, signal) => {
     runnerExit = { exitCode, signal };
@@ -2923,6 +3003,17 @@ function prepareShellActivity(spec, env, platform) {
 
 // third_party/dsh-tools/packages/subprocess/subprocess-local/src/index.ts
 var requireNodePty = createLazyRequire("node-pty", import.meta.url);
+function loadNodePty() {
+  try {
+    return requireNodePty();
+  } catch (error) {
+    throw new SubprocessError(
+      `subprocess-local: terminals are unavailable because node-pty cannot be loaded: ${String(error)}`,
+      "SUBPROCESS_PTY_UNAVAILABLE",
+      { cause: error }
+    );
+  }
+}
 var LocalSubprocessRuntime = class extends SubprocessRuntime {
   /** Live handles retained for normal disposal and synchronous host-exit finalization. */
   live = /* @__PURE__ */ new Set();
@@ -3023,14 +3114,13 @@ var LocalSubprocessRuntime = class extends SubprocessRuntime {
     const candidates = absolute ? [command] : this.executableCandidates(command, environment);
     for (const candidate of candidates) {
       signal?.throwIfAborted();
+      let executable = false;
       try {
-        const info = await stat(candidate);
-        if (!info.isFile()) continue;
-        await access(candidate, constants2.X_OK);
-        signal?.throwIfAborted();
-        return candidate;
-      } catch {
+        executable = await isExecutableFile(candidate);
+      } catch (_unusableCandidate) {
       }
+      signal?.throwIfAborted();
+      if (executable) return candidate;
     }
     signal?.throwIfAborted();
     throw new SubprocessExecutableNotFoundError(absolute ? `subprocess-local: command ${JSON.stringify(command)} is not an executable file` : `subprocess-local: command ${JSON.stringify(command)} was not found on PATH`);
@@ -3117,7 +3207,7 @@ var LocalSubprocessRuntime = class extends SubprocessRuntime {
   async spawnTerminal(spec) {
     const file = spec.argv[0];
     if (file === void 0 || file.length === 0) {
-      throw new Error("subprocess-local: terminal argv must contain a program");
+      throw new SubprocessError("subprocess-local: terminal argv must contain a program", "SUBPROCESS_INVALID_ARGV");
     }
     spec.signal?.throwIfAborted();
     const inspector = this.terminalInspector ?? createProcessInspector();
@@ -3135,7 +3225,7 @@ var LocalSubprocessRuntime = class extends SubprocessRuntime {
       // Windows' own console host (the standby pool runs Server 2022 and
       // Windows 10 22H2) renders the persistent-pwsh prompt tail in a form the
       // readiness path cannot match; the console host node-pty ships emits it
-      // verbatim, see [Agent Note](../../../../.agents/notes/implemented/bug-fix/2026-09-28-pty-bundled-console-host.md).
+      // verbatim, see [archived measurements](../../../../.agents/notes/archived/bug-fix/2026-09-28-pty-bundled-console-host.md).
       ...platform === "win32" ? { useConptyDll: true } : {}
     };
     const linuxScope = containmentMode === "linux-scope" ? this.linuxScopeDecision : void 0;
@@ -3147,7 +3237,7 @@ var LocalSubprocessRuntime = class extends SubprocessRuntime {
         options.cwd = scope.cwd;
         options.env = scope.env;
       }
-      terminal = requireNodePty().spawn(
+      terminal = loadNodePty().spawn(
         scope?.command ?? file,
         scope?.args ?? [...launch.argv.slice(1)],
         options
@@ -3191,6 +3281,11 @@ var LocalSubprocessRuntime = class extends SubprocessRuntime {
     return handle;
   }
 };
+async function isExecutableFile(path) {
+  if (!(await stat(path)).isFile()) return false;
+  await access(path, constants2.X_OK);
+  return true;
+}
 function environmentValue(env, name) {
   const exact = env[name];
   if (exact !== void 0 || process.platform !== "win32") return exact;
@@ -3828,7 +3923,7 @@ function assertNever(value, context) {
 }
 
 // third_party/dsh-terminal/packages/typert/protocol/src/remote-error.ts
-var RemoteError = class extends Error {
+var RemoteError = class extends HarnessError {
   /**
    * @param code - stable failure code declared in {@link RemoteErrorDetailsMap}.
    * @param message - human diagnostic carried across the wire.
@@ -3836,7 +3931,7 @@ var RemoteError = class extends Error {
    * @param options - standard Error options (`cause` survives in-process only).
    */
   constructor(code, message, details, options) {
-    super(message, options);
+    super(message, code, options);
     this.code = code;
     this.details = details;
     this.name = "RemoteError";
@@ -3851,6 +3946,86 @@ function remoteErrorOf(value) {
     return value;
   }
   return void 0;
+}
+
+// third_party/dsh-terminal/packages/api/terminal-controller/src/agent.ts
+var AgentTerminalError = class extends Error {
+  /**
+   * @param code - machine-routable refusal reason.
+   * @param message - English description for logs and model-facing errors.
+   */
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+    this.name = "AgentTerminalError";
+  }
+  code;
+};
+
+// third_party/dsh-terminal/packages/api/terminal-controller/src/screen.ts
+function lastContentRow(buffer) {
+  let row = buffer.length - 1;
+  const cursor = buffer.baseY + buffer.cursorY;
+  while (row > cursor && bufferRow(buffer, row).translateToString(true) === "") row--;
+  return row;
+}
+function cursorLineStart(buffer) {
+  let row = buffer.baseY + buffer.cursorY;
+  while (row > 0 && bufferRow(buffer, row).isWrapped) row--;
+  return row;
+}
+function renderLines(buffer, from, to) {
+  const lines = [];
+  let current;
+  for (let row = Math.max(0, from); row < Math.min(to, buffer.length); row++) {
+    const line = bufferRow(buffer, row);
+    if (current !== void 0 && line.isWrapped) {
+      current += line.translateToString(false);
+      continue;
+    }
+    if (current !== void 0) lines.push(current.trimEnd());
+    current = line.translateToString(false);
+  }
+  if (current !== void 0) lines.push(current.trimEnd());
+  return lines;
+}
+function pageLines(lines, request) {
+  const end = Math.max(0, lines.length - request.offset);
+  const begin = Math.max(0, end - request.count);
+  const selected = lines.slice(begin, end);
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  let first = selected.length;
+  while (first > 0) {
+    const next = encoder.encode(selected[first - 1]).byteLength + (first === selected.length ? 0 : 1);
+    if (bytes + next > request.maxBytes) break;
+    bytes += next;
+    first--;
+  }
+  const kept = selected.slice(first);
+  let truncated = first > 0;
+  if (kept.length === 0 && selected.length > 0) {
+    kept.push(tailWithin(selected.at(-1), request.maxBytes));
+    truncated = true;
+  }
+  return { text: kept.join("\n"), totalLines: lines.length, lineBegin: request.offset, lineEnd: request.offset + kept.length, truncated };
+}
+function bufferRow(buffer, row) {
+  const line = buffer.getLine(row);
+  if (line === void 0) throw new Error(`Terminal buffer row ${row} is missing`);
+  return line;
+}
+function tailWithin(text, maxBytes) {
+  const graphemes = Array.from(new Intl.Segmenter(void 0, { granularity: "grapheme" }).segment(text), (part) => part.segment);
+  let bytes = 0;
+  let start = graphemes.length;
+  while (start > 0) {
+    const size = new TextEncoder().encode(graphemes[start - 1]).byteLength;
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    start--;
+  }
+  return graphemes.slice(start).join("");
 }
 
 // third_party/dsh-terminal/packages/util/deque/src/index.ts
@@ -4169,11 +4344,13 @@ var BrowserTerminal = class {
    * @param info - initial metadata.
    * @param scrollback - maximum retained scrollback rows.
    * @param maxBufferedBytes - per-follower queue cap.
+   * @param release - removes files the launch created once the process has ended; it must not throw.
    */
-  constructor(handle, info, scrollback, maxBufferedBytes) {
+  constructor(handle, info, scrollback, maxBufferedBytes, release = () => Promise.resolve()) {
     this.handle = handle;
     this.info = info;
     this.maxBufferedBytes = maxBufferedBytes;
+    this.release = release;
     const { Terminal } = requireHeadless();
     const { SerializeAddon } = requireSerialize();
     this.screen = new Terminal({ cols: info.cols, rows: info.rows, scrollback, allowProposedApi: true });
@@ -4184,6 +4361,7 @@ var BrowserTerminal = class {
   handle;
   info;
   maxBufferedBytes;
+  release;
   screen;
   serializer;
   followers = /* @__PURE__ */ new Set();
@@ -4193,8 +4371,12 @@ var BrowserTerminal = class {
   /** Provider completion precedes output drainage and the published exit state. */
   exited = false;
   closing;
+  screenDisposed = false;
   retention;
   controller;
+  changes = 0;
+  waiters = /* @__PURE__ */ new Set();
+  stateListener;
   /**
    * Start monitoring after this allocation is committed to its Session owner.
    * @param policy - validated Host timing policy.
@@ -4269,6 +4451,10 @@ var BrowserTerminal = class {
           switch (command.type) {
             case "write":
               if (Buffer.byteLength(command.data, "utf8") > limits2.maxInputBytes) throw new Error("Terminal input exceeds the configured limit");
+              if (command.typed === true && this.info.control === "agent") {
+                this.info = { ...this.info, control: "user" };
+                this.broadcastState();
+              }
               this.retention?.invalidate();
               await this.handle.write(command.data);
               break;
@@ -4300,6 +4486,177 @@ var BrowserTerminal = class {
   }
   broadcastState() {
     for (const follower of this.followers) follower.push({ type: "state", info: this.info, writable: this.writable(follower) });
+    this.advance();
+    this.stateListener?.();
+  }
+  /**
+   * Set the one listener that reports published state changes to the owner's roster; a later call replaces it.
+   * @param listener - called after each state publication; it must not throw.
+   */
+  setStateListener(listener) {
+    this.stateListener = listener;
+  }
+  /**
+   * Observe shell lifecycle without interpreting output.
+   * @returns idle, busy, or unknown for unsupported shells and incomplete observations.
+   */
+  async inspectActivity() {
+    return (await this.handle.inspectActivity()).state;
+  }
+  /** Top-level terminal process id reported by the provider. */
+  get pid() {
+    return this.handle.pid;
+  }
+  /** Advances after each applied output chunk and each published state change. */
+  get revision() {
+    return this.changes;
+  }
+  /**
+   * Wait until output or state changes after a known revision.
+   * @param after - revision the caller has observed.
+   * @param signal - wait cancellation.
+   * @returns the current revision, which exceeds `after`.
+   */
+  async changed(after, signal) {
+    while (this.changes <= after) {
+      signal.throwIfAborted();
+      await new Promise((resolve2) => {
+        const wake = () => {
+          signal.removeEventListener("abort", wake);
+          this.waiters.delete(wake);
+          resolve2();
+        };
+        this.waiters.add(wake);
+        signal.addEventListener("abort", wake, { once: true });
+      });
+    }
+    return this.changes;
+  }
+  advance() {
+    this.changes++;
+    const waiters = [...this.waiters];
+    this.waiters.clear();
+    for (const wake of waiters) wake();
+  }
+  /**
+   * Write agent input in order with browser input and output.
+   * @param data - text delivered without implicit newline conversion.
+   * @returns after the provider accepts the input.
+   * @throws AgentTerminalError when the user controls the terminal or it is not running.
+   */
+  agentWrite(data) {
+    return this.enqueue(async () => {
+      this.requireAgentControl();
+      this.retention?.invalidate();
+      await this.handle.write(data);
+    });
+  }
+  /**
+   * Deliver a signal to the foreground process group on the agent's behalf.
+   * @param signal - permitted terminal signal.
+   * @returns the process group that received it.
+   * @throws AgentTerminalError when the user controls the terminal or it is not running.
+   */
+  agentSignal(signal) {
+    return this.enqueue(async () => {
+      this.requireAgentControl();
+      this.retention?.invalidate();
+      return this.handle.signalForeground(signal);
+    });
+  }
+  /**
+   * Inspect the foreground process group without changing input control.
+   * @returns the group and its input-wait fact, or undefined when the provider cannot resolve one.
+   */
+  inspectForeground() {
+    return this.handle.inspectForeground();
+  }
+  /**
+   * Return input control of an Agent terminal to its Agent at the person's request, in order with browser input.
+   * @param confirmed - the person accepted that a program other than the shell may receive the Agent's input.
+   * @returns `returned` once the Agent controls input, including when it already did; `needs-confirmation` when
+   *   the shell does not own the foreground, or the foreground cannot be observed, and `confirmed` is false;
+   *   `unavailable` for a terminal the person opened, one its Agent released, or one that is not running.
+   */
+  handBack(confirmed) {
+    return this.enqueue(async () => {
+      if (this.exited || this.closing !== void 0 || this.info.state !== "running") return "unavailable";
+      if (this.info.origin !== "agent" || this.info.agentReleased === true) return "unavailable";
+      if (this.info.control === "agent") return "returned";
+      if (!confirmed && !await this.shellOwnsForeground()) return "needs-confirmation";
+      this.info = { ...this.info, control: "agent" };
+      this.broadcastState();
+      return "returned";
+    });
+  }
+  async shellOwnsForeground() {
+    try {
+      return (await this.handle.inspectForeground())?.processGroupId === this.handle.pid;
+    } catch (_inspectionFailed) {
+      return false;
+    }
+  }
+  /**
+   * Give the terminal up to the person on the Agent's behalf, without ending its process: input control passes to
+   * the person if the Agent still held it, and the terminal can no longer be handed back.
+   */
+  agentRelease() {
+    if (this.info.agentReleased === true) return;
+    this.info = { ...this.info, control: "user", agentReleased: true };
+    this.broadcastState();
+  }
+  /**
+   * Wait until output received before the call, and input queued before it, are applied.
+   * @returns after the queued work settles, whether or not it failed.
+   */
+  async drain() {
+    await this.enqueue(() => void 0);
+  }
+  /**
+   * Render a newest-relative page of the screen as applied so far; {@link drain} first to include received output.
+   * @param request - page position and byte bound.
+   * @returns rendered text; alternate-screen applications return their current screen.
+   * @throws AgentTerminalError after the screen is released.
+   */
+  readScreen(request) {
+    this.requireScreen();
+    const buffer = this.screen.buffer.active;
+    return pageLines(renderLines(buffer, 0, lastContentRow(buffer) + 1), request);
+  }
+  /**
+   * Mark the start of the cursor's logical line on the screen as applied so far; {@link drain} first to place it after received output.
+   * @returns a mark whose lines begin with that logical line; a change of active buffer renders the whole new buffer.
+   * @throws AgentTerminalError after the screen is released.
+   */
+  markScreen() {
+    this.requireScreen();
+    const buffer = this.screen.buffer.active;
+    const marked = buffer.type;
+    const marker = this.screen.registerMarker(cursorLineStart(buffer) - buffer.baseY - buffer.cursorY);
+    return {
+      lines: () => {
+        this.requireScreen();
+        const active2 = this.screen.buffer.active;
+        const end = lastContentRow(active2) + 1;
+        if (active2.type !== marked || marker === void 0) return { lines: renderLines(active2, 0, end), truncated: false };
+        if (marker.isDisposed) return { lines: renderLines(active2, 0, end), truncated: true };
+        return { lines: renderLines(active2, marker.line, end), truncated: false };
+      },
+      dispose: () => {
+        marker?.dispose();
+      }
+    };
+  }
+  requireAgentControl() {
+    if (this.exited || this.closing !== void 0 || this.info.state !== "running") throw new AgentTerminalError("not-running", "The terminal is not running");
+    if (this.info.control !== "agent") throw new AgentTerminalError("user-control", "The user has taken over this terminal");
+  }
+  /** Whether closing released the screen; reads and marks then fail. */
+  get screenReleased() {
+    return this.screenDisposed;
+  }
+  requireScreen() {
+    if (this.screenDisposed) throw new AgentTerminalError("unavailable", "The terminal was closed");
   }
   /**
    * Publish a display name to every attached view.
@@ -4328,8 +4685,10 @@ var BrowserTerminal = class {
     this.closing = (async () => {
       await this.handle.terminate();
       await this.drained;
+      await this.release();
       for (const follower of this.followers) follower.finish();
       this.followers.clear();
+      this.screenDisposed = true;
       this.screen.dispose();
     })().catch((error) => {
       this.closing = void 0;
@@ -4377,6 +4736,7 @@ var BrowserTerminal = class {
         this.screen.write(data, resolve2);
       });
       this.broadcast({ type: "output", sequence: ++this.sequence, data });
+      this.advance();
     });
   }
 };
@@ -4507,7 +4867,7 @@ async function execute(c) {
       if (!isAbsolute4(c.cwd)) throw Error("\u7EC8\u7AEF\u5DE5\u4F5C\u76EE\u5F55\u5FC5\u987B\u662F\u7EDD\u5BF9\u8DEF\u5F84");
       const shell = c.argv ? { path: c.argv[0], name: c.argv[0], args: c.argv.slice(1) } : await resolveShell(ctx.subprocess, void 0);
       const handle = await ctx.subprocess.spawnTerminal({ argv: [shell.path, ...shell.args], cwd: c.cwd, rows: c.rows, cols: c.cols, terminalType: "xterm-256color", shellActivity: !c.argv, graceMs: 1e3 });
-      const terminal = new BrowserTerminal(handle, { id, title: shell.name, shell, cwd: c.cwd, cols: c.cols, rows: c.rows, state: "running", exitCode: null }, 500, 1024 * 1024);
+      const terminal = new BrowserTerminal(handle, { id, title: shell.name, origin: "user", control: "user", shell, cwd: c.cwd, cols: c.cols, rows: c.rows, state: "running", exitCode: null }, 500, 1024 * 1024);
       const expiry = () => {
         const current = sessions.get(id);
         if (!current) return;

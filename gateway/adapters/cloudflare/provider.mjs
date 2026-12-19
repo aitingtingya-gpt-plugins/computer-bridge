@@ -44,7 +44,7 @@ export function openNode(config,{directory,publicOrigin}){
       return state;
     },
     async availability(generation){try{return (await peer(generation).status()).phase==='active';}catch(e){return e.status===503||e.cause?.code==='ECONNREFUSED'?false:'unknown';}},
-    measure:()=>policy.measure(config),verdict:(sample,status)=>policy.quotaVerdict({dimensions:policy.dimensions(config)},sample,status),
-    quote:request=>policy.quote(request)
+    measure:(_node,options)=>policy.measure(config,options),verdict:(sample,status)=>policy.quotaVerdict({dimensions:policy.dimensions(config)},sample,status),
+    quote:request=>policy.quote(request),quoteResult:request=>policy.quoteResult(request)
   };
 }

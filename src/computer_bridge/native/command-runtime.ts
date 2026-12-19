@@ -195,6 +195,9 @@ try {
   send({event: 'failed', error: errorValue(error)})
   process.exitCode = 1
 } finally {
+  input.off('close', stop)
+  process.off('SIGTERM', stop)
+  process.off('SIGINT', stop)
   input.close()
   process.stdin.destroy()
 }

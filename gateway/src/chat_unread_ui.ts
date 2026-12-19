@@ -13,7 +13,7 @@ export const chatUnreadStyles = `
 `;
 
 export const chatUnreadScript = String.raw`
-  const badges=new Map(), unreadShell=window.top.bridgeWorkbench;
+  const unreadShell=window.top.bridgeWorkbench;
   let stopListWatching=null;
   let visibleTail=0,tailGeneration=-1,readFrame=0,readSending=false,readRetry=null;
   const inactive=()=>document.hidden||window.bridgeWorkbenchActive===false||stopped||authExpired;
@@ -25,19 +25,21 @@ export const chatUnreadScript = String.raw`
     deviceSelect.setAttribute('aria-label',label?'选择电脑，'+label:'选择电脑');
     for(const item of initial.devices)renderDeviceUnread(item.id,unreadShell.unreadForDevice(item.id));
   }
-  function applyCounts(row){
-    const id=row.chat_id??row.id;if(!Number.isSafeInteger(row.ai_seq)||!Number.isSafeInteger(row.read_ai_seq))return;
-    const old=badges.get(id);
-    const ai=Math.max(old?.ai??0,row.ai_seq),read=Math.max(old?.read??0,row.read_ai_seq);
-    badges.set(id,{ai,read});
-    const badge=list.querySelector('[data-chat-id="'+id+'"] .chat-unread');if(!badge)return;
-    const n=Math.max(0,ai-read);badge.hidden=!n;
+  function renderUnread(row){
+    if(!row)return;
+    const item=list.querySelector('[data-chat-id="'+row.chat_id+'"]');
+    if(row.removed){item?.remove();return;}
+    const badge=item?.querySelector('.chat-unread');if(!badge)return;
+    const n=Math.max(0,row.ai_seq-row.read_ai_seq);badge.hidden=!n;
     setText(badge,n>99?'99+':String(n));
     badge.setAttribute('aria-label',n+' 条未读');badge.title=n+' 条未读';
   }
-  function removeUnread(id){
-    list.querySelector('[data-chat-id="'+id+'"]')?.remove();
-    badges.delete(id);
+  function applyCounts(row,revision){
+    const id=row.chat_id??row.id;
+    if(!Number.isSafeInteger(row.ai_seq)||!Number.isSafeInteger(row.read_ai_seq))return;
+    unreadShell.updateUnread({chat_id:id,device_id:row.device_id,ai_seq:row.ai_seq,read_ai_seq:row.read_ai_seq},revision);
+    // A list refresh may have replaced a DOM element without changing its count.
+    renderUnread(unreadShell.unreadRow(id));
   }
   function closeListUnread(){
     clearTimeout(readRetry);readRetry=null;
@@ -47,13 +49,9 @@ export const chatUnreadScript = String.raw`
     if(inactive()||stopListWatching)return;
     stopListWatching=unreadShell.watchUnread((row,snapshot,reset)=>{
       if(reset){
-        badges.clear();
         for(const badge of list.querySelectorAll('.chat-unread'))badge.hidden=true;
       }
-      for(const value of snapshot||[row]){
-        if(value.removed)removeUnread(value.chat_id);
-        else applyCounts(value);
-      }
+      for(const value of snapshot||[row])renderUnread(value);
       showOtherUnread();queueRead();
     });
     showOtherUnread();
@@ -65,15 +63,16 @@ export const chatUnreadScript = String.raw`
       &&claimPicker.hidden&&$('chat-slash-menu').hidden;
   }
   function queueRead(){
-    if(readFrame||readSending||readRetry!==null||!canRead()||visibleTail<=(badges.get(chat.id)?.read??0))return;
+    if(readFrame||readSending||readRetry!==null||!canRead()||visibleTail<=(unreadShell.unreadRow(chat.id)?.read_ai_seq??0))return;
     // Allow an actual foreground paint between applying a sync batch and acknowledging it.
     readFrame=requestAnimationFrame(()=>{readFrame=requestAnimationFrame(()=>{readFrame=0;void markRenderedRead();});});
   }
   async function markRenderedRead(){
     if(readSending||!canRead())return;
-    const id=chat.id,through=visibleTail;if(through<=(badges.get(id)?.read??0))return;
+    const id=chat.id,through=visibleTail,device_id=chat.device_id,revision=unreadShell.unreadRevision();
+    if(through<=(unreadShell.unreadRow(id)?.read_ai_seq??0))return;
     readSending=true;
-    try{applyCounts(await api('read',{chat_id:id,through_ai_seq:through}));}
+    try{applyCounts({...await api('read',{chat_id:id,through_ai_seq:through}),device_id},revision);}
     catch{if(!inactive())readRetry=setTimeout(()=>{readRetry=null;queueRead();},2000);}
     finally{readSending=false;queueRead();}
   }
@@ -81,7 +80,28 @@ export const chatUnreadScript = String.raw`
     if(value.more||!Number.isSafeInteger(value.through_ai_seq))return;
     visibleTail=value.through_ai_seq;tailGeneration=generation;queueRead();
   }
-  window.addEventListener('focus',queueRead);
+  let checkingUnread=false;
+  async function reconcileUnread(){
+    if(inactive()||checkingUnread)return;
+    const revision=unreadShell.unreadRevision(),ids=new Set(unreadShell.unreadIds());
+    if(chat)ids.add(chat.id);
+    checkingUnread=true;
+    try{
+      const pending=[...ids];
+      while(pending.length&&!inactive()&&revision===unreadShell.unreadRevision()){
+        const part=pending.splice(0,100);
+        const {chats}=await api('unread',{chat_ids:part});
+        if(revision!==unreadShell.unreadRevision())return;
+        const known=new Set(chats.map(row=>row.chat_id));
+        for(const row of chats)applyCounts({...row,device_id:unreadShell.unreadRow(row.chat_id)?.device_id},revision);
+        for(const id of part)if(!known.has(id))unreadShell.updateUnread({chat_id:id,removed:true},revision);
+      }
+    }catch{/* A reconnect supplies an authorized snapshot. */}
+    finally{checkingUnread=false;}
+  }
+  window.addEventListener('focus',()=>{queueRead();void reconcileUnread();});
+  window.addEventListener('online',reconcileUnread);
+  window.addEventListener('workbench:activate',reconcileUnread);
   messages.addEventListener('scroll',queueRead,{passive:true});
   document.addEventListener('close',queueRead,true);
   const coverageObserver=new MutationObserver(queueRead);

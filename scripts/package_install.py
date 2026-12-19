@@ -1,4 +1,4 @@
-"""One source-only ZIP: ordinary/optional Cloudflare server, Windows client, macOS client."""
+"""One source ZIP with pinned, platform-specific DSH CUA resources: ordinary/optional Cloudflare server, Windows client, macOS client."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import zipfile
 import runpy
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +17,7 @@ OUT = ROOT / f"dist/computer-bridge-{VERSION}-install.zip"
 
 
 def main() -> None:
+    subprocess.run([sys.executable, "-m", "computer_bridge.cua_components"], cwd=ROOT / "src", check=True)
     subprocess.run(["node", "build-transfer-client.mjs"], cwd=ROOT / "gateway", check=True)
     if not (ROOT / "gateway/public/preview/v1/viewer.js").exists():
         subprocess.run(["node","build-preview.mjs"],cwd=ROOT / "gateway",check=True)
@@ -40,6 +42,10 @@ def main() -> None:
             client / "src",
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules"),
         )
+        resources = client / "src/computer_bridge/native/cua-resources"
+        for archive in resources.glob("*.zip"):
+            if archive.name.startswith("win-") != (system == "windows"):
+                archive.unlink()
         for name in ("pyproject.toml", "constraints.txt", "LICENSE", "THIRD_PARTY_NOTICES.md"):
             shutil.copyfile(ROOT / name, client / name)
         shutil.copyfile(ROOT / "installers/source/install.py", client / "install.py")
@@ -118,9 +124,10 @@ def main() -> None:
                 archive.write(path, path.relative_to(STAGE))
     with zipfile.ZipFile(OUT) as archive:
         assert archive.testzip() is None
-        assert not any(
-            name.lower().endswith((".zip", ".whl", ".exe", ".dll", ".pyc")) for name in archive.namelist()
-        )
+        expected = {f"{folder.name}/{system}/src/computer_bridge/native/cua-resources/{key}.zip"
+                    for system, key in (("macos", "darwin-arm64"), ("macos", "darwin-x64"), ("windows", "win-x64"))}
+        assert {name for name in archive.namelist()
+                if name.lower().endswith((".zip", ".whl", ".exe", ".dll", ".pyc"))} == expected
         assert not any(name.endswith(("/.env", "/.dev.vars")) for name in archive.namelist())
     print(
         json.dumps(
@@ -128,7 +135,7 @@ def main() -> None:
                 "package": str(OUT),
                 "bytes": OUT.stat().st_size,
                 "sections": ["server", "windows", "macos"],
-                "nested_archives": False,
+                "native_resources": sorted(expected),
             },
             indent=2,
         )

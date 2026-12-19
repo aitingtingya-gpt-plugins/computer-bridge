@@ -2,6 +2,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {resolve} from 'node:path';
 import {closeSync,openSync} from 'node:fs';
 import {createHash} from 'node:crypto';
+import {deniedBudget} from './transfer-budget.mjs';
 
 /** Independent Node coordinator store. The writer lock is separate from the
  * data DB so verified progress is still durable/visible during a long copy. */
@@ -67,23 +68,29 @@ export function openNodeCutoverStore(filename){
     ]));
     for(const [key,value] of Object.entries(cost)){
       if(!Object.hasOwn(left,key)||!Number.isFinite(left[key])||!Number.isFinite(value)||value<0||left[key]<value)
-        return false;
+        return deniedBudget(request,key,left[key],value);
       left[key]-=value;
     }
     state.prepare('INSERT OR REPLACE INTO quota_reservation VALUES(?,?)').run(scope,JSON.stringify(left));
     if(operationId)state.prepare('INSERT INTO quota_operation VALUES(?,?,?)').run(scope,operationId,operation);
     return true;
   }
-  function reserveBatch(entries){
+  function reserveBatchResult(entries,{checkOnly=false}={}){
     if(!entered)throw Error('quota reservation requires coordinator lock');
     state.exec('BEGIN IMMEDIATE');
     try{
-      for(const entry of entries)if(!debit(entry)){state.exec('ROLLBACK');return false;}
-      state.exec('COMMIT');return true;
+      for(const entry of entries){
+        const result=debit(entry);
+        if(result!==true){state.exec('ROLLBACK');return result;}
+      }
+      state.exec(checkOnly?'ROLLBACK':'COMMIT');return {status:checkOnly?'available':'granted'};
     }catch(error){state.exec('ROLLBACK');throw error;}
   }
+  const reserveBatch=entries=>reserveBatchResult(entries).status==='granted';
   const reserve=(scope,budget,cost,request)=>reserveBatch([{scope,budget,cost,request}]);
   reserve.batch=reserveBatch;
+  reserve.batchResult=reserveBatchResult;
+  reserve.preview=entries=>reserveBatchResult(entries,{checkOnly:true});
   /** Explicit reconciliation of a proved overestimate, not a ledger reset.
    * Caller supplies an externally verified operation receipt and conservative
    * consumed upper bound. Unknown attempts must remain outside estimate. The
@@ -117,7 +124,7 @@ export function openNodeCutoverStore(filename){
       state.exec('COMMIT');return receipt;
     }catch(error){state.exec('ROLLBACK');throw error;}
   }
-  return {read,write,seals,progress,reserve,reserveBatch,reconcile,runExclusive,close(){
+  return {read,write,seals,progress,reserve,reserveBatch,reserveBatchResult,reconcile,runExclusive,close(){
     if(entered)throw Error('cannot close running coordinator');closed=true;archives.close();lock.close();state.close();
   }};
 }

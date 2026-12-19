@@ -4,11 +4,13 @@ import {armKey} from './front-handoff-gate.mjs';
 import {openCutoverArchive} from './cutover-archive.mjs';
 import {createCutoverCoordinator} from '../../failover/cutover-coordinator.mjs';
 import {declineDailyOffer} from '../../failover/fixed-daily-sync.mjs';
+import {followWriter} from '../../failover/daily-transfer.mjs';
 import {createLiveQuotaCutover} from '../../failover/quota-cutover.mjs';
 import {createPagedCutoverAdapter,isCutoverSlice} from '../../failover/paged-cutover.mjs';
 const recordKey='controller:migration', intentKey='controller:intent', routeKey='controller:route', lastKey='controller:last';
 const same=(r,id,generation,migrationId)=>r?.targetId===id&&r.generation===generation&&r.migrationId===migrationId;
 const busy=j=>j&&['queued','syncing','retrying'].includes(j.status);
+const background=j=>busy(j)&&j.kind==='daily'&&!!j.writer;
 export function createCloudCutover({storage:s,deps:d}){
   const cfg=d.controller;
   const ids=new Set(d.nodes.map(n=>n.id));
@@ -51,7 +53,8 @@ export function createCloudCutover({storage:s,deps:d}){
         if(state.targetId!==to||state.batchId!==batchId)throw Error('recorded switch differs');
         if(state.stage==='complete')return {id,to,complete:true};
       }
-      if(busy(job)&&(!batchId||job.id!==batchId||job.offer?.migrationId!==id||
+      const automatic=background(job)&&!batchId&&job.writer.id===from&&job.writer.generation===expectedGeneration;
+      if(busy(job)&&!automatic&&(!batchId||job.id!==batchId||job.offer?.migrationId!==id||
         job.offer?.targetId!==to||job.head!==batchHead))throw Error('replication batch owns the controller');
       if(!busy(job)&&batchId)throw Error('batch offer is no longer active');
       if(state?.retiredMigrationIds?.includes(id))throw Error('retired migration');
@@ -105,6 +108,11 @@ export function createCloudCutover({storage:s,deps:d}){
           throw Error('completion receipt differs');
         await tx.put(routeKey,{targetId:live.targetId,generation:live.generation,migrationId:live.migrationId,phase:'active'});
         const ack={...intent,acknowledgedAt:Date.now(),generation:live.generation};
+        const job=await tx.get('job');
+        if(background(job)&&!intent.batchId){
+          followWriter(job,{id:intent.to,generation:live.generation,migrationId:intent.id},ack.acknowledgedAt);
+          await tx.put('job',job);
+        }
         await tx.put('controller:done:'+intent.id,ack);await tx.put('controller:last-complete',ack);
         await tx.put('controller:gc:'+intent.id,{id:intent.id});await tx.delete(intentKey);
       });
@@ -143,7 +151,7 @@ export function createCloudCutover({storage:s,deps:d}){
     const cleaning=await release();
     let intent=await s.get(intentKey);
     if(intent)return advanceIntent(intent);
-    if(busy(job)){
+    if(busy(job)&&!background(job)){
       if(job.kind==='daily'&&job.offer){
         const o=job.offer;
         if((await s.get('controller:done:'+o.migrationId))?.to===o.targetId)return {busy:false,status:'awaiting_batch_readback'};
@@ -172,20 +180,37 @@ export function createCloudCutover({storage:s,deps:d}){
       return {busy:false,status:'syncing'};
     }
     const next=await s.get('controller:next-inspect');
+    // Alarm slices can be 100 ms apart. Inspect a live writer once per
+    // ordinary inspection interval, independently of pending backfill.
+    if(background(job)&&next>Date.now())return {busy:false,status:'backfill',delay:next-Date.now()};
     if(cleaning&&next>Date.now())return {busy:true,delay:200,status:'reclaiming_completed_archive'};
     const p=await route(),nodes=d.nodes.map(n=>({id:n.id,pool:n.accountId,dimensions:d.policy.dimensions(n),
-      availability:async g=>{try{const v=await d.nodeIdentity(n.id,g);return same(v,n.id,g,p.migrationId)&&v.phase==='active';}catch{return false;}}}));
+      billingWindow:d.policy.calendar?.billingWindow}));
     const select=async x=>{await decide(x);};
     const audit=async row=>{
       if(row.finishedAt){
-        row={...row,capacity:Object.fromEntries((await Promise.all(d.nodes.map(n=>d.capacityEvidence(n.id)))).map(x=>[x.id,x])),
+        // Auditing must not poll the standbys or fetch a new source reading.
+        const capacity=Object.fromEntries(Object.entries(row.measurements).map(([id,m])=>
+          [id,d.capacityReport(id,m.at===null?null:m)]));
+        row={...row,capacity,
           watchdog:await s.get('controller:last-watchdog')??null};
         await s.put('controller:check:'+row.startedAt,row);
       }
       await s.put(lastKey,row);
     };
-    const quota=createLiveQuotaCutover({nodes,enabled:true,readActive:async()=>({id:p.targetId,generation:p.generation}),
-      withControlLease:f=>f(),measure:n=>d.policy.measure(n),quotaVerdict:d.policy.quotaVerdict,
+    const quotaWindow={
+      publicIdentity:()=>d.publicIdentity(),
+      update:(key,change)=>s.transaction(async tx=>{
+        const current=await tx.get(routeKey);
+        if(!same(current,p.targetId,p.generation,p.migrationId)||current.phase!=='active'||await tx.get(intentKey))return {};
+        const result=change(await tx.get(key));
+        if(result.save)await tx.put(key,result.save);
+        return result;
+      }),
+    };
+    const quota=createLiveQuotaCutover({nodes,enabled:true,quotaWindow,
+      readActive:async()=>({id:p.targetId,generation:p.generation,migrationId:p.migrationId}),
+      withControlLease:f=>f(),measure:(n,options)=>d.policy.measure(n,options),quotaVerdict:d.policy.quotaVerdict,
       canPrepare:async(n,active)=>(await d.controlPeer(n.id,active.generation+1).request('status',{method:'GET'})).phase==='standby',
       perform:select,resume:select,observe:audit});
     await quota.inspect();await s.put('controller:next-inspect',Date.now()+inspectMs);

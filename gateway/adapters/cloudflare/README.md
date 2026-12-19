@@ -1,6 +1,6 @@
 # Cloudflare 多节点适配器
 
-单站部署见[源码安装说明](https://github.com/aitingtingya-gpt-plugins/computer-bridge/blob/v0.2.8-alpha/源码安装说明.md)。本目录提供按节点接入的 Worker 和 Pages 适配器，以及固定入口和云端调度器。以下路径从仓库的 `gateway` 或源码安装包的 `server` 目录起算。先执行 `npm ci` 和 `npm run build`。
+单站部署见[源码安装说明](https://github.com/aitingtingya-gpt-plugins/computer-bridge/blob/v0.2.8-beta/源码安装说明.md)。本目录提供按节点接入的 Worker 和 Pages 适配器，以及固定入口和云端调度器。以下路径从仓库的 `gateway` 或源码安装包的 `server` 目录起算。先执行 `npm ci` 和 `npm run build`。
 
 ## 加入通用控制器
 
@@ -37,3 +37,9 @@ node adapters/cloudflare/deploy-daily-scheduler.mjs private/cluster.json status
 ```
 
 固定入口部署与域名绑定是独立步骤。已有自定义域名从旧 Pages 项目迁入时，使用 [handoff-front-domain.mjs](handoff-front-domain.mjs) 的 `prepare`、`apply`、`arm` 流程，按原项目、目标部署、DNS 记录和写入代次固定交接对象。日常切换由固定入口更新后端路由，保留对外地址。固定入口与调度器同样消耗所属账号的额度。
+
+## 额度统计与恢复
+
+默认切换线为 90%。首次按账号汇总用量，达到切换线时跳过缓存，以相同截止时间逐小时统计并累加。请求数、数据库读取和写入分别记录。Workers 请求统计为空时，控制器每个计费窗口最多通过正式入口向当前主节点查询一次路由身份。无需提前访问备用节点。
+
+同步传输开始前会同时核对两端预算。统计暂时不可用的目标独立等待，其他目标可以继续。可通过日期批次查看首次报价、重试时间、额度恢复和复制版本。详见[多服务器部署说明](https://github.com/aitingtingya-gpt-plugins/computer-bridge/blob/v0.2.8-beta/docs/multi-server.md)。

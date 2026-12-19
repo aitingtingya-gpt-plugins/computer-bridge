@@ -28,6 +28,7 @@ COMMANDS = (
     Command("/quote", "[消息 ID | cancel]", "引用消息或取消引用"),
     Command("/resume", "[对话 ID]", "按名称选择历史对话"),
     Command("/new", "[标题]", "选择 Chat / Super Agent 并新建对话"),
+    Command("/search", "[--chat | --device] [关键词]", "搜索本会话或本设备的聊天记录"),
     Command("/timer", "[at | every | list | show | edit | pause | resume | delete | history | approve | reject]", "管理当前对话的定时消息"),
     Command("/goal", "[目标 | edit 目标 | pause | resume | clear]", "查看或管理当前目标", modes=frozenset({"chat"})),
     Command("/plan", "[规划请求 | off]", "进入计划模式或返回普通", modes=frozenset({"chat"})),
@@ -49,7 +50,7 @@ COMMANDS = (
     Command("/computers", "", "选择新对话使用的电脑"),
     Command("/workspaces", "", "管理这台电脑的工作区"),
     Command("/permissions", "", "管理这台电脑的完全访问和工具权限"),
-    Command("/cua", "", "查看、查找和管理这台电脑的 CUA 驱动"),
+    Command("/cua", "", "管理这台电脑的桌面操作、系统权限与已拒绝的应用"),
     Command("/theme", "", "选择终端主题"),
     Command("/render", "", "选择增强渲染或原文显示"),
     Command("/login", "", "登录账号，访问账号授权的电脑"),
@@ -102,7 +103,7 @@ class CommandCompleter(Completer):
         if not document.is_cursor_at_the_end or not prefix.startswith("/") or any(c.isspace() for c in prefix):
             return
         commands = commands_for_mode(self.mode())
-        preferred = {"/q": "/quit", "/e": "/quit"}.get(prefix.lower())
+        preferred = {"/q": "/quit", "/e": "/quit", "/s": "/status"}.get(prefix.lower())
         if preferred:
             commands = tuple(sorted(commands, key=lambda command: command.name != preferred))
         for command in commands:

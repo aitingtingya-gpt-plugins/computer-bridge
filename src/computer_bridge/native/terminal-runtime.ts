@@ -74,7 +74,7 @@ async function execute(c:Frame){
       if(!isAbsolute(c.cwd))throw Error('终端工作目录必须是绝对路径');
       const shell=c.argv?{path:c.argv[0],name:c.argv[0],args:c.argv.slice(1)}:await resolveShell(ctx.subprocess,undefined);
       const handle=await ctx.subprocess.spawnTerminal({argv:[shell.path,...shell.args],cwd:c.cwd,rows:c.rows,cols:c.cols,terminalType:'xterm-256color',shellActivity:!c.argv,graceMs:1000});
-      const terminal=new BrowserTerminal(handle,{id,title:shell.name,shell,cwd:c.cwd,cols:c.cols,rows:c.rows,state:'running',exitCode:null},500,1024*1024);
+      const terminal=new BrowserTerminal(handle,{id,title:shell.name,origin:'user',control:'user',shell,cwd:c.cwd,cols:c.cols,rows:c.rows,state:'running',exitCode:null},500,1024*1024);
       // Device is authoritative for expiry even if it loses contact with the gateway.
       const expiry=()=>{const current=sessions.get(id);if(!current)return;const left=c.expires_at-Date.now();if(left>0){current.lease=setTimeout(expiry,Math.min(left,2147483647)).unref();return;}void close(id,current).catch(console.error);};
       v={terminal,lease:setTimeout(expiry,Math.max(1,Math.min(c.expires_at-Date.now(),2147483647))).unref()};

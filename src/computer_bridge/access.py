@@ -7,11 +7,11 @@ import hashlib
 import json
 import os
 import shutil
-import tempfile
 from pathlib import Path
 from typing import cast
 
 from .common import Error, Json, save
+from .native_files import file_call
 from .workspace_paths import inspect_access, usable_roots
 
 
@@ -61,14 +61,18 @@ class Access:
         return session
 
 
-def check_write(path: Path, roots: list[Path] | None) -> None:
+def file_policy(roots: list[Path] | None) -> Json:
     if roots is None:
-        return
-    # Same application-level fence as DSH fs-sandbox; actual shell code is kernel-confined.
-    target = path.resolve()
-    allowed = [*roots, Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()]
-    if not any(target.is_relative_to(root) for root in allowed):
-        raise Error("FS_SANDBOX_DENIED", f"沙盒不允许写入：{target}")
+        return {"mode": "danger-full-access"}
+    return {"mode": "workspace-write", "workspaceRoot": str(roots[0]),
+            "additionalWritableRoots": [str(path) for path in roots[1:]]}
+
+
+def check_write(path: Path, roots: list[Path] | None, node: str | None = None) -> None:
+    # Bridge owns directory moves and transfer commits. Ask the same DSH
+    # containment policy used by the text and binary file provider.
+    if roots is not None:
+        file_call("check_write", path, {"policy": file_policy(roots)}, node)
 
 
 def command_argv(
@@ -85,8 +89,9 @@ def command_argv(
     if not node or not runtime.is_file():
         raise Error("SANDBOX_UNAVAILABLE", "请运行新版安装程序，安装 Node.js 24+ 和沙盒运行组件")
     policy = directory / "sandbox.json"
-    values = sorted({str(root) for root in roots})
-    key = hashlib.sha256(json.dumps(values).encode()).hexdigest()
+    # Keep the main root first when constructing DSH policy. ACL identity is set-based.
+    values = list(dict.fromkeys(str(root) for root in roots))
+    key = hashlib.sha256(json.dumps(sorted(values)).encode()).hexdigest()
     grant = (grant_base or directory.parent / "sandbox-grants") / key
     grant.mkdir(parents=True, exist_ok=True)
     info = {"roots": values, "grant_key": str(grant.resolve())}

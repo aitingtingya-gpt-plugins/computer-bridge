@@ -1,14 +1,29 @@
-# DSH source integration
+# DeepSeek Harness in Computer Bridge 0.2.8-beta
 
-Computer Bridge 0.2.0 vendors selected original DeepSeek Harness source files.
-It installs no `@deepseek-ai/dsh-*` npm packages. Generic runtime libraries are
-locked separately. `src/computer_bridge/native/DSH_TOOLS.json` records the
-upstream repository, commit, source paths, SHA256 values and build entry mappings.
+The Bridge client uses selected files from DeepSeek Harness `0.3.0-rc.2`.
+The four manifests in `src/computer_bridge/native/` pin the same upstream
+commit and record the paths and SHA256 digests of the original files.
 
-The sandbox snapshot is recorded independently in
-`src/computer_bridge/native/UPSTREAM.json`. Original files and licenses remain
-under `src/computer_bridge/native/third_party`. Bridge-specific process setup
-and transport adapters live outside those snapshots.
+| Manifest | Component | Files |
+|---|---|---:|
+| `UPSTREAM.json` | Sandbox | 23 |
+| `DSH_TOOLS.json` | Tools and scheduling | 173 |
+| `DSH_CUA.json` | Computer Use | 118 |
+| `DSH_TERMINAL.json` | Terminal | 13 |
+
+The originals and their licenses are under `third_party/` next to the manifests.
+Bridge supplies the transport, tool selection, permission checks and build entry
+points separately. The scheduler can run up to ten compatible calls in parallel.
+
+## Native desktop components
+
+`DSH_CUA_PLATFORMS.json` pins the source archives, integrity digests and
+individual file hashes for macOS arm64, macOS x64 and Windows x64. The build
+downloads the two platform packages from the npm registry and verifies each
+file before packaging. The installer reuses a matching helper for the current
+OS user or installs the bundled helper. Installing the DSH application is
+optional. Desktop control requires full device access, the desktop switch and
+any permissions required by the operating system.
 
 ## Runtime ownership
 

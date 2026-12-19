@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import base64
 import mimetypes
-import os
 import shutil
 from pathlib import Path
 
-from .access import check_write, command_argv
-from .common import Error, Json, uid
+from .access import check_write, command_argv, file_policy
+from .common import Error, Json
 from .file_results import mutation_info, read_original
 from .native_files import file_call, media_call
 
@@ -63,30 +62,13 @@ class LocalFiles:
                 binary=args.get("binary", False), version=args.get("version"), node_path=self.node_path,
             )}
         if operation == "write":
-            check_write(path, self.roots)
-            if "base64" not in args:
-                file_call("write", path, args, self.node_path)
-                return {"path": self.display(path), "written": path.stat().st_size,
-                        **mutation_info(path, sha256=args.get("sha256", False))}
-            data = (
-                base64.b64decode(args["base64"], validate=True) if "base64" in args else args["text"].encode()
-            )
-            if len(data) > MAX_INLINE_FIELD:
+            if "base64" in args and len(base64.b64decode(args["base64"], validate=True)) > MAX_INLINE_FIELD:
                 raise Error("file_payload_limit", "每次最多 1 MiB 原始文件内容；大文件请使用文件传输")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_name(path.name + "." + uid("writing"))
-            try:
-                temporary.write_bytes(data)
-                if path.exists():
-                    temporary.chmod(path.stat().st_mode & 0o777)
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-            return {"path": self.display(path), "written": len(data),
+            file_call("write", path, {**args, "policy": file_policy(self.roots)}, self.node_path)
+            return {"path": self.display(path), "written": path.stat().st_size,
                     **mutation_info(path, sha256=args.get("sha256", False))}
         if operation == "edit":
-            check_write(path, self.roots)
-            file_call("edit", path, args, self.node_path)
+            file_call("edit", path, {**args, "policy": file_policy(self.roots)}, self.node_path)
             return {"path": self.display(path), "written": path.stat().st_size,
                     **mutation_info(path, sha256=args.get("sha256", False))}
         if operation == "patch":
@@ -114,7 +96,7 @@ class LocalFiles:
                 raise Error("patch_failed", "补丁未应用任何文件")
             return {"applied": True}
         if operation == "delete":
-            check_write(path, self.roots)
+            check_write(path, self.roots, self.node_path)
             if path.is_dir():
                 shutil.rmtree(path)
             else:
@@ -122,8 +104,8 @@ class LocalFiles:
             return {"path": self.display(path), "deleted": True}
         if operation == "move":
             destination = self.path(args["destination"])
-            check_write(path, self.roots)
-            check_write(destination, self.roots)
+            check_write(path, self.roots, self.node_path)
+            check_write(destination, self.roots, self.node_path)
             destination.parent.mkdir(parents=True, exist_ok=True)
             path.rename(destination)
             return {"path": self.display(destination)}

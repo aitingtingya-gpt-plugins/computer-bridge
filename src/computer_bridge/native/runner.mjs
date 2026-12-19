@@ -4,9 +4,53 @@ import { tmpdir as tmpdir2 } from "node:os";
 import { join as join2 } from "node:path";
 import { spawn } from "node:child_process";
 
+// third_party/dsh-tools/packages/subprocess/subprocess/src/control.ts
+var SUBPROCESS_CONTROL_FD = 7;
+var SUBPROCESS_CONTROL_ENV = "DSH_SUBPROCESS_CONTROL";
+
 // third_party/dsh/packages/sandbox/sandbox/src/roots.ts
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { relative } from "node:path";
+
+// third_party/dsh/packages/util/error/src/index.ts
+var HarnessError = class extends Error {
+  /** Stable machine-routable failure class (e.g. `RATE_LIMIT`); route on this, never by parsing `message`. */
+  code;
+  constructor(message, code2, options) {
+    super(message, options);
+    this.code = code2;
+    this.name = new.target.name;
+  }
+};
+
+// third_party/dsh/packages/sandbox/sandbox/src/roots.ts
+var SandboxInvalidRootError = class extends HarnessError {
+  /**
+   * @param path - the rejected path, as the caller spelled it.
+   * @param detail - why the path cannot be enforced.
+   * @param subject - the role of the path in the policy, as the message names it.
+   */
+  constructor(path, detail, subject = "additional writable directory") {
+    super(`Invalid ${subject} ${JSON.stringify(path)}: ${detail}`, "SANDBOX_INVALID_ROOT");
+    this.name = "SandboxInvalidRootError";
+  }
+};
+function additionalRoot(path) {
+  let physical;
+  let directory;
+  try {
+    physical = realpathSync.native(path);
+    directory = statSync(physical).isDirectory();
+  } catch (error) {
+    throw new SandboxInvalidRootError(path, `cannot read the directory: ${String(error)}`);
+  }
+  if (!directory) throw new SandboxInvalidRootError(path, "expected an existing directory");
+  if (relative(path, physical) !== "") {
+    throw new SandboxInvalidRootError(path, `use the physical directory path ${JSON.stringify(physical)}; symlinked grants are not supported`);
+  }
+  return physical;
+}
 function canonicalPath(path) {
   try {
     return realpathSync.native(path);
@@ -14,14 +58,14 @@ function canonicalPath(path) {
     return path;
   }
 }
+function workspaceWritableRoots(policy2) {
+  if (policy2.mode !== "workspace-write") return [];
+  const additional = (policy2.additionalWritableRoots ?? []).map(additionalRoot);
+  return [.../* @__PURE__ */ new Set([canonicalPath(policy2.workspaceRoot), ...additional])];
+}
 function writableRoots(policy2) {
   if (policy2.mode !== "workspace-write") return [];
-  return [...new Set([policy2.workspaceRoot, "/tmp", tmpdir()].map(canonicalPath))];
-}
-
-// policy.ts
-function writableRoots2(policy2) {
-  return [...new Set([policy2.workspaceRoot, ...policy2.additionalRoots || []].flatMap((workspaceRoot) => writableRoots({ ...policy2, workspaceRoot })))];
+  return [.../* @__PURE__ */ new Set([...workspaceWritableRoots(policy2), canonicalPath("/tmp"), canonicalPath(tmpdir())])];
 }
 
 // third_party/dsh/packages/sandbox/sandbox-local/src/profiles.ts
@@ -30,7 +74,7 @@ function sbplString(path) {
 }
 function seatbeltProfileArgs(policy2) {
   const forms = ["(version 1)", "(allow default)", "(deny file-write*)", `(allow file-write* (literal ${sbplString("/dev/null")}))`];
-  const roots = writableRoots2(policy2);
+  const roots = writableRoots(policy2);
   if (roots.length > 0) {
     forms.push(`(allow file-write* ${roots.map((root) => `(subpath ${sbplString(root)})`).join(" ")})`);
   }
@@ -38,7 +82,7 @@ function seatbeltProfileArgs(policy2) {
 }
 
 // third_party/dsh/packages/sandbox/sandbox-windows-acl/src/index.ts
-import { existsSync, statSync } from "node:fs";
+import { existsSync, statSync as statSync2 } from "node:fs";
 import { resolve } from "node:path";
 
 // third_party/dsh/packages/subprocess/win32-process/src/abi.ts
@@ -57,6 +101,7 @@ var ERROR_INSUFFICIENT_BUFFER = 122;
 var ERROR_BROKEN_PIPE = 109;
 var ERROR_NO_DATA = 232;
 var JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 8192;
+var JOB_OBJECT_LIMIT_BREAKAWAY_OK = 2048;
 var JobObjectExtendedLimitInformation = 9;
 var JOBOBJECT_EXTENDED_LIMIT_SIZE = 144;
 var JOBOBJECT_EXTENDED_LIMIT_FLAGS_OFFSET = 16;
@@ -64,13 +109,19 @@ var STARTUPINFOW_SIZE = 104;
 var PROCESS_INFORMATION_SIZE = 24;
 
 // third_party/dsh/packages/subprocess/win32-process/src/errors.ts
-var Win32Error = class extends Error {
+var WIN32_ERROR = "WIN32_ERROR";
+var Win32Error = class extends HarnessError {
   /** Win32 function whose checked result failed. */
   api;
   /** Exact GetLastError value or direct Win32 API error code. */
   win32Code;
+  /**
+   * @param api - Win32 function whose checked result failed.
+   * @param win32Code - exact GetLastError value or direct API error code.
+   * @param detail - optional subject, such as the path the call targeted.
+   */
   constructor(api, win32Code, detail) {
-    super(`${api} failed (Win32 ${win32Code})${detail === void 0 ? "" : `: ${detail}`}`);
+    super(`${api} failed (Win32 ${win32Code})${detail === void 0 ? "" : `: ${detail}`}`, WIN32_ERROR);
     this.name = "Win32Error";
     this.api = api;
     this.win32Code = win32Code;
@@ -491,7 +542,7 @@ function createKillOnCloseJob(api) {
   if (isNullPtr(job)) throwLastError(api, "CreateJobObjectW");
   const information = Buffer.alloc(JOBOBJECT_EXTENDED_LIMIT_SIZE);
   information.writeUInt32LE(
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOBOBJECT_EXTENDED_LIMIT_FLAGS_OFFSET
   );
   if (api.setInformationJobObject(
@@ -1087,10 +1138,13 @@ function revokeWrite(api, path, sidPtr) {
 
 // third_party/dsh/packages/sandbox/sandbox-windows-acl/src/path-boundary.ts
 import { realpathSync as realpathSync2 } from "node:fs";
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, relative as relative2, sep } from "node:path";
 function containsDirectory(root, candidate) {
-  const relation = relative(realpathSync2.native(root), realpathSync2.native(candidate));
+  const relation = relative2(realpathSync2.native(root), realpathSync2.native(candidate));
   return relation === "" || !isAbsolute(relation) && relation !== ".." && !relation.startsWith(`..${sep}`);
+}
+function isTempRootInsideWorkspace(workspaceRoot, tempRoot) {
+  return containsDirectory(workspaceRoot, tempRoot);
 }
 function assertPrivateTempDisjoint(writableDirs, tempDir) {
   for (const writableDir of writableDirs) {
@@ -1387,7 +1441,7 @@ var AclSandbox = class {
     this.manageDacls = options.manageDacls ?? true;
     this.writableDirs = options.writableDirs.map((directory) => {
       const absolute = resolve(directory);
-      if (!existsSync(absolute) || !statSync(absolute).isDirectory()) {
+      if (!existsSync(absolute) || !statSync2(absolute).isDirectory()) {
         throw new Error(`AclSandbox writable dir does not exist or is not a directory: ${absolute}`);
       }
       return absolute;
@@ -1443,7 +1497,7 @@ var AclSandbox = class {
       const tempDir = this.mode === "read-only" || this.tempDirOption === null ? null : this.tempDirOption;
       if (tempDir === void 0) throw new Error("AclSandbox workspace-write temp directory was not resolved");
       if (tempDir !== null) {
-        if (!existsSync(tempDir) || !statSync(tempDir).isDirectory()) {
+        if (!existsSync(tempDir) || !statSync2(tempDir).isDirectory()) {
           throw new Error(`AclSandbox temp dir does not exist or is not a directory: ${tempDir}`);
         }
         assertPrivateTempDisjoint(this.writableDirs, tempDir);
@@ -1646,6 +1700,7 @@ if (process.argv[2] === "revoke") {
 }
 var policy = JSON.parse(readFileSync(process.argv[2], "utf8"));
 var argv = process.argv.slice(3);
+var control = process.env[SUBPROCESS_CONTROL_ENV] === "pipe";
 var temp = mkdtempSync(join2(tmpdir2(), "computer-bridge-"));
 var statePath = process.argv[2] + ".grants";
 writeFileSync(statePath, JSON.stringify({ temp, roots: policy.roots }));
@@ -1658,11 +1713,11 @@ try {
       ...seatbeltProfileArgs({
         mode: "workspace-write",
         workspaceRoot: policy.roots[0],
-        additionalRoots: policy.roots.slice(1)
+        additionalWritableRoots: policy.roots.slice(1)
       }),
       "--",
       ...argv
-    ], { stdio: "inherit", env: { ...process.env, TMPDIR: temp } });
+    ], { stdio: control ? [0, 1, 2, "ignore", "ignore", "ignore", "ignore", SUBPROCESS_CONTROL_FD] : "inherit", env: { ...process.env, TMPDIR: temp } });
     process.on("SIGTERM", () => {
     });
     code = await new Promise((resolve2, reject) => {
@@ -1670,6 +1725,10 @@ try {
       child.once("exit", (exit, signal) => resolve2(exit ?? (signal ? 128 : 1)));
     });
   } else if (process.platform === "win32") {
+    for (const root of policy.roots) {
+      if (isTempRootInsideWorkspace(root, tmpdir2()))
+        throw new Error("SANDBOX_INVALID_TEMP_ROOT: Windows TEMP and TMP must be outside the writable workspace: " + root);
+    }
     const writeSid = workspaceWriteSid(policy.grant_key);
     const temporarySid = tempWriteSid(temp);
     grant = AclWriteGrant.create(writeSid);
@@ -1692,7 +1751,12 @@ try {
           throw new Error(`SetEnvironmentVariableW ${name} failed (Win32 ${api.getLastError()})`);
         }
       }
-      code = (await sandbox.spawn({ command: argv[0], args: argv.slice(1), stdio: "inherit" }).wait()).exitCode;
+      code = (await sandbox.spawn({
+        command: argv[0],
+        args: argv.slice(1),
+        stdio: "inherit",
+        ...control ? { controlFileDescriptor: SUBPROCESS_CONTROL_FD } : {}
+      }).wait()).exitCode;
     } finally {
       sandbox?.dispose();
       tempGrant.dispose();

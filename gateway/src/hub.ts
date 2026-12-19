@@ -2,6 +2,7 @@ import {controlMigrationModule,migrationRequirements,type MigrationModule} from 
 import {createSourceWriterFence} from './source-writer-fence';
 import {HumanTerminals} from './human_terminals';
 import {humanFileAction} from './human_files';
+import {desktopAccess,desktopHelp,managementRequest,requireDesktopEnabled} from './cua';
 import {CommandApprovals,type ApprovalOrigin} from './approvals';
 import {ServerModules} from "./modules";
 import {Updates} from "./updates";
@@ -157,6 +158,7 @@ export class ComputerHubCore {
       device:(id,identity)=>this.chatDevice(identity,id),webhookFetch:env.webhookFetch!,blobs:env.chatBlobs,transactionalBlobWrites:env.transactionalChatBlobWrites,
       equal:ctx.equal,schedule:time=>this.scheduler.schedule('chat',time),
       changed:id=>this.notifyChat(id),
+      desktopEnded:(device,chat,writer)=>this.closeDesktop({chat,...(writer?{writer}:{})},device),
       unreadChanged:(id,device,reader)=>this.notifyUnread(id,device,reader),
       claimAvailability:(tx,device,id,actor)=>this.approvals.availability(tx,device,id,actor.kind==='account'?actor.actor.id:undefined),
       background:work=>{
@@ -415,6 +417,8 @@ export class ComputerHubCore {
       return await this.chats.tus(request,match[1],match[2],principal);
     }catch(error){
       const code=(error as Data).code||'upload_unavailable';
+      // Terminal authorization resolves the chat before the tus handler can return 404.
+      if(code==='chat_not_found')return json({error:code},404);
       return json({error:code},['account_unavailable','chat_credential_invalid','device_unauthorized'].includes(code)?401:
         ['device_forbidden','handle_forbidden','chat_forbidden'].includes(code)?403:503);
     }
@@ -488,18 +492,11 @@ export class ComputerHubCore {
     if(action==='cua'){
       if(principal.kind==='account')this.adminOnly(principal.actor);
       const device=await this.chatDevice(principal,args.device_id);
-      const settings=await this.ctx.storage.get<Data>('device:'+device.raw);
-      if(!this.transport.socket(device.raw))throw new Error('这台电脑当前离线');
-      if(!settings?.capabilities?.includes('cua_external_v1'))throw new Error('请先更新这台电脑的 Bridge 客户端');
-      if(!['status','detect','register','unregister','install','uninstall'].includes(args.cua_action))
-        throw new Error('未知的 CUA 管理操作');
-      const params:Data={action:args.cua_action};
-      if(params.action==='register'){
-        if(typeof args.path!=='string'||!args.path.trim())throw new Error('请选择目标电脑上的驱动路径');
-        params.path=args.path;
-      }
-      const timeout=['install','uninstall'].includes(params.action)?600_000:30_000;
-      return this.rpc(device.raw,'computer.cua_manage',params,false,AbortSignal.timeout(timeout),undefined,Date.now()+timeout);
+      const manage=()=>this.manageDesktop(device.raw,args);
+      if(['enable','disable','register','unregister'].includes(args.cua_action))
+        return this.changeDevice(device.raw,manage);
+      await this.accessUpdates.get(device.raw);
+      return manage();
     }
     if(action==='unread')return this.chats.unread(args,principal);
     if(action==='read')return this.chats.markRead(args,principal);
@@ -550,7 +547,7 @@ export class ComputerHubCore {
           throw Object.assign(new Error('请在审批指定的对话查看详情'),{code:'approval_chat_mismatch'});
         if(record.chat_id)await this.chats.authorize(principal,record.chat_id);
         const details=await this.approvals.details(args.id);
-        return {id:record.id,state:details.state,decision:details.decision,command:details.command,
+        return {id:record.id,state:details.state,decision:details.decision,command:details.summary??details.command,
           cwd:details.cwd,justification:details.justification,expires_at:record.expires_at,device_id:device.id};
       }
       if(args.chat_id) {
@@ -626,7 +623,7 @@ export class ComputerHubCore {
       }
       if(action==='chat-credential-download')return this.chats.download(args.chat_id,args.attachment_id,bound.actor,this.chatDownloadRequest(value));
       if(value.action==='unread'&&bound.scope!=='account')return json(await this.chats.unread(args,bound.actor,bound.raw_device));
-      if(bound.scope!=='account' && (value.action==='list'||value.action==='create'))args.device_id=bound.device_id;
+      if(bound.scope!=='account' && (value.action==='list'||value.action==='create'||value.action==='search'))args.device_id=bound.device_id;
       if(bound.scope!=='account' && value.action==='cua')throw Object.assign(new Error('请使用账号身份或本机身份管理 CUA'),{code:'device_forbidden'});
       if(bound.scope!=='account' && ['device-access','device-access-save'].includes(value.action)){
         args.device_id=bound.device_id;
@@ -689,7 +686,7 @@ export class ComputerHubCore {
     if(action.startsWith('chat-'))return json(await this.humanChat(action.slice(5),value,actor));
     if(action==='accounts-profile') {
       const updated=await this.accounts.update(actor.id,{username:value.username,password:value.password});
-      if(updated.epoch!==actor.epoch) {await this.stopHumanFileJobs(actor.id);await this.recheckTerminals(actor.id);this.closeChatSockets(actor.id);await this.approvals.revoke(actor.id);await this.chats.revoke(actor.id);}
+      if(updated.epoch!==actor.epoch) {await this.stopHumanFileJobs(actor.id);await this.recheckTerminals(actor.id);this.closeChatSockets(actor.id);await this.approvals.revoke(actor.id);await this.revokeSessions(actor.id);}
       return json({actor:updated});
     }
     if(['accounts-list','accounts-create','accounts-update','accounts-delete','accounts-grant','accounts-revoke'].includes(action)) {
@@ -699,11 +696,11 @@ export class ComputerHubCore {
       if(action==='accounts-update') {
         const previous=(await this.accounts.list()).find(u=>u.id===value.id);
         const updated=await this.accounts.update(value.id,{username:value.username,enabled:value.enabled,password:value.password});
-        if(updated.epoch!==previous?.epoch) {await this.stopHumanFileJobs(value.id);await this.recheckTerminals(value.id);this.closeChatSockets(value.id);await this.approvals.revoke(value.id);await this.chats.revoke(value.id);}
+        if(updated.epoch!==previous?.epoch) {await this.stopHumanFileJobs(value.id);await this.recheckTerminals(value.id);this.closeChatSockets(value.id);await this.approvals.revoke(value.id);await this.revokeSessions(value.id);}
         return json({user:updated});
       }
       if(action==='accounts-delete') {
-        await this.accounts.delete(value.id);await this.stopHumanFileJobs(value.id);await this.recheckTerminals(value.id);this.closeChatSockets(value.id);await this.approvals.revoke(value.id);await this.chats.revoke(value.id);return json({deleted:true});
+        await this.accounts.delete(value.id);await this.stopHumanFileJobs(value.id);await this.recheckTerminals(value.id);this.closeChatSockets(value.id);await this.approvals.revoke(value.id);await this.revokeSessions(value.id);return json({deleted:true});
       }
       const device=await this.refs.raw(value.id);
       if(action==='accounts-grant'&&value.scopes===undefined)await this.accounts.grant(value.user_id,device);
@@ -715,13 +712,13 @@ export class ComputerHubCore {
         if(previous.filesystem&&!scopes.filesystem)await this.stopHumanFileJobs(value.user_id,device);
         if(previous.chat&&!scopes.chat){
           this.closeChatSockets(value.user_id,device);
-          await this.approvals.revoke(value.user_id,device);await this.chats.revoke(value.user_id,device);
+          await this.approvals.revoke(value.user_id,device);await this.revokeSessions(value.user_id,device);
         }else if(!scopes.chat&&(scopes.filesystem||scopes.terminal)&&!previous.filesystem&&!previous.terminal){
           const user=await this.accounts.require(value.user_id).catch(error=>{if((error as Data).code!=='account_unavailable')throw error;});
           if(user)try{await this.accounts.assertChatEntry(user);}
           catch(error){
             if((error as Data).code!=='device_forbidden')throw error;
-            this.closeChatSockets(user.id);await this.chats.revoke(user.id,device);
+            this.closeChatSockets(user.id);await this.revokeSessions(user.id,device);
           }
         }
       }
@@ -746,7 +743,7 @@ export class ComputerHubCore {
       const device=await this.refs.raw(value.id);await this.accounts.assertAccess(actor,device,action==='remove'?'any':'chat');
       if(action==='remove') {
         if(actor.role==='admin') return json(await this.remove(value.id));
-        await this.accounts.revoke(actor.id,device);await this.stopHumanFileJobs(actor.id,device);await this.recheckTerminals(actor.id,device);this.closeChatSockets(actor.id,device);this.refreshWorkbenchUnread(actor.id);await this.approvals.revoke(actor.id,device);await this.chats.revoke(actor.id,device);return json({removed:true});
+        await this.accounts.revoke(actor.id,device);await this.stopHumanFileJobs(actor.id,device);await this.recheckTerminals(actor.id,device);this.closeChatSockets(actor.id,device);this.refreshWorkbenchUnread(actor.id);await this.approvals.revoke(actor.id,device);await this.revokeSessions(actor.id,device);return json({removed:true});
       }
       if(action==='rename') return json(await this.rename(value.id,value.name));
       if(action==='lock-mode') return json(await this.lockMode(value.id,value.enabled));
@@ -947,16 +944,58 @@ export class ComputerHubCore {
 
   async updateAccess(value:Data,principal:ChatIdentity|Actor):Promise<Data> {
     const raw=await this.refs.raw(value.id);
+    return this.changeDevice(raw,async()=>{
+      await authorizeIdentity(this.accounts,this.ctx.storage,principal,raw);
+      return this.applyAccess(value,raw);
+    });
+  }
+
+  private async changeDevice(raw:string,run:()=>Promise<Data>):Promise<Data>{
     const previous=this.accessUpdates.get(raw) || Promise.resolve();
     let release!:()=>void;
     const pending=new Promise<void>(resolve=>{release=resolve;});
     this.accessUpdates.set(raw,pending);
     await previous;
-    try {
-      await authorizeIdentity(this.accounts,this.ctx.storage,principal,raw);
-      return await this.applyAccess(value,raw);
-    }
+    try {return await run();}
     finally {release();if(this.accessUpdates.get(raw)===pending)this.accessUpdates.delete(raw);}
+  }
+
+  private async manageDesktop(device:string,args:Data):Promise<Data>{
+    const settings=await this.ctx.storage.get<Data>('device:'+device);
+    if(!this.transport.socket(device))throw new Error('这台电脑当前离线');
+    const params=managementRequest(settings,args);
+    const native=settings?.capabilities?.includes('cua_dsh_v1');
+    const restricted=!desktopAccess(settings);
+    // Old clients start their helper even on status. When restricted, never launch it.
+    if(restricted && params.action==='status' &&
+        (!settings?.capabilities?.includes('cua_access_v1')||settings.access_applied!==settings.access?.revision))
+      return native?{backend:'dsh',state:'restricted',enabled:false,running:0,platform:settings?.system,version:''}:
+        {state:'restricted',registered:false};
+    const timeout=['install','uninstall'].includes(params.action)?600_000:30_000;
+    const result=await this.rpc(device,'computer.cua_manage',params,false,AbortSignal.timeout(timeout),undefined,Date.now()+timeout);
+    if(['enable','disable','register','unregister','uninstall'].includes(params.action)){
+      const enabled=native?(result.preference_enabled??result.enabled):result.registered;
+      await this.ctx.storage.transaction(async tx=>{
+        const key='device:'+device,current=await tx.get<Data>(key);
+        if(current)await tx.put(key,{...current,cua_enabled:enabled===true});
+      });
+      if(!enabled)await this.approvals.invalidateDesktop(device);
+    }
+    if(restricted)return {...result,state:'restricted',enabled:false};
+    return result;
+  }
+
+  private async checkDesktop(device:string,settings:Data|undefined):Promise<void>{
+    requireDesktopEnabled(settings);
+    const native=settings?.capabilities?.includes('cua_dsh_v1');
+    if(!native && !settings?.capabilities?.includes('cua_external_v1'))
+      throw Object.assign(new Error('请先更新这台电脑的 Bridge 客户端'),{code:'cua_update_required'});
+    // Clients predating the hello flag expose their switch only via their management RPC.
+    if(typeof settings?.cua_enabled!=='boolean'){
+      const result=await this.manageDesktop(device,{cua_action:'status'});
+      if(!(native?result.enabled:result.registered))
+        throw Object.assign(new Error('此电脑已关闭桌面操作'),{code:'cua_disabled'});
+    }
   }
 
   private async applyAccess(value:Data,raw:string):Promise<Data> {
@@ -1041,6 +1080,7 @@ export class ComputerHubCore {
 
   async remove(id: string): Promise<Data> {
     id = await this.refs.raw(id);
+    await this.closeDesktop({},id);
     await this.terminals.removeDevice(id);
     this.closeChatSockets(undefined,id);
     for (const ws of this.ctx.getWebSockets(id)) ws.close(1000, "Device removed by operator");
@@ -1095,6 +1135,8 @@ export class ComputerHubCore {
     await this.accessUpdates.get(device);
     await this.accounts.assertAccess(actor,device);
     const settings=await this.ctx.storage.get<Data>('device:'+device);
+    if((method==='computer.module_call'||method==='computer.module_tools')&&args.module==='cua')
+      await this.checkDesktop(device,settings);
     if(await this.autoOverride(method,settings,observation,actor,device))return 'allow';
     return this.deviceToolPermission(method,settings);
   }
@@ -1183,6 +1225,9 @@ export class ComputerHubCore {
     const expired=record.expires_at<=Date.now();
     const approved=decision==='allowed-once' && !invalidated && !expired;
     const state=invalidated?'invalidated':expired?'expired':decision;
+    if(record.tool.cua_choices)return {approved:false,approval_state:'invalidated'};
+    const desktop=!!projection.cua||projection.args?.module==='cua';
+    if(approved && desktop)await this.checkDesktop(record.device,current);
     if(projection.method==='computer.lock_mode'){
       const committed=await this.ctx.storage.transaction(async tx=>{
         const key='request:'+request_id,request=(await tx.get<Data>(key))!;
@@ -1219,9 +1264,25 @@ export class ComputerHubCore {
       request_id,method:projection.method,fingerprint:record.digest,caller:record.caller,revision:record.revision,
       decision:approved?'allowed-once':'cancelled',state,
     },approved&&!!projection.module_confirmation,AbortSignal.timeout(30_000),undefined,undefined,
-    approved&&projection.auto_tool_grant?()=>this.chats.assertAutoToolGrant(projection.auto_tool_grant,record.device):undefined);
+    approved&&(desktop||projection.auto_tool_grant)?async()=>{
+      if(projection.auto_tool_grant)await this.chats.assertAutoToolGrant(projection.auto_tool_grant,record.device);
+      if(desktop)await this.checkDesktopDispatch(record.device);
+    }:undefined);
+    if(projection.cua && result._cua_pending)return this.desktopProgress({id:request_id,device:record.device,short:record.tool.request_id,projection},result._cua_pending);
     await this.requests.complete(request_id,false);
     return result;
+  }
+
+  private async desktopProgress(record:Data,question:Data):Promise<Data>{
+    const {short,device}=record;
+    if(question.token){
+      // An old DSH client still asks for consent. End its pending operation without granting access.
+      await this.rpc(device,'computer.cua_answer',{request_id:record.id,token:question.token},false,AbortSignal.timeout(5000));
+      throw Object.assign(new Error('请更新电脑端以使用免逐应用确认的桌面操作'),{code:'cua_update_required'});
+    }
+    const device_id=await this.refs.assign('c',device);
+    return {state:'running',device_id,request_id:short,request_key:short,
+      recover:{tool:'computer.recover',arguments:{device_id,request_id:short}}};
   }
 
   private async approvalProjection(args:Data,device:string,observation?:ObservedToolTicket):Promise<Data> {
@@ -1239,7 +1300,7 @@ export class ComputerHubCore {
   async invoke(method: string, args: Data, confirmed: boolean, signal: AbortSignal, caller: string, actor:Actor,observation?:ObservedToolTicket): Promise<any> {
     if(method.startsWith('chat.'))return this.chatInvoke(method.slice(5),args,signal,caller,actor);
     if (method === "computer.list") return this.list(actor);
-    if (method === "computer.recover") return this.recover(args,signal,actor,observation);
+    if (method === "computer.recover") return this.recover(args,signal,actor,caller,observation);
     if (method === "computer.lock_mode") {
       const device=await this.refs.raw(args.device_id);
       await this.accessUpdates.get(device);
@@ -1306,8 +1367,17 @@ export class ComputerHubCore {
     await this.accessUpdates.get(device);
     await this.accounts.assertAccess(actor,device);
     const settings=await this.ctx.storage.get<Data>('device:'+device);
+    const desktop=module?.id==='cua';
+    if(desktop)await this.checkDesktop(device,settings);
     const autoGrant=await this.autoOverride(method,settings,observation,actor,device);
     const permission=autoGrant?'allow':this.deviceToolPermission(method,settings);
+    const nativeCua=desktop && settings?.capabilities?.includes('cua_dsh_v1');
+    if(nativeCua) {
+      const bound=observation?await this.ctx.storage.get<Data>('chat:'+observation.chatId):undefined;
+      if(observation && (bound?.device!==device||bound.writer!==observation.writerId))
+        throw Object.assign(new Error('桌面操作与绑定对话不匹配'),{code:'cua_scope'});
+      args._cua_scope={account:actor.id,epoch:actor.epoch,caller,...(observation?{chat:observation.chatId,writer:observation.writerId}:{})};
+    }
     if(method==='computer.files'){
       const payload=args.payload??{};
       const encoded=payload.base64;
@@ -1352,16 +1422,21 @@ export class ComputerHubCore {
       ...(method==='computer.transfer'?{transfer_revision:access.revision}:{}),
       ...(moduleConfirmation?{module_confirmation:moduleConfirmation}:{}),
       ...((outside||moduleConfirmation) && permission==='ask'?{permission_confirmation:true}:{}),
+      ...(desktop?{cua:{caller,revision:access.revision,chat:observation?.chatId,
+        managed:settings?.capabilities?.includes('cua_access_v1')}}:{}),
       ...(method==='computer.exec' || requiresToolApproval?await this.approvalProjection(args,device,observation):{}),args:{
+      ...(desktop?{module:'cua'}:{}),
       session:args.session,operation:args.operation,action:args.action,consume:args.consume,
       payload:{operation:args.payload?.operation,consume:args.payload?.consume}}};
     const record=await this.requests.begin(device,method,args,projection,async tx=>{
       const current=await tx.get<Data>('device:'+device);
+      if(desktop)requireDesktopEnabled(current);
       if((current?.access?.revision??0)!==access.revision)
         throw Object.assign(new Error('电脑权限已更新，请重新调用'),{code:'access_changed'});
       if((outside || requiresToolApproval) && args.approval_channel==='chat')
         await this.chats.approvalTarget(tx,actor,args.approval_chat_id,device);
     });
+    if(nativeCua)args._cua_request=record.id;
     if(method==='computer.transfer'&&['upload_begin','download_begin'].includes(args.action))args={...args,request_key:record.id};
     if(requiresToolApproval || (await this.ctx.storage.get<Data>('command-approval:approval_'+record.id))?.tool)
       return this.stageToolApproval(record,args,settings!,confirmed,caller,actor,signal);
@@ -1374,6 +1449,7 @@ export class ComputerHubCore {
     try {
       const result=await this.rpc(device,method,info?.capabilities?.includes('tool_permissions_v1')
         ?{...args,...transferScope,_tool_revision:access.revision}:args,confirmed,signal,info?.request_protocol===1?record:undefined,undefined,beforeSend);
+      if(nativeCua && result._cua_pending)return this.desktopProgress(record,result._cua_pending);
       completed=true;
       await this.requests.complete(record.id,false);
       const projected=await this.project(result,{...record.projection,request_id:record.id},actor);
@@ -1405,13 +1481,21 @@ export class ComputerHubCore {
     return original;
   }
 
-  private async recover(args:Data,signal:AbortSignal,actor:Actor,observation?:ObservedToolTicket):Promise<Data> {
+  private async recover(args:Data,signal:AbortSignal,actor:Actor,caller:string,observation?:ObservedToolTicket):Promise<Data> {
     const deadline=Date.now()+((args.seconds || 0)>0?args.seconds*1000:5000);
     const device=await this.refs.raw(args.device_id);
     await this.accounts.assertAccess(actor,device);
     if(!await this.ctx.storage.get('device:'+device)) throw new Error('电脑不存在');
-    if(!args.request_id) return {requests:await this.requests.list(device,actor.id)};
+    const visible=(projection:Data)=>!projection.cua || (projection.cua.caller===caller &&
+      projection.account_epoch===actor.epoch && (!observation || projection.cua.chat===observation.chatId));
+    if(!args.request_id) return {requests:await this.requests.list(device,actor.id,visible)};
     const record=await this.requests.get(args.request_id,device,actor.id);
+    if(!visible(record.projection))throw Object.assign(new Error('桌面请求不属于当前调用方'),{code:'cua_scope'});
+    const desktop=!!record.projection.cua||record.projection.args?.module==='cua';
+    if(desktop){
+      await this.accessUpdates.get(device);
+      await this.checkDesktop(device,await this.ctx.storage.get<Data>('device:'+device));
+    }
     if(record.power_result)return {request_id:record.short,state:'completed',result:record.power_result};
     const approval=await this.ctx.storage.get<Data>('command-approval:approval_'+record.id);
     if(approval?.tool && !approval.decision){
@@ -1420,7 +1504,10 @@ export class ComputerHubCore {
     let reply:Data;
     const grant:AutoToolGrant|undefined=record.method==='computer.exec'?undefined:record.projection.auto_tool_grant;
     if(grant)this.originalAutoGrant(record,await this.chats.autoToolGrant(observation,actor,device));
-    const beforeSend=grant?()=>this.chats.assertAutoToolGrant(grant,device):undefined;
+    const beforeSend=desktop||grant?async()=>{
+      if(grant)await this.chats.assertAutoToolGrant(grant,device);
+      if(desktop)await this.checkDesktopDispatch(device);
+    }:undefined;
     const transferScope=grant&&record.method==='computer.transfer'?{_auto_tool_grant:transferModeKey(grant)}:{};
     try {reply=await this.rpc(device,'bridge.recover',{request_id:record.id,seconds:args.seconds || 0,...transferScope},false,signal,undefined,deadline,beforeSend);}
     catch(error) {
@@ -1437,6 +1524,7 @@ export class ComputerHubCore {
         message:'电脑尚未收到此请求。重试原调用时携带此 request_key，参数保持不变。'};
       throw error;
     }
+    if(record.projection.cua && reply._cua_pending)return this.desktopProgress(record,reply._cua_pending);
     if(reply.state!=='completed') return {request_id:record.short,state:reply.state,
       ...(reply.operation?{operation:await this.refs.assign('o',reply.operation,record.projection.scope)}:{})};
     if(reply.response.error) {
@@ -1475,7 +1563,7 @@ export class ComputerHubCore {
       throw Object.assign(new Error('账号或设备授权已失效'),{code:'device_forbidden'});
     }
     if(result._tool_error)throw Object.assign(new Error(result._tool_error.message),{code:result._tool_error.code});
-    if(result.approval_state || projection.method==='computer.lock_mode')return result;
+    if(result.approval_state || projection.method==='computer.lock_mode' || projection.cua && result.recover)return result;
     if(result.state==='awaiting_approval' && result.operation) {
       // A durable exec receipt names its original operation; recover its current state.
       result=await this.rpc(projection.device,'computer.wait',
@@ -1498,7 +1586,8 @@ export class ComputerHubCore {
       ...(Object.values(result.tool_permissions??{}).includes('deny')
         ?{available_tools:permissionTools.filter(tool=>toolPermission(result,tool)!=='deny')}:{}),
     });
-    if(args.module==='cua' && (method==='computer.module_tools'||method==='computer.module_call'))return result;
+    if(args.module==='cua' && (method==='computer.module_tools'||method==='computer.module_call'))
+      return projection.cua?.managed?desktopHelp(args.action,result):result;
     if(method==='computer.modules') return decorate({...result,server_modules:await this.modules.list()});
     if(method==='computer.skills' || method==='computer.agents') {
       if(args.operation==='list') return decorate(await definitionList(this.refs,method,result,scope));
@@ -1561,6 +1650,39 @@ export class ComputerHubCore {
     return method==='computer.image' ? projected : decorate(projected);
   }
 
+  private async revokeSessions(account:string,device?:string):Promise<void>{
+    await this.closeDesktop({account},device);
+    await this.chats.revoke(account,device);
+  }
+
+  private async closeDesktop(scope:Data,device?:string):Promise<void>{
+    const ids=device?[device]:this.ctx.getWebSockets('bridge-device-live').map(socket=>
+      (socket.deserializeAttachment() as Data).device_id as string);
+    await Promise.all(ids.map(async id=>{
+      if(!this.transport.socket(id))return;
+      const info=await this.ctx.storage.get<Data>('device:'+id);
+      if(!info?.capabilities?.includes('cua_dsh_v1'))return;
+      try{await this.rpc(id,'computer.cua_close',{scope},false,AbortSignal.timeout(10_000));}
+      catch{ /* On reconnect the device presents its remaining scopes for reconciliation. */ }
+    }));
+  }
+
+  private async reconcileDesktop(device:string):Promise<void>{
+    const {scopes}=await this.rpc(device,'computer.cua_scopes',{},false,AbortSignal.timeout(10_000));
+    for(const scope of scopes){
+      try{
+        const actor=await this.identity(scope.account,scope.epoch);
+        await this.accounts.assertAccess(actor,device);
+        if(!scope.chat)continue;
+        const chat=await this.ctx.storage.get<Data>('chat:'+scope.chat);
+        if(chat?.device===device&&chat.writer===scope.writer)continue;
+      }catch(error){
+        if(!['account_unavailable','device_forbidden'].includes((error as Data).code))throw error;
+      }
+      await this.closeDesktop(scope,device);
+    }
+  }
+
   /** Stop device-local jobs on lost human authorization; idle devices need no broadcast. */
   private async stopHumanFileJobs(account:string,device?:string):Promise<void>{
     const prefix='human-file-worker:'+account+':';
@@ -1577,9 +1699,29 @@ export class ComputerHubCore {
     }));
   }
 
+  // Called inside the serialized socket writer. Never wait here for changes queued behind this send.
+  private async checkDesktopDispatch(device:string):Promise<void>{
+    const current=await this.ctx.storage.get<Data>('device:'+device);
+    requireDesktopEnabled(current);
+    if(this.accessUpdates.has(device))throw Object.assign(new Error('电脑权限正在更新'),{code:'access_changed'});
+  }
+
   async rpc(device:string,method:string,params:Data,confirmed:boolean,signal:AbortSignal,receipt?:Data,
     deadline?:number,beforeSend?:()=>Promise<void>):Promise<any> {
-    return this.transport.rpc(device,method,params,confirmed,signal,receipt,deadline,beforeSend);
+    if((method==='computer.module_tools'||method==='computer.module_call') && params.module==='cua' ||
+        method==='computer.tool_prepare' && params.params?.module==='cua'){
+      const validate=beforeSend;
+      beforeSend=async()=>{
+        await validate?.();
+        await this.checkDesktopDispatch(device);
+      };
+    }
+    const result=await this.transport.rpc(device,method,params,confirmed,signal,receipt,deadline,beforeSend);
+    if(result?._cua_ended){
+      await this.approvals.endDesktopQuestions(device,result._cua_ended);
+      delete result._cua_ended;
+    }
+    return result;
   }
   private async send(ws:DeviceSocket,value:Data):Promise<void> {
     this.transport.control(ws,value);
@@ -1623,7 +1765,7 @@ export class ComputerHubCore {
       const record=await this.ctx.storage.transaction(async tx=>{
         const current=await tx.get<Data>('device:'+device);
         if(current) await tx.put('device:'+device,{...current,...info,id:device,key_hash:current.key_hash,
-          access:current.access,access_applied:info.access_revision,last_seen:Date.now(),lock_mode_status:status});
+          cua_enabled:info.cua_enabled??null,access:current.access,access_applied:info.access_revision,last_seen:Date.now(),lock_mode_status:status});
         return current;
       });
       this.transport.ready(ws,info);
@@ -1650,6 +1792,11 @@ export class ComputerHubCore {
       if(status && (!status.applied || status.revision!==power.revision || status.enabled!==power.enabled))
         void this.trackMigrationBusiness(this.syncPower(device,new AbortController().signal));
       if(info.capabilities?.includes('human_terminal_v1'))await this.terminals.reconnect(device);
+      if(info.cua_active&&info.capabilities?.includes('cua_dsh_v1')){
+        if(!desktopAccess({...record,access_applied:info.access_revision})||info.cua_enabled===false)
+          await this.closeDesktop({},device);
+        else await this.reconcileDesktop(device);
+      }
       void this.trackMigrationBusiness(this.approvals.flush(device));
       if(info.capabilities?.includes('updates_v1')) void this.trackMigrationBusiness(this.updates.connected(device));
       // A matching revision proves local application, not current filesystem validation.

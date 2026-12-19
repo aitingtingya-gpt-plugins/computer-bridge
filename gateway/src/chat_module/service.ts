@@ -46,6 +46,7 @@ export interface ChatEnvironment {
   /** Keep newly written chunks in the same replicable transaction as the offset. */
   transactionalBlobWrites?:boolean;
   changed?(chatId:string):Promise<void>;
+  desktopEnded?(device:string,chat:string,writer?:string):Promise<void>;
   unreadChanged?(chatId:string,device:string,reader?:string):Promise<void>;
   claimAvailability?(tx:KeyStore,device:string,chatId:string,actor:ChatIdentity):Promise<{
     claimable_approval_count:number;next_claimable_approval_expires_at:number|null;
@@ -461,7 +462,10 @@ export class ChatService {
     await this.drain();
   }
   private projectMessage(m:Message,event?:Outbox,human=false):Data {
-    const state=!event?'none':event.state==='delivered'?'received':event.state==='resolved'?'none':event.state==='blocked'?'blocked':event.state==='paused'?'waiting':event.state==='failed'?'failed':event.error==='http_403'&&event.transient_403_attempts?'retrying':event.error?'unreachable':'pending';
+    // A pending event keeps its last error while waiting for the next delivery.
+    const state=!event||event.state==='resolved'?'none':
+      event.state==='pending'?(event.error?'retrying':'pending'):
+      event.state==='delivered'?'received':event.state==='paused'?'waiting':event.state;
     const {delivery:_,approval_origin:__,source:_source,source_identity:_identity,ai_seq,...body}=m;
     return {...body,...(human&&ai_seq!==undefined?{ai_seq}:{}),saved:true,saved_at:m.saved_at??m.created_at,
       notification:{state,...(event?.received_at?{received_at:event.received_at}:{}),...(event?.error&&state!=='none'&&state!=='received'?{reason:event.error}:{}),...(event?.state==='pending'?{next_attempt_at:new Date(event.next_at).toISOString()}:{} )},
@@ -764,6 +768,7 @@ export class ChatService {
         subscriptions:active.map(sub=>({id:sub.id,verified_at:sub.verified_at,expires_at:sub.expires_at})),
         recent_diagnostics,...(command?{command}:{})};
     }
+    if(action==='search'&&!caller)return this.search(args,actor);
     if(action==='list'){
       const views=new Map<string,Promise<ChatDevice>>();
       const identity=normalizeIdentity(actor);
@@ -866,11 +871,13 @@ export class ChatService {
     if(action==='resume')return this.resume(chat,args,actor,caller);
     if(action==='disconnect'){
       if(this.accountChatTarget(chat,args,actor,caller)){
-        await this.store.transaction(async tx=>{
+        const writer=await this.store.transaction(async tx=>{
           await this.access(actor,chat.device,tx);
           const current=await tx.get<Conversation>(key(chat.id));if(!current)throw fail('chat_deleted','对话已删除');
           const target=current.active??current.writer;if(target)await this.releaseIn(tx,chat.id,target,true);
+          return current.writer;
         });
+        if(writer)await this.env.desktopEnded?.(chat.device,chat.id,writer);
         this.background(()=>this.changed(chat.id));
       }else{
         const writer=await this.connection(chat,args.connection,actor,caller);await this.release(chat.id,writer.id);
@@ -1705,6 +1712,68 @@ export class ChatService {
       });
     }));
   }
+  // Read the same transcripts as history, without projecting callbacks, moving
+  // read cursors or building a second copy of the messages on every write.
+  private async search(args:Data,actor:ChatPrincipal):Promise<Data>{
+    const query=textValue(args.query,'query').trim();
+    if(!query||query.length>128)throw fail('invalid_chat_argument','请输入 1 到 128 个字符的关键词');
+    if(args.scope!=='chat'&&args.scope!=='device')throw fail('invalid_chat_argument','请选择本会话或本设备');
+    const target=args.scope==='chat'?textValue(args.chat_id,'chat_id'):null;
+    const boundary=args.cursor==null?null:/^(t[1-9]\d{0,15}):(\d{1,16})$/.exec(textValue(args.cursor,'cursor'));
+    if(args.cursor!=null&&(!boundary||!Number.isSafeInteger(Number(boundary[1]!.slice(1)))||
+       !Number.isSafeInteger(Number(boundary[2]))||(target!==null&&boundary[1]!==target)))
+      throw fail('invalid_chat_cursor','无效搜索游标');
+    if(target!==null&&!/^t[1-9]\d*$/.test(target))throw fail('invalid_chat_argument','请选择本会话');
+    const device=await this.env.device(textValue(args.device_id,'device_id'),actor);
+    const pattern=new RegExp(query.replace(/[\\^$.*+?()[\]{}|]/g,'\\$&'),'iu');
+    const before=Number(boundary?.[2]??0),last=boundary?.[1];
+    return this.store.transaction(async tx=>{
+      await this.access(actor,device.raw,tx);
+      // Cursor tN:K continues at sequences < K. tN:0 skips the entire
+      // conversation. Always constrain the index to this authorized device.
+      const index=target!==null?[target]:[...(await tx.list<string>({
+        prefix:'chat-device:'+device.raw+':',reverse:true,limit:13,
+        ...(last?{endBefore:deviceIndexKey(device.raw,last)+(before?'~':'')}:{})
+      })).values()];
+      const results:Data[]=[];
+      let scanned=0;
+      const page=(cursor:string|null)=>({results,scanned,next_cursor:cursor});
+      for(const [i,id] of index.entries()){
+        if(i===12)return page(index[i-1]+':0');
+        const chat=await tx.get<Conversation>(key(id));
+        if(!chat||chat.device!==device.raw){
+          if(target!==null)throw fail('chat_not_found','对话不存在');
+          continue;
+        }
+        let end=id===last?before:0;
+        while(true){
+          const rows=await tx.list<Message>({prefix:'chat-message:'+id+':',reverse:true,
+            limit:Math.min(48,192-scanned),...(end?{endBefore:messageKey(id,end)}:{})});
+          if(!rows.size)break;
+          for(const m of rows.values()){
+            scanned++;
+            end=m.sequence;
+            const found=pattern.exec(m.text);
+            const attachment=found?undefined:m.attachments?.find(a=>pattern.test(a.name));
+            const body=attachment?.name??m.text;
+            const match=found??(attachment&&pattern.exec(body));
+            if(match){
+              const start=match.index,stop=start+match[0].length;
+              results.push({chat_id:id,title:chat.title,id:m.id,sequence:m.sequence,role:m.role,created_at:m.created_at,
+                attachment:!!attachment,prefix:(start>32?'…':'')+body.slice(Math.max(0,start-32),start).replace(/^[\udc00-\udfff]/,''),
+                match:match[0],suffix:body.slice(stop,stop+58).replace(/[\ud800-\udbff]$/,'')+(stop+58<body.length?'…':'')});
+            }
+            if(scanned===192){
+              if(end>1)return page(id+':'+end);
+              return page(i+1<index.length?id+':0':null);
+            }
+          }
+          if(end<=1)break;
+        }
+      }
+      return page(null);
+    });
+  }
   private async history(chat:Conversation,args:Data,actor:ChatPrincipal,human:boolean):Promise<Data>{
     if(human&&args.review_after!==undefined){
       const value=textValue(args.review_after,'review_after');
@@ -2157,42 +2226,47 @@ export class ChatService {
       if(this.uploadRequests.has(lock))return reply(409);
       if(this.uploadRequests.size>=8)return reply(429);
       this.uploadRequests.add(lock);held=lock;
-      const reader=request.body?.getReader();let position=offset,total=0;
+      const reader=request.body?.getReader();let position=offset,total=0,pending=0;
+      // Network reads have arbitrary boundaries. A partial block becomes durable only
+      // on a clean PATCH end. The externally visible offset always follows storage.
+      const block=new Uint8Array(CHUNK);
+      const commitBlock=async()=>{
+        const index=Math.floor(position/CHUNK),prefix=position%CHUNK;
+        position=await this.store.transaction(async tx=>{
+          await this.access(actor,chat.device,tx);
+          if(!await tx.get(key(chat.id)))throw fail('chat_deleted','Chat deleted');
+          const current=await tx.get<Attachment>(attachmentKey(chat.id,id));
+          if(!current||current.expires_at&&current.expires_at<=Date.now())throw fail('upload_expired','Upload expired');
+          if(current.offset!==position||current.state!=='uploading')throw fail('upload_offset','Upload offset changed');
+          if(prefix){
+            const old=await this.chunk(chat.id,id,index,tx);
+            if(old.length<prefix)throw fail('attachment_incomplete','Attachment data missing');
+            block.set(old.subarray(0,prefix));
+          }
+          await this.persistChunk(tx,chat.id,id,index,block.subarray(0,prefix+pending));
+          current.offset+=pending;current.chunks=index+1;current.expires_at=Date.now()+86_400_000;
+          await tx.put(attachmentKey(chat.id,id),current);await this.expiry(tx,'upload',chat.id+':'+id,current.expires_at);
+          return current.offset;
+        });
+        pending=0;headers.set('Upload-Offset',String(position));
+      };
       const deadline=Date.now()+300_000;
       try{
         if(reader)for(;;){
           let timer:ReturnType<typeof setTimeout>|undefined;
           const part=await Promise.race([reader.read(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(fail('upload_timeout','Upload stalled')),Math.max(1,Math.min(30_000,deadline-Date.now())));})]).finally(()=>clearTimeout(timer));
           if(part.done)break;
-          if(total+part.value.length>MAX_PATCH_SIZE||position+part.value.length>a.size)return reply(413);
           total+=part.value.length;
+          if(total>MAX_PATCH_SIZE||offset+total>a.size)return reply(413);
           for(let cursor=0;cursor<part.value.length;){
-            const take=Math.min(CHUNK-position%CHUNK,part.value.length-cursor);
-            const bytes=part.value.subarray(cursor,cursor+take);
-            position=await this.store.transaction(async tx=>{
-              await this.access(actor,chat.device,tx);
-              if(!await tx.get(key(chat.id)))throw fail('chat_deleted','Chat deleted');
-              const current=await tx.get<Attachment>(attachmentKey(chat.id,id));
-              if(!current||current.expires_at&&current.expires_at<=Date.now())throw fail('upload_expired','Upload expired');
-              if(current.offset!==position||current.state!=='uploading')throw fail('upload_offset','Upload offset changed');
-              const index=Math.floor(position/CHUNK),prefix=position%CHUNK;
-              const merged=new Uint8Array(prefix+take);
-              if(prefix){
-                const old=await this.chunk(chat.id,id,index,tx);
-                if(old.length<prefix)throw fail('attachment_incomplete','Attachment data missing');
-                merged.set(old.subarray(0,prefix));
-              }
-              merged.set(bytes,prefix);
-              // Bytes become durable before committing the visible offset. An uncommitted tail is ignored on retry.
-              await this.persistChunk(tx,chat.id,id,index,merged);
-              current.offset+=take;current.chunks=Math.ceil(current.offset/CHUNK);current.expires_at=Date.now()+86_400_000;
-              await tx.put(attachmentKey(chat.id,id),current);await this.expiry(tx,'upload',chat.id+':'+id,current.expires_at);
-              return current.offset;
-            });
-            headers.set('Upload-Offset',String(position));cursor+=take;
+            const start=position%CHUNK+pending,take=Math.min(CHUNK-start,part.value.length-cursor);
+            block.set(part.value.subarray(cursor,cursor+take),start);
+            pending+=take;cursor+=take;
+            if(start+take===CHUNK)await commitBlock();
           }
         }
         if(length!==undefined&&length!==total)return reply(400);
+        if(pending)await commitBlock();
         if(position===a.size)await this.completeUpload(chat,{attachment_id:id},actor);
         return reply(204);
       }finally{await cancelBody(reader);}
@@ -2241,6 +2315,7 @@ export class ChatService {
       return files;
     });
     if(attachments===null)return false;
+    await this.env.desktopEnded?.(chat.device,chat.id);
     // Deleting metadata first prevents a simultaneous uploader recreating a removed chunk folder.
     if(this.env.blobs)for(const a of attachments)await this.env.blobs.remove(chat.id,a.id);
     this.unreadChanged(chat);await this.changed(chat.id);
@@ -2461,8 +2536,15 @@ export class ChatService {
   private async release(chat:string,id:string,expiresAt?:number):Promise<void>{
     const released=await this.store.transaction(async tx=>{
       if(expiresAt!==undefined){const sub=await tx.get<Subscription>(subKey(id));if(!sub||sub.expires_at!==expiresAt||expiresAt>Date.now())return false;}
-      await this.releaseIn(tx,chat,id,expiresAt===undefined);return true;
-    });if(released)this.background(()=>this.changed(chat));
+      const previous=expiresAt===undefined?await tx.get<Conversation>(key(chat)):undefined;
+      await this.releaseIn(tx,chat,id,expiresAt===undefined);
+      return {previous};
+    });
+    if(!released)return;
+    const {previous}=released;
+    if(previous?.writer&&(previous.writer===id||previous.active===id))
+      await this.env.desktopEnded?.(previous.device,chat,previous.writer);
+    this.background(()=>this.changed(chat));
   }
   async revoke(account:string,device?:string):Promise<void>{
     await this.initialize();

@@ -1,11 +1,112 @@
 import {createRequire as bridgeCreateRequire} from "node:module"; const require=bridgeCreateRequire(import.meta.url);
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __reExport = (target, mod, secondTarget) => (__copyProps(target, mod, "default"), secondTarget && __copyProps(secondTarget, mod, "default"));
 
 // third_party/dsh-tools/packages/subprocess/subprocess-local/src/runner-launch.ts
 import { accessSync, constants as fsConstants, lstatSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-// third_party/dsh-tools/packages/subprocess/subprocess/src/index.ts
-import { Service } from "@deepseek-ai/cordis";
+// bridge-cordis:cordis
+var cordis_exports = {};
+__export(cordis_exports, {
+  FiberState: () => FiberState
+});
+__reExport(cordis_exports, cordis_star);
+import * as cordis_star from "@deepseek-ai/cordis";
+
+// node_modules/@deepseek-ai/cordis/src/fiber.ts
+import { defineProperty, isNullable } from "@deepseek-ai/cosmokit";
+var kValidationError = /* @__PURE__ */ Symbol.for("ValidationError");
+var ValidationError = class _ValidationError extends TypeError {
+  /**
+   * Build the aggregated message from schema issues.
+   *
+   * @param issues — the standard-schema issues, one message line each.
+   */
+  constructor(issues) {
+    super(`invalid config:
+` + issues.map((issue) => {
+      if (issue.path?.length) {
+        return `  - ${issue.message} (at ${_ValidationError.formatPath(issue.path)})`;
+      } else {
+        return `  - ${issue.message}`;
+      }
+    }).join("\n"));
+    this.issues = issues;
+  }
+  issues;
+  name = "ValidationError";
+  /**
+   * Test whether a value is a config `ValidationError`, including one from another copy of Cordis.
+   *
+   * @param error — the value to test.
+   * @returns `true` if `error` carries the global validation-error brand.
+   */
+  static is(error) {
+    return !!error?.[kValidationError];
+  }
+  /**
+   * Convert an issue path to plain property keys.
+   *
+   * @param path — the standard-schema issue path; segments may be `{ key }` objects.
+   * @returns the property keys, or an empty array when the issue has no path.
+   */
+  static normalizePath(path = []) {
+    return path.map((segment) => typeof segment === "object" ? segment.key : segment);
+  }
+  /**
+   * Format an issue path as a dotted string.
+   *
+   * @param path — the standard-schema issue path.
+   * @returns the keys joined with `.`.
+   */
+  static formatPath(path) {
+    return _ValidationError.normalizePath(path).map(String).join(".");
+  }
+};
+Object.defineProperty(ValidationError.prototype, kValidationError, {
+  value: true
+});
+var FiberState = /* @__PURE__ */ ((FiberState2) => {
+  FiberState2[FiberState2["PENDING"] = 0] = "PENDING";
+  FiberState2[FiberState2["LOADING"] = 1] = "LOADING";
+  FiberState2[FiberState2["ACTIVE"] = 2] = "ACTIVE";
+  FiberState2[FiberState2["FAILED"] = 3] = "FAILED";
+  FiberState2[FiberState2["DISPOSED"] = 4] = "DISPOSED";
+  FiberState2[FiberState2["UNLOADING"] = 5] = "UNLOADING";
+  return FiberState2;
+})(FiberState || {});
+var CordisError = class _CordisError extends Error {
+  /**
+   * @param code — the stable error code; also the default message.
+   * @param message — optional human-readable override.
+   */
+  constructor(code, message) {
+    super(message ?? _CordisError.Code[code]);
+    this.code = code;
+  }
+  code;
+};
+((CordisError2) => {
+  CordisError2.Code = {
+    INACTIVE_EFFECT: "cannot create effect on inactive context"
+  };
+})(CordisError || (CordisError = {}));
 
 // third_party/dsh-tools/packages/util/http-proxy/src/policy.ts
 var POLICY_ENV_NAMES = {
@@ -20,6 +121,17 @@ var PROXY_ENV_NAMES = [
 ];
 var OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
 var LOOPBACK_IPV4 = new RegExp(`^127\\.${OCTET}\\.${OCTET}\\.${OCTET}$`);
+
+// third_party/dsh-tools/packages/util/error/src/index.ts
+var HarnessError = class extends Error {
+  /** Stable machine-routable failure class (e.g. `RATE_LIMIT`); route on this, never by parsing `message`. */
+  code;
+  constructor(message, code, options) {
+    super(message, options);
+    this.code = code;
+    this.name = new.target.name;
+  }
+};
 
 // third_party/dsh-tools/packages/subprocess/subprocess/src/control.ts
 var SUBPROCESS_CONTROL_FD = 7;
@@ -56,7 +168,7 @@ process.once("exit", () => {
   if (defaultSpillDir === void 0) return;
   try {
     rmdirSync(defaultSpillDir);
-  } catch {
+  } catch (_spillDirKept) {
   }
 });
 
@@ -190,6 +302,7 @@ var CREATE_UNICODE_ENVIRONMENT = 1024;
 var FORMAT_MESSAGE_FROM_SYSTEM = 4096;
 var FORMAT_MESSAGE_IGNORE_INSERTS = 512;
 var JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 8192;
+var JOB_OBJECT_LIMIT_BREAKAWAY_OK = 2048;
 var JobObjectBasicAccountingInformation = 1;
 var JobObjectExtendedLimitInformation = 9;
 var JOBOBJECT_BASIC_ACCOUNTING_SIZE = 48;
@@ -200,13 +313,19 @@ var STARTUPINFOW_SIZE = 104;
 var PROCESS_INFORMATION_SIZE = 24;
 
 // third_party/dsh-tools/packages/subprocess/win32-process/src/errors.ts
-var Win32Error = class extends Error {
+var WIN32_ERROR = "WIN32_ERROR";
+var Win32Error = class extends HarnessError {
   /** Win32 function whose checked result failed. */
   api;
   /** Exact GetLastError value or direct Win32 API error code. */
   win32Code;
+  /**
+   * @param api - Win32 function whose checked result failed.
+   * @param win32Code - exact GetLastError value or direct API error code.
+   * @param detail - optional subject, such as the path the call targeted.
+   */
   constructor(api, win32Code, detail) {
-    super(`${api} failed (Win32 ${win32Code})${detail === void 0 ? "" : `: ${detail}`}`);
+    super(`${api} failed (Win32 ${win32Code})${detail === void 0 ? "" : `: ${detail}`}`, WIN32_ERROR);
     this.name = "Win32Error";
     this.api = api;
     this.win32Code = win32Code;
@@ -461,7 +580,7 @@ function createKillOnCloseJob(api) {
   if (isNullPtr(job)) throwLastError(api, "CreateJobObjectW");
   const information = Buffer.alloc(JOBOBJECT_EXTENDED_LIMIT_SIZE);
   information.writeUInt32LE(
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOBOBJECT_EXTENDED_LIMIT_FLAGS_OFFSET
   );
   if (api.setInformationJobObject(
@@ -647,6 +766,9 @@ var STANDARD_FILE_DESCRIPTORS = [0, 1, 2];
 var F_GETFD = 1;
 var F_SETFD = 2;
 var FD_CLOEXEC = 1;
+var F_GETFL = 3;
+var F_SETFL = 4;
+var O_NONBLOCK = 2048;
 var cachedExecve;
 function systemError(errno, syscall, path) {
   const uvError = -errno;
@@ -670,13 +792,20 @@ function loadLinuxExecve() {
   const nativeFcntl = libc.func(
     "int fcntl(int fd, int cmd, int arg)"
   );
-  cachedExecve = (file, argv, env, control) => {
+  cachedExecve = (file, argv, env, control, pipeFds = []) => {
     const descriptors = control === "pipe" ? [...STANDARD_FILE_DESCRIPTORS, SUBPROCESS_CONTROL_FD] : STANDARD_FILE_DESCRIPTORS;
     for (const fd of descriptors) {
       const flags = nativeFcntl(fd, F_GETFD, 0);
       if (flags === -1) throw systemError(koffi.errno(), "fcntl");
       if ((flags & FD_CLOEXEC) === 0) continue;
       if (nativeFcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) === -1) {
+        throw systemError(koffi.errno(), "fcntl");
+      }
+    }
+    for (const fd of pipeFds) {
+      const flags = nativeFcntl(fd, F_GETFL, 0);
+      if (flags === -1) throw systemError(koffi.errno(), "fcntl");
+      if ((flags & O_NONBLOCK) !== 0 && nativeFcntl(fd, F_SETFL, flags & ~O_NONBLOCK) === -1) {
         throw systemError(koffi.errno(), "fcntl");
       }
     }
@@ -723,10 +852,18 @@ function consumeLinuxLaunchRequest(requestPath) {
   const text = readFileSync(requestPath, "utf8");
   unlinkSync2(requestPath);
   const value = JSON.parse(text);
-  if (!isRecord(value) || !hasExactKeys(value, ["cwd", "env"], ["control"]) || typeof value.cwd !== "string" || !isStringRecord(value.env) || value.control !== void 0 && value.control !== "pipe") {
+  if (!isRecord(value) || !hasExactKeys(value, ["cwd", "env"], ["control", "pipeFds"]) || value.pipeFds !== void 0 && !isStdioFdList(value.pipeFds) || typeof value.cwd !== "string" || !isStringRecord(value.env) || value.control !== void 0 && value.control !== "pipe") {
     throw new Error("subprocess runner received an invalid Linux launch request");
   }
-  return { cwd: value.cwd, env: value.env, ...value.control === "pipe" ? { control: "pipe" } : {} };
+  return {
+    cwd: value.cwd,
+    env: value.env,
+    ...value.pipeFds === void 0 ? {} : { pipeFds: value.pipeFds },
+    ...value.control === "pipe" ? { control: "pipe" } : {}
+  };
+}
+function isStdioFdList(value) {
+  return Array.isArray(value) && value.every((fd) => fd === 0 || fd === 1 || fd === 2);
 }
 function writeLinuxStartupError(files, error) {
   writeFileSync(files.startupErrorPath, JSON.stringify(error), { flag: "wx", mode: 384 });
@@ -755,7 +892,7 @@ function serializeRunnerError(error) {
 // third_party/dsh-tools/packages/subprocess/subprocess-local/src/spawn-runner.ts
 var defaultInternals = {
   /* v8 ignore next -- source/built/packaged subprocess smoke executes this only in a replaceable child process. */
-  execve: (file, argv, env, control) => loadLinuxExecve()(file, argv, env, control),
+  execve: (...args) => loadLinuxExecve()(...args),
   loadWin32ProcessBindings,
   spawnCurrentTokenJobProcess,
   closeFileDescriptor: closeSync2,
@@ -813,24 +950,24 @@ function linuxPathNotFoundError(program) {
     spawnargs: []
   });
 }
-function execLinuxFile(file, argv, env, internals, control) {
+function execLinuxFile(file, argv, request, internals) {
   try {
-    return control === void 0 ? internals.execve(file, argv, env) : internals.execve(file, argv, env, control);
+    return internals.execve(file, argv, request.env, request.control, request.pipeFds);
   } catch (error) {
     if (error.code !== "ENOEXEC") throw error;
-    return control === void 0 ? internals.execve("/bin/sh", ["/bin/sh", file, ...argv.slice(1)], env) : internals.execve("/bin/sh", ["/bin/sh", file, ...argv.slice(1)], env, control);
+    return internals.execve("/bin/sh", ["/bin/sh", file, ...argv.slice(1)], request.env, request.control, request.pipeFds);
   }
 }
 function execLinuxTarget(request, argv, internals) {
   const program = argv[0];
-  if (program.includes("/")) return execLinuxFile(program, argv, request.env, internals, request.control);
+  if (program.includes("/")) return execLinuxFile(program, argv, request, internals);
   const path = request.env.PATH ?? "/usr/bin:/bin";
   let permissionFailure;
   for (const directory of path.split(":")) {
     const root = directory.startsWith("/") ? directory : `${request.cwd}${request.cwd.endsWith("/") ? "" : "/"}${directory}`;
     const candidate = `${root}${root.endsWith("/") ? "" : "/"}${program}`;
     try {
-      return execLinuxFile(candidate, argv, request.env, internals, request.control);
+      return execLinuxFile(candidate, argv, request, internals);
     } catch (error) {
       const code = error.code;
       if (code === "EACCES") {
@@ -1049,13 +1186,17 @@ var WindowsJobRunner = class {
     if (!this.resultStarted) {
       this.resultStarted = true;
       try {
-        await sendMessage(this.host, { type: "error", error: serializeRunnerError(error) });
-        this.resultDelivered = true;
-      } catch {
+        await this.deliverRunnerError(error);
+      } catch (_parentDisconnected) {
       }
     }
     this.releaseOwnedJob();
     this.finish(127);
+  }
+  /** Send `error` as the runner result and record its delivery; rejects when the parent is gone. */
+  async deliverRunnerError(error) {
+    await sendMessage(this.host, { type: "error", error: serializeRunnerError(error) });
+    this.resultDelivered = true;
   }
   releaseOwnedJob() {
     if (this.pollTimer !== void 0) clearInterval(this.pollTimer);
@@ -1065,18 +1206,18 @@ var WindowsJobRunner = class {
     if (this.jobHandle !== void 0) {
       try {
         this.internals.terminateJob(api, this.jobHandle, 1);
-      } catch {
+      } catch (_jobTerminateFailed) {
       }
       try {
         this.internals.closeHandleChecked(api, this.jobHandle, "ordinary process Job cleanup");
-      } catch {
+      } catch (_handleCloseFailed) {
       }
       this.jobHandle = void 0;
     }
     if (this.processHandle !== void 0) {
       try {
         this.internals.closeHandleChecked(api, this.processHandle, "ordinary direct process cleanup");
-      } catch {
+      } catch (_handleCloseFailed) {
       }
       this.processHandle = void 0;
     }
@@ -1106,7 +1247,7 @@ async function reportSpawnRunnerFailure(selection, error, host = process) {
   if (selection === WINDOWS_RUNNER_SELECTION) {
     try {
       await sendMessage(host, { type: "error", error: serializeRunnerError(error) });
-    } catch {
+    } catch (_parentDisconnected) {
     }
     host.exitCode = 127;
     if (host.connected) host.disconnect();
@@ -1114,9 +1255,8 @@ async function reportSpawnRunnerFailure(selection, error, host = process) {
   }
   if (selection !== void 0) {
     try {
-      const files = linuxLaunchFilesFromLocator(selection);
-      writeLinuxStartupError(files, { type: "error", error: serializeRunnerError(error) });
-    } catch {
+      writeLinuxStartupError(linuxLaunchFilesFromLocator(selection), { type: "error", error: serializeRunnerError(error) });
+    } catch (_startupErrorUnwritable) {
     }
   }
   host.exitCode = 127;

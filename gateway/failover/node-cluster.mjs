@@ -21,7 +21,7 @@ export {createBridgeStagedAdapter,catchUpSealedReplica} from './bridge-staged-ad
 export {dailyWindow} from './scheduled-window.mjs';
 
 export async function openBridgeCluster({
-  nodes,store,sourceId,calendar,dailyEvent,quota,budget,reserveTransfer,pagedSnapshot,quotaVerdict,canPrepare,
+  nodes,store,sourceId,calendar,dailyEvent,quota,budget,reserveTransfer,reserveTransferResult,pagedSnapshot,quotaVerdict,canPrepare,
   dailyOwner='node',readDailyOffer,runExternalManual,capacityEvidence,serviceCapacity,ensureReplicaGeneration,clock=Date.now,intervalMs=30000,startWake,report=()=>{},listen,tls,routeDriver,headless=false,...ingressOptions
 }){
   if(!store?.progress||typeof dailyEvent!=='function'||typeof canPrepare!=='function'||
@@ -46,11 +46,14 @@ export async function openBridgeCluster({
   });
   const publication=routeDriver&&createRoutePublication({driver:routeDriver,store,publicOrigin:ingressOptions.publicOrigin});
   const sealStore=store.seals;
-  const publishTransport=publication?publication.confirm:async ctx=>{
+  const publicIdentity=async()=>{
     const url=new URL('/.well-known/computer-bridge-route',ingressOptions.publicOrigin);
     const response=await fetch(url,{redirect:'error',cache:'no-store',signal:AbortSignal.timeout(15000)});
     if(!response.ok)throw Error('public transport is not ready');
-    const data=await response.json();
+    return response.json();
+  };
+  const publishTransport=publication?publication.confirm:async ctx=>{
+    const data=await publicIdentity();
     if(data.targetId!==ctx.targetId||data.generation!==ctx.generation||data.migrationId!==ctx.migrationId||
         !['waiting','staging','active'].includes(data.phase))throw Error('public transport identity differs');
     return data;
@@ -104,8 +107,14 @@ export async function openBridgeCluster({
     return coordinator.switch({targetId:to,migrationId,batchId,batchHead});
   };
   const cutover=createLiveQuotaCutover({nodes,readActive,now:clock,withControlLease:exclusive,enabled:true,
+    quotaWindow:{publicIdentity,update:async(windowKey,change)=>{
+      // This read/write is covered by the same durable lease as inspect().
+      const result=change(await store.progress.read(windowKey));
+      if(result.save)await store.progress.write({windowKey,...result.save});
+      return result;
+    }},
     observe:async record=>{await store.progress.write({windowKey:'controller:'+record.startedAt,...record});
-      await store.progress.write({windowKey:'controller:last',...record});},measure:n=>n.measure(n),quotaVerdict,canPrepare:prepare,perform:move,resume:move});
+      await store.progress.write({windowKey:'controller:last',...record});},measure:(n,options)=>n.measure(n,options),quotaVerdict,canPrepare:prepare,perform:move,resume:move});
 
   const readStatus=async()=>{
     const state=await coordinator.readStatus();
@@ -195,10 +204,17 @@ export async function openBridgeCluster({
       }
       if(processing(job)&&job.kind==='manual')return {switchResult:{status:'manual_replication'},syncResult:job};
       if(processing(job)&&job.kind==='daily'){
+        if(job.writer)return {switchResult:await cutover.inspect(),syncResult:job};
         if(job.offer)switchResult=await act(job.offer);
         return {switchResult:switchResult??{status:'daily_sync'},syncResult:job};
       }
     }else if(event||processing(marked)||(await store.progress.read('daily:queued'))?.status==='queued'){
+      if(processing(marked)&&marked.writer){
+        // The same writer lease serializes quota cutover and transfer slices.
+        // Keep a cutover (including lost activation replies) ahead of copying.
+        switchResult=await cutover.inspect();
+        if(switchResult.decision||(await readActive()).migrating)return {switchResult,syncResult:marked};
+      }
       const peers=async active=>({source:await peer(nodes.find(n=>n.id===active.id),active.generation),
         replicas:await Promise.all(nodes.filter(n=>n.id!==active.id).map(n=>peer(n,active.generation+1)))});
       const save=j=>saveDailyJob(store.progress,j);
@@ -206,32 +222,46 @@ export async function openBridgeCluster({
         const j=await selectDailyJob(store.progress,calendar,event);
         if(!processing(j))return j;
         try{
-          const dailyDeps={nodes,authority:{read:readActive},clock,calendar,peers,recordIo:x=>store.progress.write({...x,windowKey:'io:'+x.batchId+':'+x.id}),ensureReplicaGeneration,capacityEvidence,serviceCapacity:capacity,quota,reserveTransfer};
+          const dailyDeps={nodes,authority:{read:readActive},currentWriter:readActive,clock,calendar,peers,recordIo:x=>store.progress.write({...x,windowKey:'io:'+x.batchId+':'+x.id}),ensureReplicaGeneration,capacityEvidence,serviceCapacity:capacity,quota,reserveTransfer,reserveTransferResult};
           if(!j.windowKey||calendar.windowKey(clock())!==j.windowKey||(calendar.billingWindow?.(clock())??calendar.windowKey(clock()))!==j.billingDay)
             await closeDailyWindow(j,dailyDeps);
+          else if(j.wakeAt>clock()&&(!j.writer||(await readActive()).generation===j.writer.generation))return j;
           else for(let i=0;i<32&&processing(j);i++){
+            const before=j.writer;
             await advanceDaily(j,dailyDeps);
             await save(j);
-            if(j.offer||j.stage==='awaiting_service_capacity')break;
+            if(j.offer||j.wakeAt||j.stage==='awaiting_service_capacity'||!before&&j.writer)break;
           }
           delete j.error;
         }catch(e){j.error=String(e.message).slice(0,140);j.status='retrying';}
         await save(j);return j;
       });
       if(job?.offer&&processing(job))switchResult=await act(job.offer);
+      if(processing(job)&&job.writer&&!switchResult)switchResult=await cutover.inspect();
       syncResult=switchResult?.status==='reconsidering_idle_candidates'?await readDailyJob(store.progress):job;
       if(processing(job))return {switchResult:switchResult??{status:'daily_sync'},syncResult};
       const queued=await store.progress.read('daily:queued');
       if(queued?.status==='queued')return {switchResult:{status:'daily_queued',batchId:queued.id},syncResult};
     }
-    switchResult=await cutover.inspect();
+    switchResult??=await cutover.inspect();
     return {switchResult,syncResult};
   }).finally(()=>{work=undefined;});
-  const schedule=()=>{if(!stopping)void tick().then(report,e=>report({error:e.name}));};
-  const stopWake=headless?null:startWake?await startWake(schedule,intervalMs):(()=>{
-    const timer=setInterval(schedule,intervalMs);return ()=>clearInterval(timer);
-  })();
-  if(!headless)schedule();
+  let timer;
+  const schedule=async()=>{
+    if(stopping)return;
+    const started=clock();
+    const result=await tick().catch(e=>({error:e.name}));
+    report(result);
+    if(stopping||startWake)return;
+    const job=result.syncResult;
+    // Keep the normal inspection cadence for a live writer. A paused
+    // batch with no other work can sleep until its own durable deadline.
+    const normal=started+intervalMs;
+    const next=!job?.wakeAt?normal:job.writer?Math.min(normal,job.wakeAt):job.wakeAt;
+    timer=setTimeout(schedule,Math.max(1,next-clock()));
+  };
+  const stopWake=headless?null:startWake?await startWake(schedule,intervalMs):()=>clearTimeout(timer);
+  if(!headless)void schedule();
   return {server,tick,readStatus,sync,switch:switchTo,close:async()=>{
     stopping=true;await stopWake?.();await work?.catch(()=>{});
     if(ingress){

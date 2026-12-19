@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "computer-bridge"
-version = "0.2.8a0"
+version = "0.2.8b0"
 description = "Local computer tools and optional research modules for GPT and Dot"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
@@ -21,6 +21,7 @@ cs = "computer_bridge.cli:chat_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/computer_bridge"]
+artifacts = ["src/computer_bridge/native/cua-resources/*.zip"]
 
 [tool.hatch.build]
 exclude = ["**/node_modules/**", "**/__pycache__/**", "**/*.pyc"]

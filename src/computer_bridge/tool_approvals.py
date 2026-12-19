@@ -77,12 +77,20 @@ class ToolApprovals:
         path = self.path(identity)
         if decision["decision"] == "allowed-once" and path.is_file():
             original = json.loads(path.read_text(encoding="utf-8"))
+            if original["method"] == "computer.module_call" and original["params"].get("_cua_scope"):
+                parameters = original["params"]
             if (original["method"] == "computer.transfer" and original["expires_at"] > time.time()
                     and (original["fingerprint"], original["caller"], original["revision"]) == (
                         decision["fingerprint"], decision["caller"], decision["revision"])):
                 parameters = {**original["params"], "_tool_revision": original["revision"]}
         reply = await self.receipts.execute({**decision, "params": parameters, "retain_result": True}, perform)
         return {"_tool_error": reply["error"]} if "error" in reply else reply["result"]
+
+    def cancel_desktop(self) -> None:
+        for path in self.directory.glob("*.json"):
+            request = json.loads(path.read_text(encoding="utf-8"))
+            if request["method"] in {"computer.module_call", "computer.module_tools"} and request["params"].get("module") == "cua":
+                self.expire(path.stem)
 
     def close(self) -> None:
         for timer in self.expiry.values():

@@ -1,6 +1,9 @@
 /** Bridge protocol only. File storage and text windows are the original DSH implementations. */
+import {nativeScheduler} from './native-schedule.ts';
 import {Context} from '@deepseek-ai/cordis';
-import {LocalFileSystem} from '@deepseek-ai/dsh-fs-local';
+import {SandboxedFileSystem} from '@deepseek-ai/dsh-fs-sandbox';
+import {isPathUnder} from '@deepseek-ai/dsh-fs-sandbox/containment';
+import {writableRoots} from '@deepseek-ai/dsh-sandbox';
 import {LocalSubprocessRuntime} from '@deepseek-ai/dsh-subprocess-local';
 import {createInterface} from 'node:readline';
 import {resolve} from 'node:path';
@@ -12,7 +15,8 @@ import {runRipgrep, RAW_OUTPUT_MAX_BYTES, SEARCH_GRACE_MS, SEARCH_STDERR_MAX_BYT
 
 globalThis.console = new Console({stdout: process.stderr, stderr: process.stderr});
 const ctx = new Context();
-await ctx.plugin(LocalFileSystem, {cwd: process.cwd()});
+ctx.provide('sandboxPolicy',{defaultMode:'read-only',resolve:()=>({mode:'read-only'})});
+await ctx.plugin(SandboxedFileSystem, {cwd: process.cwd()});
 await ctx.plugin(LocalSubprocessRuntime);
 const fs = ctx.fs;
 
@@ -41,10 +45,16 @@ async function execute({operation, path, args}: Request) {
       stderr: child.collected.stderr?.readFrom(0).text ?? ''};
   }
   const target = await fs.resolve(path);
-  if (operation === 'write') return fs.writeText(target, args.text);
+  if (operation === 'check_write') {
+    for(const root of writableRoots(args.policy))if(await isPathUnder(target.targetKey,root))return {};
+    throw Object.assign(new Error('沙盒不允许写入：'+path), {code:'FS_SANDBOX_DENIED'});
+  }
+  if (operation === 'write') return args.base64===undefined
+    ? fs.writeText(target, args.text, undefined, undefined, args.policy)
+    : fs.writeBytes(target, Buffer.from(args.base64,'base64'), undefined, undefined, args.policy);
   if (operation === 'edit') return fs.editText(target, {
     oldString: args.old, newString: args.new, replaceAll: args.all === true,
-  });
+  }, undefined, undefined, args.policy);
   if (operation === 'list') return {entries: (await fs.listDir(target)).map(entry => ({
     path: fs.processPath(entry.target), directory: entry.type === 'directory',
   }))};
@@ -98,11 +108,27 @@ async function execute({operation, path, args}: Request) {
   return result;
 }
 
+const scheduler = await nativeScheduler(ctx);
+type Message = Request & {id:number};
+const send = (request:Message, value:any)=>process.stdout.write(JSON.stringify({id:request.id,...value})+'\n');
+let pending:Message[]=[];
+const batches=new Set<Promise<void>>();
+function flush(){
+  const calls=pending;pending=[];
+  if(!calls.length)return;
+  const work=scheduler.batch(calls,execute,send).finally(()=>batches.delete(work));
+  batches.add(work);
+}
 try {
-  for await (const line of createInterface({input: process.stdin, crlfDelay: Infinity})) {
-    try { process.stdout.write(JSON.stringify({result: await execute(JSON.parse(line))}) + '\n'); }
-    catch (error) { const failure = error as Error & {code?: string}; process.stdout.write(JSON.stringify({error: {
-      code: failure.code ?? failure.name, message: failure.message,
-    }}) + '\n'); }
+  for await (const line of createInterface({input:process.stdin,crlfDelay:Infinity})) {
+    const request:Message=JSON.parse(line);
+    if(request.operation==='schedule'){
+      send(request,{result:scheduler.mode(request.args.operation,request.path,request.args.payload)});
+    } else {
+      pending.push(request);
+      if(pending.length===1)setImmediate(flush);
+    }
   }
+  flush();
+  await Promise.all(batches);
 } finally { await ctx.fiber.dispose(); }

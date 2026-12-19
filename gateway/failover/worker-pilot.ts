@@ -1,5 +1,5 @@
 import {assertStagedKeyset} from './staged-keyset';
-import {pageModule,anonymousNotice,socketModule,publicProgress,routePath,progressPath,waitingResponse,StagedStreams,syncNotice,type RouteIdentity} from '../src/staged-availability';
+import {pageModule,anonymousNotice,socketModule,publicProgress,publicRouteIdentity,routePath,progressPath,waitingResponse,StagedStreams,syncNotice,type RouteIdentity} from '../src/staged-availability';
 import {isWorkbenchNavigation} from '../src/workbench_reconnect';
 import {cowReplicaSnapshot} from './cow-replica-snapshot';
 import {reconcileRegistrations} from './legacy-registrations';
@@ -275,7 +275,7 @@ export class FailoverPilotHub extends DurableObject<PilotEnv>{
     const g=this.gate,view=this.admission();
     if(u.pathname===routePath&&request.method==='GET'){
       const route=g.route??(g.phase==='active'&&this.env.BRIDGE_NODE_ID?{targetId:this.env.BRIDGE_NODE_ID,generation:g.epoch,migrationId:g.staged?.migrationId??null}:null);
-      return route?json({...route,phase:g.phase==='standby'?'waiting':g.phase,...(g.sync?{batchId:g.sync.batchId}:{})}):blocked();
+      return route?json(publicRouteIdentity(route,g)):blocked();
     }
     if(u.pathname===progressPath&&request.method==='GET')return publicProgress(view);
     const module=socketModule(u.pathname);

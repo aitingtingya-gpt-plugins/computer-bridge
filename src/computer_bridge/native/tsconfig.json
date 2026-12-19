@@ -1,8 +1,34 @@
 {
   "compilerOptions": {
-    "target":"ES2022", "module":"ESNext", "moduleResolution":"Bundler",
-    "strict":true, "skipLibCheck":true, "noEmit":true, "types":["node"],
-    "typeRoots":["../../../gateway/node_modules/@types"]
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": [
+      "node"
+    ],
+    "typeRoots": [
+      "../../../gateway/node_modules/@types"
+    ],
+    "allowImportingTsExtensions": true,
+    "paths": {
+      "@deepseek-ai/dsh-lazy-require": [
+        "./third_party/dsh/packages/util/lazy-require/src/index.ts"
+      ],
+      "@deepseek-ai/dsh-win32-process": [
+        "./third_party/dsh/packages/subprocess/win32-process/src/index.ts"
+      ],
+      "@deepseek-ai/dsh-error": [
+        "./third_party/dsh/packages/util/error/src/index.ts"
+      ]
+    }
   },
-  "files":["runner.ts","html.ts","policy.ts","unsupported-linux.ts","upstream.d.ts"]
+  "files": [
+    "runner.ts",
+    "html.ts",
+    "unsupported-linux.ts",
+    "upstream.d.ts"
+  ]
 }

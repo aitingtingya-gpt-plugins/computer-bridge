@@ -15,16 +15,16 @@ from pathlib import Path
 import httpx2
 
 from .common import Error, Json, save
+from .cua_components import install_component, VERSION as CUA_VERSION
 
 
 def install(config: Path) -> Json:
     node = os.environ.get("COMPUTER_BRIDGE_NODE") or shutil.which("node")
-    if (
-        node
-        and int(subprocess.check_output([node, "--version"], text=True).strip().lstrip("v").split(".")[0])
-        < 24
-    ):
-        node = None
+    if node:
+        version = subprocess.check_output([node, "--version"], text=True).strip().lstrip("v")
+        parts = tuple(map(int, version.split("-", 1)[0].split(".")))
+        if not ((24, 22, 3) <= parts < (25,) or parts >= (26, 13, 1)):
+            node = None
     if not node:
         system = "win" if os.name == "nt" else "darwin"
         architecture = "arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "x64"
@@ -74,7 +74,7 @@ def install(config: Path) -> Json:
         candidates.append(Path(npm).resolve())
     entry = next((p for p in candidates if p.is_file()), None)
     if entry is None:
-        raise Error("npm_missing", "请安装包含 npm 的 Node.js 24+ 发行版")
+        raise Error("npm_missing", "请安装包含 npm 的 Node.js ^24.22.3 或 >=26.13.1 发行版")
     runtime = Path(__file__).parent / "native"
     subprocess.run(
         [str(executable), str(entry), "ci", "--omit=dev", "--no-audit", "--no-fund"],
@@ -87,5 +87,9 @@ def install(config: Path) -> Json:
 
     settings = json.loads(config.read_text(encoding="utf-8"))
     settings["native_node"] = str(executable)
+    helper = install_component()
+    if helper:
+        settings["cua_helper"] = str(helper)
     save(config, settings)
-    return {"installed": True, "node": str(executable), "sandbox_source": "DeepSeek Harness"}
+    return {"installed": True, "node": str(executable), "sandbox_source": "DeepSeek Harness",
+            "cua_version": CUA_VERSION if helper else None, "cua_helper": str(helper) if helper else None}

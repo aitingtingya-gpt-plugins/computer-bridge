@@ -77,7 +77,7 @@ export function createPagesClusterConfiguration(settings, {policy, dnsToken, pag
     ...policy, publicOrigin: settings.publicOrigin, sourceId: settings.sourceId, statePath: settings.statePath,
     intervalMs: settings.intervalMs ?? 30000, routeDriver,
     nodes: settings.nodes.map(n => ({id: n.id, pool: n.accountId,
-      dimensions: policy.dimensions(n), measure: () => policy.measure(n),
+      dimensions: policy.dimensions(n), measure: (_node, options) => policy.measure(n, options), billingWindow:policy.calendar.billingWindow,
       businessReplica: generation => replica(n.id, generation)})),
     canPrepare: async (n, generation) => {
       const status = await peer(n.id, generation).status();

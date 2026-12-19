@@ -126,11 +126,17 @@ export function createStableIngress({
       if (session.backend !== backend) return;
       session.backend = null;
     };
-    backend.on('error',()=>{
-      if(session.rebind&&session.backend===backend)
-        session.client.close(1011,'Device origin transport unavailable');
+    // A subscribed chat socket is receive-only. Without a close the browser
+    // would keep waiting on a dead upstream until another cutover.
+    const chatSocket=context.url.pathname==='/chat/live';
+    const disconnected=code=>{
+      if(session.backend===backend){
+        if(session.rebind)session.client.close(1011,'Device origin transport unavailable');
+        else if(chatSocket)session.client.close(code===1012?1012:1011,'Reconnect chat');
+      }
       clear();
-    });
+    };
+    backend.on('error',()=>disconnected(1011));
     const deny = code => {
       if (session.backend !== backend) return;
       clear();
@@ -139,29 +145,25 @@ export function createStableIngress({
     backend.on('unexpected-response', (_request,response) => {
       const code = ({401:4401,403:4403,404:4404})[response.statusCode];
       if (code) deny(code);
-      else {
-        if(session.rebind&&session.backend===backend)
-          session.client.close(1011,'Device origin transport unavailable');
-        clear();
-      }
+      else disconnected(code);
       response.destroy();
       backend.terminate();
     });
     backend.on('close', code => {
       clearTimeout(handshake);
       if ([1008,4401,4403,4404].includes(code)) deny(code);
-      else {
-        if(session.rebind&&session.backend===backend)
-          session.client.close(1011,'Device origin transport unavailable');
-        clear();
-      }
+      else disconnected(code);
     });
     backend.on('message', (data, isBinary) => {
       if (session.backend !== backend || session.client.readyState !== WebSocket.OPEN) return;
       if (!canPass({...session.context,kind:'ws-out',provider,data,isBinary})) return;
       if (!isBinary) {
         try {
-          const type=JSON.parse(data.toString())?.type;
+          const frame=JSON.parse(data.toString()),type=frame?.type;
+          // Only the sync signal from the current chat origin may cross this
+          // boundary. Migration and routing messages belong to the controller.
+          if(chatSocket&&type==='bridge.failover.progress'&&frame.progress?.stage==='sync')
+            return envelope(session.client,{type,progress:{stage:'sync'}});
           if (type?.startsWith('bridge.failover.')) return;
           if(type==='hello_ack'&&session.rebind)clearTimeout(handshake);
         } catch { /* An upstream business frame need not be JSON. */ }

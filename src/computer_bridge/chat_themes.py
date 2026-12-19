@@ -91,7 +91,7 @@ def theme_style(name: str) -> BaseStyle:
         "dialog frame.label": f"{accent} bold", "dialog frame.border": border,
         "button": f"bg:{panel} {foreground}", "button.focused": f"bg:{selection} {foreground} bold",
         "chat-choice": f"bg:{panel} {foreground}", "chat-choice.selected": f"bg:{selection} {foreground} bold",
-        "chat-choice.time": muted,
+        "chat-choice.time": muted, "search.match": f"{accent} bold underline",
         "md.heading": f"{heading} bold", "md.strong": f"{user} bold", "md.quote": muted,
         "md.code": user, "md.math": assistant, "md.math_hint": muted,
         "md.link": f"{accent} underline",

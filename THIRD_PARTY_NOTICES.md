@@ -68,12 +68,21 @@ license and source paths, excerpt boundaries, and hashes are preserved in
 `gateway/src/chat_module/interaction/vendor/`. Computer Bridge provides its own
 persistence, event delivery, and human review; the DSH runtime is not imported.
 
-## Optional external Cua Driver
+## DeepSeek Harness tools and Computer Use
 
-The device adapter uses unmodified DeepSeek Harness MIT sources from
-`b830ec950faba0a46dda564be3e2d854afed94f1`. The checked-in source inventory
-and license accompany the local Node entry point in `native/DSH_CUA.json` and
-`native/third_party/dsh-cua/LICENSE`. The Cua Driver executable is not distributed.
+The computer runtime uses selected MIT-licensed sources from DeepSeek Harness
+`dsh-v0.3.0-rc.2` (commit `3c8592f5417a5cb74e52832ac656260f3a3b58ee`).
+The sandbox, tools, Computer Use and terminal inventories are in
+`src/computer_bridge/native/{UPSTREAM,DSH_TOOLS,DSH_CUA,DSH_TERMINAL}.json`.
+Each source tree retains the upstream license. The Bridge entry points configure
+the providers and map their packaged entry paths.
+
+Client installers include the original native components from
+`@deepseek-ai/dsh-cua-macos` and `@deepseek-ai/dsh-cua-windows` 0.3.0-rc.2
+(MIT, copyright 2026 DeepSeek). Package URLs, integrity digests and the native
+file inventory are in `native/DSH_CUA_PLATFORMS.json`. The macOS application
+carries its icon, cua-driver and frame-forwarding licenses under
+`Contents/Resources`. Older clients can still connect to their own Cua Driver.
 
 The optional in-browser PDF reader uses Mozilla PDF.js (pdfjs-dist 6.5.438, Apache-2.0). Its distribution and the notices for its character maps, fonts, color profiles, and decoders are installed alongside the reader in preview/v1/pdf-6.5.438/LICENSE.txt. The viewer loads these resources from the same Bridge origin.
 

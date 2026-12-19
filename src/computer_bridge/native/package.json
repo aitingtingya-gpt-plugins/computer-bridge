@@ -1,23 +1,29 @@
 {
   "name": "computer-bridge-native",
-  "version": "0.2.8-alpha",
+  "version": "0.2.8-beta",
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": "^24.22.3 || >=26.13.1"
   },
   "scripts": {
     "build": "node build.mjs && node build-tools.mjs && node build-cua.mjs"
   },
   "dependencies": {
-    "@deepseek-ai/cordis": "4.0.5",
-    "@deepseek-ai/schemastery": "3.18.5",
+    "@deepseek-ai/cordis": "4.2.0",
+    "@deepseek-ai/cosmokit": "1.10.0",
+    "@deepseek-ai/schemastery": "3.20.0",
     "@joplin/turndown-plugin-gfm": "1.0.68",
     "@modelcontextprotocol/client": "2.2.0",
+    "@modelcontextprotocol/server": "2.2.0",
     "@vscode/ripgrep": "1.18.0",
     "@xterm/addon-serialize": "0.14.0",
     "@xterm/headless": "6.0.0",
+    "acorn": "8.18.0",
+    "acorn-walk": "8.3.5",
+    "birpc": "4.2.0",
     "chokidar": "5.0.0",
+    "diff": "9.0.0",
     "koffi": "3.1.1",
     "node-pty": "1.2.0-beta.15",
     "sharp": "0.35.5",

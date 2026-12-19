@@ -73,8 +73,7 @@ import * as cordis_star from "@deepseek-ai/cordis";
 // node_modules/@deepseek-ai/cordis/src/fiber.ts
 import { defineProperty, isNullable } from "@deepseek-ai/cosmokit";
 var kValidationError = /* @__PURE__ */ Symbol.for("ValidationError");
-var ValidationError = class extends TypeError {
-  name = "ValidationError";
+var ValidationError = class _ValidationError extends TypeError {
   /**
    * Build the aggregated message from schema issues.
    *
@@ -83,12 +82,42 @@ var ValidationError = class extends TypeError {
   constructor(issues) {
     super(`invalid config:
 ` + issues.map((issue) => {
-      if (issue.path) {
-        return `  - ${issue.message} (at ${issue.path.join(".")})`;
+      if (issue.path?.length) {
+        return `  - ${issue.message} (at ${_ValidationError.formatPath(issue.path)})`;
       } else {
         return `  - ${issue.message}`;
       }
     }).join("\n"));
+    this.issues = issues;
+  }
+  issues;
+  name = "ValidationError";
+  /**
+   * Test whether a value is a config `ValidationError`, including one from another copy of Cordis.
+   *
+   * @param error — the value to test.
+   * @returns `true` if `error` carries the global validation-error brand.
+   */
+  static is(error) {
+    return !!error?.[kValidationError];
+  }
+  /**
+   * Convert an issue path to plain property keys.
+   *
+   * @param path — the standard-schema issue path; segments may be `{ key }` objects.
+   * @returns the property keys, or an empty array when the issue has no path.
+   */
+  static normalizePath(path = []) {
+    return path.map((segment) => typeof segment === "object" ? segment.key : segment);
+  }
+  /**
+   * Format an issue path as a dotted string.
+   *
+   * @param path — the standard-schema issue path.
+   * @returns the keys joined with `.`.
+   */
+  static formatPath(path) {
+    return _ValidationError.normalizePath(path).map(String).join(".");
   }
 };
 Object.defineProperty(ValidationError.prototype, kValidationError, {
@@ -183,6 +212,76 @@ function proxyEnvironmentForChild() {
 // third_party/dsh-tools/packages/subprocess/subprocess/src/types.ts
 var DSH_ENV_PREFIX = "DSH_";
 
+// third_party/dsh-tools/packages/util/error/src/index.ts
+var HarnessError = class extends Error {
+  /** Stable machine-routable failure class (e.g. `RATE_LIMIT`); route on this, never by parsing `message`. */
+  code;
+  constructor(message, code, options) {
+    super(message, options);
+    this.code = code;
+    this.name = new.target.name;
+  }
+};
+function errorMessage(error) {
+  try {
+    if (error instanceof Error) return error.message;
+    if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") {
+      return error.message;
+    }
+    return renderValue(error);
+  } catch {
+    return "<unprintable thrown value>";
+  }
+}
+function renderValue(value) {
+  if (typeof value !== "object" || value === null) return String(value);
+  let json;
+  try {
+    json = JSON.stringify(value);
+  } catch (_unrepresentable) {
+  }
+  return typeof json === "string" ? json : "<unrepresentable thrown value>";
+}
+
+// third_party/dsh-tools/packages/subprocess/subprocess/src/error.ts
+var SubprocessError = class extends HarnessError {
+  code;
+  /**
+   * @param message - names the process operation and the safe next step.
+   * @param code - the failure class consumers route on.
+   * @param options - standard `cause` chaining; foreign errno and Win32 codes stay there and in `message`.
+   */
+  constructor(message, code, options) {
+    super(message, code, options);
+    this.name = "SubprocessError";
+    this.code = code;
+  }
+};
+var SubprocessExecutableNotFoundError = class extends SubprocessError {
+  /**
+   * @param message - provider-specific lookup diagnostic.
+   * @param options - original provider failure, when available.
+   */
+  constructor(message, options) {
+    super(message, "SUBPROCESS_EXECUTABLE_NOT_FOUND", options);
+    this.name = "SubprocessExecutableNotFoundError";
+  }
+};
+function subprocessSpawnFailure(error, program) {
+  if (!(error instanceof Error) || error instanceof HarnessError) return error;
+  const errno = error.code;
+  if (typeof errno !== "string") return error;
+  const detail = error.message;
+  if (errno === "ENOENT") {
+    return new SubprocessError(
+      `cannot start ${JSON.stringify(program)}: the program or the working directory does not exist (${detail})`,
+      "SUBPROCESS_SPAWN_NOT_FOUND",
+      { cause: error }
+    );
+  }
+  return new SubprocessError(`cannot start ${JSON.stringify(program)}: ${detail}`, "SUBPROCESS_SPAWN_FAILED", { cause: error });
+}
+
 // third_party/dsh-tools/packages/subprocess/subprocess/src/index.ts
 var SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i;
 function scrubbedParentEnv() {
@@ -199,16 +298,6 @@ function scrubbedParentEnv() {
 var SubprocessRuntime = class extends cordis_exports.Service {
   constructor(ctx2) {
     super(ctx2, "subprocess");
-  }
-};
-var SubprocessExecutableNotFoundError = class extends Error {
-  /**
-   * @param message - provider-specific lookup diagnostic.
-   * @param options - original provider failure, when available.
-   */
-  constructor(message, options) {
-    super(message, options);
-    this.name = "SubprocessExecutableNotFoundError";
   }
 };
 
@@ -552,7 +641,11 @@ function readLinuxTerminalDevice(internals, pid, ttyDevice, tid) {
     return void 0;
   }
 }
-function linuxProcessGroupHasLiveMembers(processGroupId, internals = DEFAULT_INTERNALS) {
+function linuxProcessGroupLiveMember(processGroupId, knownMember, internals = DEFAULT_INTERNALS) {
+  if (knownMember !== void 0) {
+    const known = readLinuxStat(internals, knownMember);
+    if (known?.pgrp === processGroupId && !quiescent(known.state)) return knownMember;
+  }
   let entries;
   try {
     entries = internals.readDir("/proc");
@@ -565,7 +658,7 @@ function linuxProcessGroupHasLiveMembers(processGroupId, internals = DEFAULT_INT
     const stat2 = readLinuxStat(internals, Number(entry));
     if (stat2?.pgrp !== processGroupId) continue;
     matched = true;
-    if (!/^[ZXx]$/.test(stat2.state)) return true;
+    if (!quiescent(stat2.state)) return stat2.pid;
   }
   return matched ? false : void 0;
 }
@@ -812,7 +905,7 @@ process.once("exit", () => {
   if (defaultSpillDir === void 0) return;
   try {
     rmdirSync(defaultSpillDir);
-  } catch {
+  } catch (_spillDirKept) {
   }
 });
 function reportSpillFailureToStderr(error, label) {
@@ -935,7 +1028,7 @@ var OutputCollector = class {
     if (file !== void 0) {
       try {
         unlinkSync(file);
-      } catch {
+      } catch (_spillUnlinkFailed) {
       }
     }
   }
@@ -1029,7 +1122,7 @@ function signalTree(platform, pid, sig, child, taskkill) {
   } catch {
     try {
       child.kill(sig);
-    } catch {
+    } catch (_childAlreadyExited) {
     }
   }
 }
@@ -1041,13 +1134,15 @@ function validateSubprocessSpec(spec) {
     let reason = "aborted";
     try {
       reason = String(spec.signal.reason ?? reason);
-    } catch {
+    } catch (_reasonNotStringifiable) {
     }
-    throw new Error(`aborted before spawn: ${reason}`);
+    const error = new Error(`aborted before spawn: ${reason}`);
+    error.name = "AbortError";
+    throw error;
   }
   const [program] = spec.argv;
   if (program === void 0 || program.length === 0) {
-    throw new Error("invalid argv: expected a non-empty program name at argv[0]");
+    throw new SubprocessError("invalid argv: expected a non-empty program name at argv[0]", "SUBPROCESS_INVALID_ARGV");
   }
 }
 function directChildResult(child) {
@@ -1065,10 +1160,11 @@ function directChildResult(child) {
     });
   });
 }
-function fallbackOwner(platform, pid, child, taskkill, linuxGroupHasLiveMembers, direct) {
+function fallbackOwner(platform, pid, child, taskkill, linuxGroupLiveMember, direct) {
   let stopped = false;
   let directSettled = false;
   let observation;
+  let liveMember;
   void direct.then(
     () => {
       directSettled = true;
@@ -1082,7 +1178,11 @@ function fallbackOwner(platform, pid, child, taskkill, linuxGroupHasLiveMembers,
     if (platform === "win32") return child.exitCode === null && child.signalCode === null;
     try {
       process.kill(-pid, 0);
-      if (directSettled && platform === "linux" && linuxGroupHasLiveMembers(pid) === false) return false;
+      if (directSettled && platform === "linux") {
+        const member = linuxGroupLiveMember(pid, liveMember);
+        if (member === false) return false;
+        if (member !== void 0) liveMember = member;
+      }
       return true;
     } catch (error) {
       const code = error.code;
@@ -1297,7 +1397,7 @@ function spawnSubprocess(spec, internals = {}) {
     pid,
     child,
     internals.taskkill ?? taskkillProcessTree,
-    internals.linuxProcessGroupHasLiveMembers ?? linuxProcessGroupHasLiveMembers,
+    internals.linuxProcessGroupLiveMember ?? linuxProcessGroupLiveMember,
     direct
   );
   return bindManagedProcess(spec, {
@@ -1324,6 +1424,9 @@ var STANDARD_FILE_DESCRIPTORS = [0, 1, 2];
 var F_GETFD = 1;
 var F_SETFD = 2;
 var FD_CLOEXEC = 1;
+var F_GETFL = 3;
+var F_SETFL = 4;
+var O_NONBLOCK = 2048;
 var cachedExecve;
 function systemError(errno, syscall, path) {
   const uvError = -errno;
@@ -1347,13 +1450,20 @@ function loadLinuxExecve() {
   const nativeFcntl = libc.func(
     "int fcntl(int fd, int cmd, int arg)"
   );
-  cachedExecve = (file, argv, env, control) => {
+  cachedExecve = (file, argv, env, control, pipeFds = []) => {
     const descriptors = control === "pipe" ? [...STANDARD_FILE_DESCRIPTORS, SUBPROCESS_CONTROL_FD] : STANDARD_FILE_DESCRIPTORS;
     for (const fd of descriptors) {
       const flags = nativeFcntl(fd, F_GETFD, 0);
       if (flags === -1) throw systemError(koffi.errno(), "fcntl");
       if ((flags & FD_CLOEXEC) === 0) continue;
       if (nativeFcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) === -1) {
+        throw systemError(koffi.errno(), "fcntl");
+      }
+    }
+    for (const fd of pipeFds) {
+      const flags = nativeFcntl(fd, F_GETFL, 0);
+      if (flags === -1) throw systemError(koffi.errno(), "fcntl");
+      if ((flags & O_NONBLOCK) !== 0 && nativeFcntl(fd, F_SETFL, flags & ~O_NONBLOCK) === -1) {
         throw systemError(koffi.errno(), "fcntl");
       }
     }
@@ -1454,23 +1564,26 @@ function deserializeRunnerError(serialized) {
 }
 function cleanupLinuxLaunchFiles(files) {
   try {
-    if (lstatSync(files.directory).isSymbolicLink()) {
-      unlinkSync2(files.directory);
-      return;
-    }
-    for (const path of [
-      files.requestPath,
-      files.startupErrorPath
-    ]) {
-      try {
-        unlinkSync2(path);
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
-      }
-    }
-    rmdirSync2(files.directory);
-  } catch {
+    removeLinuxLaunchFiles(files);
+  } catch (_residueRetained) {
   }
+}
+function removeLinuxLaunchFiles(files) {
+  if (lstatSync(files.directory).isSymbolicLink()) {
+    unlinkSync2(files.directory);
+    return;
+  }
+  for (const path of [
+    files.requestPath,
+    files.startupErrorPath
+  ]) {
+    try {
+      unlinkSync2(path);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  rmdirSync2(files.directory);
 }
 
 // third_party/dsh-tools/packages/subprocess/subprocess-local/src/runner-launch.ts
@@ -1800,9 +1913,11 @@ ${result.stderr}`;
   }
   terminateForHostExit() {
     if (this.stopped) return;
-    try {
-      if (this.direct.running()) this.direct.signal("SIGKILL");
-    } catch {
+    if (this.direct.running()) {
+      try {
+        this.direct.signal("SIGKILL");
+      } catch (_directSignalFailed) {
+      }
     }
     try {
       this.runSync(this.systemctl, [
@@ -1812,7 +1927,7 @@ ${result.stderr}`;
         "--signal=SIGKILL",
         this.unit
       ], { env: managerEnvironment(), stdio: "ignore", timeout: SYSTEMCTL_TIMEOUT_MS });
-    } catch {
+    } catch (_scopeKillFailed) {
     }
   }
   observeRequestConsumption() {
@@ -1848,7 +1963,7 @@ ${result.stderr}`;
         stdio: "ignore",
         timeout: SYSTEMCTL_TIMEOUT_MS
       });
-    } catch {
+    } catch (_scopeStopFailed) {
     }
   }
   parseUnitState(stdout) {
@@ -2008,7 +2123,7 @@ function directOutcome(child, startup) {
 function signalLinuxDirectProcess(pid, send2) {
   try {
     if (send2()) return true;
-  } catch {
+  } catch (_signalFailed) {
   }
   try {
     process.kill(pid, 0);
@@ -2021,7 +2136,7 @@ function signalChildGroup(child, signal) {
   let groupSignalled = false;
   try {
     groupSignalled = process.kill(-child.pid, signal);
-  } catch {
+  } catch (_groupSignalFailed) {
   }
   if (groupSignalled && signal === "SIGTERM") return true;
   return signalLinuxDirectProcess(child.pid, () => process.kill(child.pid, signal));
@@ -2053,9 +2168,11 @@ function prepareLinuxTerminalScope(spec, targetEnv, literalArgv, internals = {})
 }
 function launchLinuxScope(spec, targetEnv, literalArgv, internals = {}) {
   const invocation = internals.runnerInvocation ?? spawnRunnerInvocation();
+  const stdio = runnerStdio(spec, false);
   const files = createLinuxLaunchFiles({
     cwd: spec.cwd,
     env: targetEnv,
+    pipeFds: stdio.slice(0, 3).flatMap((disposition, fd) => disposition === "pipe" ? [fd] : []),
     ...spec.stdio.control === void 0 ? {} : { control: spec.stdio.control }
   });
   const startup = new LinuxScopeStartup(files, "subprocess");
@@ -2070,7 +2187,7 @@ function launchLinuxScope(spec, targetEnv, literalArgv, internals = {}) {
     ), {
       cwd: process.cwd(),
       env: runnerEnvironment(files.requestPath, invocation),
-      stdio: runnerStdio(spec, false),
+      stdio,
       detached: true
     });
   } catch (error) {
@@ -2157,6 +2274,7 @@ import { devNull } from "node:os";
 var FORMAT_MESSAGE_FROM_SYSTEM = 4096;
 var FORMAT_MESSAGE_IGNORE_INSERTS = 512;
 var JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 8192;
+var JOB_OBJECT_LIMIT_BREAKAWAY_OK = 2048;
 var JobObjectExtendedLimitInformation = 9;
 var JOBOBJECT_EXTENDED_LIMIT_SIZE = 144;
 var JOBOBJECT_EXTENDED_LIMIT_FLAGS_OFFSET = 16;
@@ -2164,13 +2282,19 @@ var STARTUPINFOW_SIZE = 104;
 var PROCESS_INFORMATION_SIZE = 24;
 
 // third_party/dsh-tools/packages/subprocess/win32-process/src/errors.ts
-var Win32Error = class extends Error {
+var WIN32_ERROR = "WIN32_ERROR";
+var Win32Error = class extends HarnessError {
   /** Win32 function whose checked result failed. */
   api;
   /** Exact GetLastError value or direct Win32 API error code. */
   win32Code;
+  /**
+   * @param api - Win32 function whose checked result failed.
+   * @param win32Code - exact GetLastError value or direct API error code.
+   * @param detail - optional subject, such as the path the call targeted.
+   */
   constructor(api, win32Code, detail) {
-    super(`${api} failed (Win32 ${win32Code})${detail === void 0 ? "" : `: ${detail}`}`);
+    super(`${api} failed (Win32 ${win32Code})${detail === void 0 ? "" : `: ${detail}`}`, WIN32_ERROR);
     this.name = "Win32Error";
     this.api = api;
     this.win32Code = win32Code;
@@ -2340,7 +2464,7 @@ function createKillOnCloseJob(api) {
   if (isNullPtr(job)) throwLastError(api, "CreateJobObjectW");
   const information = Buffer.alloc(JOBOBJECT_EXTENDED_LIMIT_SIZE);
   information.writeUInt32LE(
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOBOBJECT_EXTENDED_LIMIT_FLAGS_OFFSET
   );
   if (api.setInformationJobObject(
@@ -2364,6 +2488,14 @@ function closeHandleChecked(api, handle, detail) {
 }
 
 // third_party/dsh-tools/packages/subprocess/subprocess-local/src/windows-job.ts
+function runnerIpcFailure(error) {
+  if (error instanceof SubprocessError) return error;
+  return new SubprocessError(
+    `subprocess-local: Windows runner IPC failed: ${String(error)}`,
+    "SUBPROCESS_RUNNER_IPC_FAILED",
+    { cause: error }
+  );
+}
 function isWindowsStartCancellationError(error) {
   return error.name === "Error" && error.message === "subprocess target start was cancelled" && error.code === void 0 && error.syscall === void 0 && error.path === void 0;
 }
@@ -2421,7 +2553,7 @@ var WindowsJobOwner = class {
   terminateForHostExit() {
     try {
       this.runner.kill("SIGKILL");
-    } catch {
+    } catch (_runnerKillFailed) {
     }
   }
 };
@@ -2466,8 +2598,9 @@ function launchWindowsJob(spec, targetEnv, internals = {}) {
       if (!ipcDisconnected) return;
     }
     const status = signal !== null ? `signal ${signal}` : exitCode === null ? "without an exit status" : `exit code ${String(exitCode)}`;
-    failInfrastructure(new Error(
-      `subprocess-local: Windows Job runner exited with ${status} before proving its managed range empty`
+    failInfrastructure(new SubprocessError(
+      `subprocess-local: Windows Job runner exited with ${status} before proving its managed range empty`,
+      "SUBPROCESS_RUNNER_FAILED"
     ));
   };
   const owner = new WindowsJobOwner(
@@ -2478,7 +2611,7 @@ function launchWindowsJob(spec, targetEnv, internals = {}) {
   );
   child.on("message", (value) => {
     if (directResultType !== void 0) {
-      const error = new Error("subprocess-local: Windows runner emitted more than one direct result");
+      const error = new SubprocessError("subprocess-local: Windows runner emitted more than one direct result", "SUBPROCESS_RUNNER_IPC_FAILED");
       failInfrastructure(error);
       owner.terminateForHostExit();
       return;
@@ -2487,7 +2620,11 @@ function launchWindowsJob(spec, targetEnv, internals = {}) {
     try {
       result = parseWindowsRunnerResult(value);
     } catch (error) {
-      failInfrastructure(error);
+      failInfrastructure(new SubprocessError(
+        `subprocess-local: Windows runner emitted a malformed result: ${String(error)}`,
+        "SUBPROCESS_RUNNER_IPC_FAILED",
+        { cause: error }
+      ));
       owner.terminateForHostExit();
       return;
     }
@@ -2502,14 +2639,16 @@ function launchWindowsJob(spec, targetEnv, internals = {}) {
   child.once("spawn", () => {
     runnerSpawned = true;
     try {
-      if (child.send === void 0) throw new Error("subprocess-local: Windows runner has no IPC channel");
+      if (child.send === void 0) {
+        throw new SubprocessError("subprocess-local: Windows runner has no IPC channel", "SUBPROCESS_RUNNER_IPC_FAILED");
+      }
       child.send({ type: "start", cwd: spec.cwd, env: targetEnv, ...spec.stdio.control === void 0 ? {} : { control: spec.stdio.control } }, (error) => {
         if (error === null) return;
-        failInfrastructure(error);
+        failInfrastructure(runnerIpcFailure(error));
         owner.terminateForHostExit();
       });
     } catch (error) {
-      failInfrastructure(error);
+      failInfrastructure(runnerIpcFailure(error));
       owner.terminateForHostExit();
     }
   });
@@ -2519,7 +2658,11 @@ function launchWindowsJob(spec, targetEnv, internals = {}) {
       rangeExit.resolve();
       return;
     }
-    failInfrastructure(error);
+    failInfrastructure(new SubprocessError(
+      `subprocess-local: Windows Job runner failed after it started: ${String(error)}`,
+      "SUBPROCESS_RUNNER_FAILED",
+      { cause: error }
+    ));
   });
   child.once("exit", (exitCode, signal) => {
     runnerExit = { exitCode, signal };
@@ -3087,6 +3230,17 @@ function prepareShellActivity(spec, env, platform) {
 
 // third_party/dsh-tools/packages/subprocess/subprocess-local/src/index.ts
 var requireNodePty = createLazyRequire("node-pty", import.meta.url);
+function loadNodePty() {
+  try {
+    return requireNodePty();
+  } catch (error) {
+    throw new SubprocessError(
+      `subprocess-local: terminals are unavailable because node-pty cannot be loaded: ${String(error)}`,
+      "SUBPROCESS_PTY_UNAVAILABLE",
+      { cause: error }
+    );
+  }
+}
 var LocalSubprocessRuntime = class extends SubprocessRuntime {
   /** Live handles retained for normal disposal and synchronous host-exit finalization. */
   live = /* @__PURE__ */ new Set();
@@ -3187,14 +3341,13 @@ var LocalSubprocessRuntime = class extends SubprocessRuntime {
     const candidates = absolute ? [command] : this.executableCandidates(command, environment);
     for (const candidate of candidates) {
       signal?.throwIfAborted();
+      let executable = false;
       try {
-        const info = await stat(candidate);
-        if (!info.isFile()) continue;
-        await access(candidate, constants2.X_OK);
-        signal?.throwIfAborted();
-        return candidate;
-      } catch {
+        executable = await isExecutableFile(candidate);
+      } catch (_unusableCandidate) {
       }
+      signal?.throwIfAborted();
+      if (executable) return candidate;
     }
     signal?.throwIfAborted();
     throw new SubprocessExecutableNotFoundError(absolute ? `subprocess-local: command ${JSON.stringify(command)} is not an executable file` : `subprocess-local: command ${JSON.stringify(command)} was not found on PATH`);
@@ -3281,7 +3434,7 @@ var LocalSubprocessRuntime = class extends SubprocessRuntime {
   async spawnTerminal(spec) {
     const file = spec.argv[0];
     if (file === void 0 || file.length === 0) {
-      throw new Error("subprocess-local: terminal argv must contain a program");
+      throw new SubprocessError("subprocess-local: terminal argv must contain a program", "SUBPROCESS_INVALID_ARGV");
     }
     spec.signal?.throwIfAborted();
     const inspector = this.terminalInspector ?? createProcessInspector();
@@ -3299,7 +3452,7 @@ var LocalSubprocessRuntime = class extends SubprocessRuntime {
       // Windows' own console host (the standby pool runs Server 2022 and
       // Windows 10 22H2) renders the persistent-pwsh prompt tail in a form the
       // readiness path cannot match; the console host node-pty ships emits it
-      // verbatim, see [Agent Note](../../../../.agents/notes/implemented/bug-fix/2026-09-28-pty-bundled-console-host.md).
+      // verbatim, see [archived measurements](../../../../.agents/notes/archived/bug-fix/2026-09-28-pty-bundled-console-host.md).
       ...platform === "win32" ? { useConptyDll: true } : {}
     };
     const linuxScope = containmentMode === "linux-scope" ? this.linuxScopeDecision : void 0;
@@ -3311,7 +3464,7 @@ var LocalSubprocessRuntime = class extends SubprocessRuntime {
         options.cwd = scope.cwd;
         options.env = scope.env;
       }
-      terminal = requireNodePty().spawn(
+      terminal = loadNodePty().spawn(
         scope?.command ?? file,
         scope?.args ?? [...launch.argv.slice(1)],
         options
@@ -3355,6 +3508,11 @@ var LocalSubprocessRuntime = class extends SubprocessRuntime {
     return handle;
   }
 };
+async function isExecutableFile(path) {
+  if (!(await stat(path)).isFile()) return false;
+  await access(path, constants2.X_OK);
+  return true;
+}
 function environmentValue(env, name4) {
   const exact = env[name4];
   if (exact !== void 0 || process.platform !== "win32") return exact;
@@ -3594,15 +3752,67 @@ function scopeTarget(base, key) {
 }
 
 // third_party/dsh-tools/packages/llm/llm/src/error.ts
-var HarnessError = class extends Error {
-  /** Stable machine-routable failure class (e.g. `RATE_LIMIT`); route on this, never by parsing `message`. */
-  code;
-  constructor(message, code, options) {
-    super(message, options);
-    this.code = code;
-    this.name = new.target.name;
-  }
+var LLM_FAILURE_CODES = {
+  ABORTED: {},
+  ACCOUNT_QUOTA: {},
+  ACCOUNT_SIGN_IN_REQUIRED: {},
+  ACCOUNT_TOKEN_INVALID: {},
+  AUTH: {},
+  CLIENT_UPGRADE_REQUIRED: {},
+  CONTENT_REFUSED: {},
+  CONTEXT_WINDOW_EXCEEDED: {},
+  DISCOVERY_FAILED: {},
+  DISCOVERY_UNSUPPORTED: {},
+  DUPLICATE_ADAPTER: {},
+  DUPLICATE_DIRECTORY: {},
+  DUPLICATE_DISCOVERY: {},
+  EMPTY_RESPONSE: { retryChoice: true },
+  FILES_API: {},
+  IMAGE_OFFLOAD_REQUIRED: {},
+  INVALID_ADAPTER: {},
+  INVALID_CATALOG: {},
+  INVALID_CONFIG: {},
+  INVALID_CREDENTIAL: {},
+  INVALID_DIRECTORY: {},
+  INVALID_DISCOVERY: {},
+  INVALID_MODEL_CONTEXT: {},
+  INVALID_MODEL_INFO: {},
+  INVALID_MODEL_MAX_TOKENS: {},
+  INVALID_MODEL_REASONING: {},
+  INVALID_PREPARED_CALL: {},
+  INVALID_REPLAY_STATE: {},
+  INVALID_REQUEST: {},
+  INVALID_RESPONSE: {},
+  // Completed tool-call arguments are invalid JSON or not an object. The attempt fails before
+  // any tool runs; a new request samples fresh output. Protocol violations stay MALFORMED_RESPONSE.
+  INVALID_TOOL_ARGUMENTS: { retryChoice: true },
+  MALFORMED_RESPONSE: { retryChoice: true },
+  MISSING_CREDENTIAL: {},
+  MODEL_SWITCH_COMPACTION_FAILED: {},
+  MODEL_UNSUPPORTED: {},
+  NO_ADAPTER: {},
+  NO_CREDENTIAL_STORE: {},
+  NO_DISCOVERY: {},
+  PI_AI_ERROR: {},
+  QUOTA: { retryChoice: true },
+  RATE_LIMIT: { retryChoice: true },
+  REGISTRATION_DISPOSED: {},
+  REQUEST_EXTENSION: {},
+  REQUEST_HEADERS: {},
+  SERVER: { retryChoice: true },
+  STREAM_CLOSED: { retryChoice: true },
+  TIMEOUT: { retryChoice: true },
+  TRANSPORT: { retryChoice: true },
+  UNKNOWN: {},
+  UNKNOWN_MODEL: {},
+  UNSTORABLE_PROVIDER_ID: {},
+  UNSUPPORTED_CONTENT: {},
+  UNSUPPORTED_OPTION: {},
+  UNSUPPORTED_REASONING_EFFORT: {}
 };
+var RETRY_CODE_CHOICES = Object.freeze(
+  Object.keys(LLM_FAILURE_CODES).filter((code) => "retryChoice" in LLM_FAILURE_CODES[code])
+);
 var STRUCTURED_CONTEXT_OVERFLOW = new RegExp(
   String.raw`(?:^|[^a-z0-9])context[\s_-](?:length|window)[\s_-]` + String.raw`(?:exceed(?:ed|s)?|overflow(?:ed)?|limit[\s_-]exceeded)(?:$|[^a-z0-9])`,
   "i"
@@ -3616,7 +3826,7 @@ var EXCEEDS_MODEL_CONTEXT = new RegExp(
   "i"
 );
 
-// third_party/dsh-tools/packages/core/tools/src/executor.ts
+// third_party/dsh-tools/packages/core/tools/src/registry.ts
 var ToolBatchExecutionError = class extends Error {
   constructor(cause, partial) {
     super("Tool batch execution failed", { cause });
@@ -3625,10 +3835,10 @@ var ToolBatchExecutionError = class extends Error {
   }
   partial;
 };
-var ToolExecutorUnavailableError = class extends HarnessError {
+var ToolRegistryUnavailableError = class extends HarnessError {
   constructor() {
-    super("The selected tool executor is unavailable. Load an executor in this composition before running the agent.", "TOOL_EXECUTOR_UNAVAILABLE");
-    this.name = "ToolExecutorUnavailableError";
+    super("The selected tool registry is unavailable. Load a native or PTC tool registry in this composition before running the agent.", "TOOL_REGISTRY_UNAVAILABLE");
+    this.name = "ToolRegistryUnavailableError";
   }
 };
 
@@ -4271,10 +4481,11 @@ function hasIntrinsicConstructor(prototype, name4) {
   }
 }
 function isIntrinsicObjectPrototype(value) {
-  return Object.getPrototypeOf(value) === null && hasIntrinsicConstructor(value, "Object");
+  return value === Object.prototype || Object.getPrototypeOf(value) === null && hasIntrinsicConstructor(value, "Object");
 }
 function hasPlainArrayPrototype(value) {
   const prototype = Object.getPrototypeOf(value);
+  if (prototype === Array.prototype) return true;
   if (!Array.isArray(prototype) || !hasIntrinsicConstructor(prototype, "Array")) return false;
   const objectPrototype = Object.getPrototypeOf(prototype);
   return typeof objectPrototype === "object" && objectPrototype !== null && isIntrinsicObjectPrototype(objectPrototype);
@@ -5084,6 +5295,8 @@ function defineTool(options) {
     },
     ...options.deferLoading === true ? { deferLoading: options.deferLoading } : {},
     ...options.timeoutMs !== void 0 ? { timeoutMs: options.timeoutMs } : {},
+    ...options.guidance !== void 0 ? { guidance: options.guidance } : {},
+    ...options.host !== void 0 ? { host: options.host } : {},
     async execute(args, exec) {
       const violations = validate(args);
       if (violations.length > 0) throw new ToolArgsError(violations);
@@ -5123,34 +5336,75 @@ function projectToolSchema(definition, detachParameters) {
   return { name: name4, description, parameters: detached, ...deferLoading === true ? { deferLoading } : {} };
 }
 
+// third_party/dsh-tools/packages/core/tools/src/error-codes.ts
+var APPROVAL_ERROR_NAME = "ApprovalError";
+var APPROVAL_REJECTED = "APPROVAL_REJECTED";
+var APPROVAL_CANCELLED = "APPROVAL_CANCELLED";
+var APPROVAL_UNAVAILABLE = "APPROVAL_UNAVAILABLE";
+var TOOL_CONTEXT_UNAVAILABLE = "TOOL_CONTEXT_UNAVAILABLE";
+var HOST_UNSUPPORTED = "HOST_UNSUPPORTED";
+var HOST_UNAVAILABLE = "HOST_UNAVAILABLE";
+
 // third_party/dsh-tools/packages/core/tools/src/contracts.ts
 var RUN_CODE_NAME = "run_code";
-var ToolActivationError = class extends HarnessError {
+var ToolCompositionError = class extends HarnessError {
   /**
-   * Preserve a condition failure without treating it as normal unavailability.
-   * @param name - tool whose condition rejected.
-   * @param cause - underlying condition failure.
+   * @param message - names the ambiguous tool or the inclusion cycle.
    */
-  constructor(name4, cause) {
-    super(`cannot resolve availability of tool "${name4}"`, "TOOL_ACTIVATION_FAILED", { cause });
-    this.name = "ToolActivationError";
+  constructor(message) {
+    super(message, "INVALID_TOOL_COMPOSITION");
+    this.name = "ToolCompositionError";
   }
+};
+var HostUnsupportedError = class extends HarnessError {
+  /**
+   * @param toolName - called tool.
+   * @param host - host the call targets.
+   */
+  constructor(toolName, host2) {
+    super(`tool "${toolName}" runs only on the local host, but this call targets host "${host2}"; switch back to the local host or use a tool that supports execution hosts`, HOST_UNSUPPORTED);
+    this.toolName = toolName;
+    this.host = host2;
+    this.name = "HostUnsupportedError";
+  }
+  toolName;
+  host;
+};
+var HostUnavailableError = class extends HarnessError {
+  /** @param host - host the call targets. */
+  constructor(host2) {
+    super(`host "${host2}" is unavailable: no execution host registry is loaded`, HOST_UNAVAILABLE);
+    this.host = host2;
+    this.name = "HostUnavailableError";
+  }
+  host;
 };
 var TOOL_ABORTED = "ABORTED";
 var TOOL_ABORTED_BEFORE_DISPATCH = "ABORTED_BEFORE_DISPATCH";
 var ToolNotFoundError = class extends HarnessError {
   /**
    * @param toolName - the name the caller asked for.
-   * @param reachableFrom - how the model reaches this tool instead, when the
-   *   name IS visible and only the presentation denies calling it directly.
-   *   Omitted for a name that is registered nowhere.
+   * @param callable - the entries the caller can call directly, which the message
+   *   lists; given when the name is a tool the caller can reach only from those
+   *   entries, such as a program binding, and omitted otherwise. An empty list
+   *   adds nothing to the message.
    */
-  constructor(toolName, reachableFrom) {
+  constructor(toolName, callable = []) {
     super(
-      reachableFrom === void 0 ? `unknown tool "${toolName}"` : `unknown tool "${toolName}": ${reachableFrom}`,
+      callable.length === 0 ? `unknown tool "${toolName}"` : `unknown tool "${toolName}"; tools you can call directly: ${callable.join(", ")}`,
       "UNKNOWN_TOOL"
     );
     this.name = "ToolNotFoundError";
+  }
+};
+var ToolContextUnavailableError = class extends HarnessError {
+  /**
+   * @param message - names the tool and the missing context.
+   * @param options - standard `cause` chaining.
+   */
+  constructor(message, options) {
+    super(message, TOOL_CONTEXT_UNAVAILABLE, options);
+    this.name = "ToolContextUnavailableError";
   }
 };
 var ToolOutputError = class extends HarnessError {
@@ -5163,325 +5417,165 @@ var ToolOutputError = class extends HarnessError {
   }
 };
 
-// third_party/dsh-tools/packages/core/tools/src/index.ts
-var ToolLayer = class {
-  tools;
-  restrictions = new AnonymousEntries();
-  constructor(scope) {
-    this.tools = new NamedEntries((name4) => new Error(scope === void 0 ? `tool "${name4}" is already registered (for a per-agent variant, register through that agent's \`agent.ctx\` instead)` : `tool "${name4}" is already registered in this scope`));
+// third_party/dsh-tools/packages/core/tools/src/entries.ts
+var AmbiguousCandidate = class {
+  /** @param definitions - the conflicting definitions in the order the place offers them. */
+  constructor(definitions) {
+    this.definitions = definitions;
   }
-  /** Whether every contribution table in this aggregate layer is empty. */
-  isEmpty() {
-    return this.tools.isEmpty() && this.restrictions.isEmpty();
-  }
-  /** Whether every compiled restriction in this layer admits a global tool name. */
-  admits(name4) {
-    for (const filter of this.restrictions.values()) {
-      if (filter.allow !== void 0 && !filter.allow.has(name4) || filter.deny !== void 0 && filter.deny.has(name4)) return false;
-    }
-    return true;
-  }
+  definitions;
 };
-var GuardLayer = class {
-  guards = new AnonymousEntries();
-  isEmpty() {
-    return this.guards.isEmpty();
+function mergeToolCandidate(existing, definition) {
+  if (existing === void 0 || existing === definition) return definition;
+  const definitions = existing instanceof AmbiguousCandidate ? existing.definitions : [existing];
+  return definitions.includes(definition) ? existing : new AmbiguousCandidate([...definitions, definition]);
+}
+function assertToolDefinition(definition) {
+  const name4 = definition.name;
+  const output = definition.output;
+  if (output === void 0 || typeof output !== "object" || typeof output.render !== "function" || output.presentationMeta !== void 0 && typeof output.presentationMeta !== "function") {
+    throw new TypeError(`tool "${name4}" must declare output { schema, render, presentationMeta? }`);
   }
-};
-var ToolsService = class extends cordis_exports.Service {
-  static inject = ["systemPrompt"];
-  static Config = z.object({
-    mode: z.never().description("Removed. Mount a native or PTC tool executor instead."),
-    maxParallelSubCalls: z.never().description("Moved to the PTC tool executor configuration.")
-  });
-  layers = new ScopedLayers((scope) => new ToolLayer(scope), () => {
-    this.ctx.emit("tools/change");
-  });
-  scoped = /* @__PURE__ */ new WeakMap();
-  root;
-  guards = new ScopedLayers(() => new GuardLayer(), () => {
-  });
-  constructor(ctx2) {
-    super(ctx2, "tools");
-    ctx2.systemPrompt.tools(({ scope, toolSet }) => {
-      const executor = this.selectExecutor(scope);
-      const description = executor.describe(this.definitions(scope, toolSet));
-      return { ...description, knownNames: description.knownNames ?? [...this.view(scope).knownNames] };
-    });
+  assertSupportedJsonSchema(output.schema);
+  const timeoutMs = definition.timeoutMs;
+  if (timeoutMs !== void 0 && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+    throw new TypeError(`tool "${name4}" timeoutMs must be a positive finite number`);
+  }
+  if (name4 === RUN_CODE_NAME) {
+    throw new Error(`tool name "${RUN_CODE_NAME}" is reserved for the PTC program entry and cannot be registered or shadowed`);
+  }
+}
+function collectToolCandidates(own, sources, scope) {
+  const candidates = /* @__PURE__ */ new Map();
+  const add = (definition) => {
+    candidates.set(definition.name, mergeToolCandidate(candidates.get(definition.name), definition));
+  };
+  for (const definition of own) add(definition);
+  for (const source of sources) {
+    for (const definition of source.getAll(scope)) add(definition);
+  }
+  return candidates;
+}
+function findToolCandidate(own, sources, name4, scope) {
+  let found = own;
+  for (const source of sources) {
+    const definition = source.get(name4, scope);
+    if (definition !== void 0) found = mergeToolCandidate(found, definition);
+  }
+  return found;
+}
+function resolveToolCandidate(name4, candidate) {
+  if (candidate instanceof AmbiguousCandidate) throw ambiguousTool(name4, candidate);
+  return candidate;
+}
+function resolveToolCandidates(candidates) {
+  const definitions = [];
+  for (const [name4, candidate] of candidates) {
+    if (candidate instanceof AmbiguousCandidate) throw ambiguousTool(name4, candidate);
+    definitions.push(candidate);
+  }
+  return definitions;
+}
+function listToolCandidates(candidates) {
+  return [...candidates.values()].flatMap((candidate) => candidate instanceof AmbiguousCandidate ? candidate.definitions : [candidate]);
+}
+function resolveToolList(definitions) {
+  return resolveToolCandidates(collectToolCandidates(definitions, [], void 0));
+}
+function ambiguousTool(name4, candidate) {
+  const described = candidate.definitions.map((definition) => JSON.stringify(summaryLine(definition.description))).join(", ");
+  return new ToolCompositionError(`tool "${name4}" has several definitions in the scope that decides it (described as ${described}); register or include one definition per name`);
+}
+function summaryLine(description) {
+  const line = description.split("\n", 1).join("");
+  return line.length > 80 ? `${line.slice(0, 79)}\u2026` : line;
+}
+var ToolEntries = class {
+  /** @param owner - registry label used in duplicate and cycle diagnostics. */
+  constructor(owner) {
+    this.owner = owner;
+  }
+  owner;
+  own = new NamedEntries((name4) => new Error(`tool "${name4}" is already registered in ${this.owner}`));
+  sources = new AnonymousEntries();
+  resolving = false;
+  /**
+   * Add one definition.
+   * @param tool - validated definition with a name unique among this registry's registrations.
+   * @returns the idempotent disposer for this registration.
+   * @throws Error when the name is already registered here or reserved.
+   * @throws ToolCompositionError when an inclusion already offers another definition with the name.
+   */
+  register(tool) {
+    assertToolDefinition(tool);
+    return this.composed(this.own.insert(tool.name, tool), () => [tool.name]);
   }
   /**
-   * Register globally or in the calling agent scope. Scoped tools shadow
-   * globals; duplicates within one layer and the reserved `run_code` name fail.
-   * @param definition - tool schema, execution, and optional finalization/presentation callbacks.
-   * @param options - optional step-time activation condition.
-   * @returns the exact disposer that unregisters the tool.
+   * Include another registry's entries.
+   * @param registry - live source.
+   * @returns the idempotent disposer for this inclusion.
+   * @throws ToolCompositionError when this registry then offers two definitions under one of the source's names or
+   * the source cycles.
    */
-  register(definition, options = {}) {
-    const name4 = definition.name;
-    const output = definition.output;
-    if (output === void 0 || typeof output !== "object" || typeof output.render !== "function" || output.presentationMeta !== void 0 && typeof output.presentationMeta !== "function") {
-      throw new TypeError(`tool "${name4}" must declare output { schema, render, presentationMeta? }`);
-    }
-    assertSupportedJsonSchema(output.schema);
-    const timeoutMs = definition.timeoutMs;
-    if (timeoutMs !== void 0 && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
-      throw new TypeError(`tool "${name4}" timeoutMs must be a positive finite number`);
-    }
-    if (name4 === RUN_CODE_NAME) {
-      throw new Error(`tool name "${RUN_CODE_NAME}" is reserved for the PTC mode presentation transport and cannot be registered or shadowed`);
-    }
-    return this.layers.effect(
-      this.ctx,
-      (layer) => layer.tools.insert(name4, { definition, when: options.when }),
-      { label: "tools.register()" }
-    );
+  include(registry) {
+    return this.composed(this.sources.append(registry), () => registry.getAll().map((definition) => definition.name));
   }
-  /**
-   * Restrict global tools for the calling agent scope. Empty filters, unknown
-   * names, scope-local names, and reserved transport names fail. Restrictions
-   * intersect; scoped registrations remain visible.
-   * @param filter - global-tool mask: `allow` (keep only) and/or `deny` (remove).
-   * @returns the exact disposer that lifts this restriction.
-   */
-  restrict(filter) {
-    const scope = scopeOf(this.ctx);
-    if (scope === void 0) {
-      throw new Error("tools.restrict() requires a scoped context (agent.ctx): a context-global restriction would mask every agent \u2014 deny the tool for the intended agent instead");
-    }
-    const allow = filter.allow;
-    const deny = filter.deny;
-    if (allow === void 0 && deny === void 0) {
-      throw new Error("tools.restrict({}) is a no-op: pass `allow` and/or `deny` (an empty filter is almost always a materialized-empty-config bug)");
-    }
-    const compiled = {
-      ...allow !== void 0 ? { allow: new Set(allow) } : {},
-      ...deny !== void 0 ? { deny: new Set(deny) } : {}
-    };
-    if ([...allow ?? [], ...deny ?? []].includes(RUN_CODE_NAME)) {
-      throw new Error(`tools.restrict() cannot name reserved PTC mode presentation transport "${RUN_CODE_NAME}"; restrict end-capability tools instead`);
-    }
-    const known = this.view(scope).restrictableNames;
-    const unknown = [...allow ?? [], ...deny ?? []].filter((name4) => !known.has(name4));
-    if (unknown.length > 0) {
-      throw new Error(`tools.restrict() names unknown global tool${unknown.length > 1 ? "s" : ""} ${unknown.map((n) => `"${n}"`).join(", ")}; known global tools: ${[...known].sort().join(", ") || "(none)"}`);
-    }
-    return this.layers.effect(
-      this.ctx,
-      (layer) => layer.restrictions.append(compiled),
-      { label: "tools.restrict()" }
-    );
-  }
-  /**
-   * Resolve visible tools and pre-restriction names. Restrictions across the
-   * scope chain intersect over inherited global and ancestor tools; the viewing
-   * scope's own registrations remain exempt. Nearer registrations shadow
-   * farther ones. Pre-restriction names support restriction and prompt-order validation.
-   * @param scope - the viewing scope (the agent), or undefined for the global view.
-   * @returns the complete derived view for that scope.
-   */
-  view(scope) {
-    const layers = this.layers.chainLayers(scope);
-    const own = this.layers.peek(scope);
-    const inherited = new Map(this.layers.global.tools.entries());
-    for (const layer of layers) {
-      if (layer === own) continue;
-      for (const [name4, registration] of layer.tools.entries()) inherited.set(name4, registration);
-    }
-    const visible = /* @__PURE__ */ new Map();
-    const registrations = /* @__PURE__ */ new Map();
-    const knownNames = /* @__PURE__ */ new Set();
-    const restrictableNames = /* @__PURE__ */ new Set();
-    for (const [name4, registration] of inherited) {
-      knownNames.add(name4);
-      restrictableNames.add(name4);
-      if (layers.every((layer) => layer.admits(name4))) {
-        visible.set(name4, registration.definition);
-        registrations.set(name4, registration);
-      }
-    }
-    if (own !== void 0) {
-      for (const [name4, registration] of own.tools.entries()) {
-        knownNames.add(name4);
-        visible.set(name4, registration.definition);
-        registrations.set(name4, registration);
-      }
-    }
-    return { visible, registrations, knownNames, restrictableNames };
-  }
-  /**
-   * Look up a tool as one scope sees it (scoped
-   * shadows global; a restricted-away global reads as absent). Presenters pass
-   * the calling agent so the rendered card matches the definition that
-   * actually executed.
-   * @param name - the tool name as registered.
-   * @param scope - the viewing scope (the agent); omitted = the global view.
-   * @param toolSet - step admission; omit only to inspect registered definitions.
-   * @returns the definition the scope resolves, or undefined when none is visible.
-   */
-  get(name4, scope, toolSet) {
-    return toolSet === void 0 ? this.view(scope).visible.get(name4) : toolSet.view(scope).get(name4);
-  }
-  /**
-   * Resolve the definition a call may execute. With a step's admitted set, the
-   * set decides; without one, conditional registrations are unavailable.
-   * @param name - the tool name as registered.
-   * @param scope - the calling agent; omitted = the global view.
-   * @param toolSet - step admission, or omitted for a call outside a model step.
-   * @returns the executable definition, or undefined when the call must fail as `UNKNOWN_TOOL`.
-   */
-  executable(name4, scope, toolSet) {
-    if (toolSet !== void 0) return toolSet.view(scope).get(name4);
-    const view = this.view(scope);
-    return view.registrations.get(name4)?.when === void 0 ? view.visible.get(name4) : void 0;
-  }
-  /**
-   * Resolve conditions once for this step without changing shared registrations.
-   * Cancellation or a rejected condition publishes no partial selection. Removed
-   * registrations cannot be restored by a late condition result.
-   * @param context - preparing agent, captured model selection, and cancellation.
-   * @returns the complete selection; the caller disposes it after its tool batch settles.
-   */
-  async resolve(context) {
-    const { agent, signal } = context;
-    signal.throwIfAborted();
-    const view = this.view(agent);
-    const admitted = /* @__PURE__ */ new Map();
-    for (const [name4, definition] of view.visible) {
-      const registration = view.registrations.get(name4);
-      let enabled;
-      try {
-        enabled = registration?.when === void 0 || await registration.when(context);
-      } catch (cause) {
-        signal.throwIfAborted();
-        throw new ToolActivationError(name4, cause);
-      }
-      signal.throwIfAborted();
-      if (enabled) admitted.set(name4, definition);
-    }
-    let closed = false;
-    return Object.freeze({
-      dispose: () => {
-        closed = true;
-      },
-      view: (scope) => {
-        const visible = /* @__PURE__ */ new Map();
-        if (closed || scope !== agent) return visible;
-        const current = this.view(agent);
-        for (const [name4, definition] of admitted) {
-          if (current.visible.get(name4) === definition && current.registrations.get(name4) === view.registrations.get(name4)) {
-            visible.set(name4, definition);
-          }
+  /** Resolve the names one contribution offers in the unscoped view, undoing it before rethrowing. */
+  composed(undo, names) {
+    try {
+      this.resolve(() => {
+        for (const name4 of new Set(names())) {
+          resolveToolCandidate(name4, findToolCandidate(this.own.get(name4), this.sources.values(), name4, void 0));
         }
-        return visible;
-      }
-    });
-  }
-  /**
-   * Read the visible capability definitions for descriptions and program bindings.
-   * @param scope - viewing Agent or preset; omitted selects the global view.
-   * @param toolSet - step admission; omit only to inspect registered definitions.
-   * @returns definitions after scoped shadowing and restrictions, limited to the step's admission when given.
-   */
-  definitions(scope, toolSet) {
-    return toolSet === void 0 ? [...this.view(scope).visible.values()] : [...toolSet.view(scope).values()];
-  }
-  /**
-   * Project visible definitions onto the allowlisted model-facing schema fields,
-   * excluding execution and presentation callbacks.
-   * @param scope - the viewing scope (the agent); omitted = the global view.
-   * @param toolSet - step admission, or omitted for registered-definition inspection.
-   * @returns one deep-cloned schema per visible tool.
-   */
-  schemas(scope, toolSet) {
-    return this.definitions(scope, toolSet).map((definition) => projectToolSchema(definition, true));
-  }
-  /**
-   * Provide the executor for the calling scope; an unscoped contribution is the deployment default.
-   * Rendering any executor-owned section requires the viewing scope's selection to remain available.
-   * @param executor - initialized provider owned by the contributing plugin.
-   * @returns the effect disposer. Unloading leaves the selection unavailable until it is replaced.
-   */
-  setExecutor(executor) {
-    const scope = scopeOf(this.ctx);
-    const existing = scope === void 0 ? this.root : this.scoped.get(scope);
-    if (existing?.executor !== void 0) throw new Error("Only one tool executor may be registered in each scope");
-    const record = { executor };
-    return this.ctx.effect(function* () {
-      for (const section of executor.sections ?? []) {
-        yield this.ctx.systemPrompt.section({
-          name: section.name,
-          order: section.order,
-          ...section.interpolate === void 0 ? {} : { interpolate: section.interpolate },
-          text: ({ scope: scope2, toolSet }) => {
-            if (this.selectExecutor(scope2) !== executor) return "";
-            return typeof section.text === "function" ? section.text(this.definitions(scope2, toolSet)) : section.text;
-          }
-        });
-      }
-      if (scope === void 0) this.root = record;
-      else this.scoped.set(scope, record);
-      yield () => {
-        record.executor = void 0;
-      };
-    }.bind(this), "tools.setExecutor()");
-  }
-  /**
-   * Resolve the nearest scoped provider, or the deployment default.
-   * @param scope - Agent or preset scope; omitted selects only the root contribution.
-   * @returns the selected executor; throws when it is missing or unloaded.
-   */
-  selectExecutor(scope) {
-    let record;
-    for (const key of scopeChainOf(scope)) {
-      record = this.scoped.get(key);
-      if (record !== void 0) break;
+      });
+    } catch (error) {
+      undo();
+      throw error;
     }
-    record ??= this.root;
-    const executor = record?.executor;
-    if (executor === void 0) throw new ToolExecutorUnavailableError();
-    return executor;
+    return undo;
   }
   /**
-   * Delegate a raw call batch to its Agent's provider or the deployment default.
-   * Select at dispatch; accepted batches settle through that provider even if it unloads.
-   * @param input - original calls, optional owning Agent, and optional logging step.
-   * @returns the selected executor's settled batch; unavailable selections reject.
+   * Resolve one name.
+   * @param name - tool name.
+   * @param scope - viewing scope passed to included registries.
+   * @returns the definition, or undefined.
+   * @throws ToolCompositionError on conflicting candidates or an inclusion cycle.
    */
-  async execute(input2) {
-    return this.selectExecutor(input2.agent).execute(input2);
+  get(name4, scope) {
+    return resolveToolCandidate(name4, this.resolve(() => findToolCandidate(this.own.get(name4), this.sources.values(), name4, scope)));
   }
   /**
-   * Register a monotonic denial in the calling scope.
-   * @param guard - evaluated after extensible pre-execute policy by the shared pipeline.
-   * @returns the effect disposer that removes this guard.
+   * List every definition. A name with several definitions lists each of them;
+   * `get()` and {@link resolveAll} report the conflict.
+   * @param scope - viewing scope passed to included registries.
+   * @returns definitions in registration order, then inclusion order.
+   * @throws ToolCompositionError on an inclusion cycle.
    */
-  guard(guard) {
-    return this.guards.effect(this.ctx, (layer) => layer.guards.append(guard), { label: "tools.guard()" });
+  getAll(scope) {
+    return listToolCandidates(this.candidates(scope));
   }
   /**
-   * Check global and inherited guards after pre-execute policy and approval resolve.
-   * @param exec - invocation whose guards are checked before dispatch.
-   * @returns the first denial reason, or undefined when no guard denies.
+   * List one definition per name.
+   * @param scope - viewing scope passed to included registries.
+   * @returns definitions in registration order, then inclusion order.
+   * @throws ToolCompositionError on conflicting candidates or an inclusion cycle.
    */
-  checkGuards(exec) {
-    for (const layer of [this.guards.global, ...this.guards.chainLayers(exec.agent)]) {
-      for (const guard of layer.guards.values()) {
-        const reason = guard(exec);
-        if (reason !== void 0) return reason;
-      }
+  resolveAll(scope) {
+    return resolveToolCandidates(this.candidates(scope));
+  }
+  candidates(scope) {
+    return this.resolve(() => collectToolCandidates([...this.own.values()], this.sources.values(), scope));
+  }
+  resolve(read) {
+    if (this.resolving) throw new ToolCompositionError(`tool registry inclusion cycle reaches ${this.owner}`);
+    this.resolving = true;
+    try {
+      return read();
+    } finally {
+      this.resolving = false;
     }
-    return void 0;
   }
 };
-
-// third_party/dsh-tools/packages/core/tool-executor-native/src/index.ts
-var src_exports = {};
-__export(src_exports, {
-  NativeToolExecutor: () => NativeToolExecutor,
-  apply: () => apply,
-  inject: () => inject,
-  name: () => name
-});
 
 // third_party/dsh-tools/packages/util/crypto/src/index.ts
 function randomUUID() {
@@ -5516,8 +5610,9 @@ function createToolResultMessage(input2) {
 }
 
 // third_party/dsh-tools/packages/core/tools/src/batch.ts
-async function executeToolBatch(input2, pipeline, maxParallel) {
-  const { calls: toolCalls, signal, agent, toolSet, maxParallelToolCalls } = input2;
+var DEFAULT_MAX_PARALLEL_TOOL_CALLS = 10;
+async function executeToolBatch(input2, pipeline) {
+  const { calls: toolCalls, signal, agent, toolStep, maxParallelToolCalls } = input2;
   if (maxParallelToolCalls !== void 0 && (!Number.isInteger(maxParallelToolCalls) || maxParallelToolCalls < 1)) {
     throw new RangeError("maxParallelToolCalls must be a positive integer");
   }
@@ -5530,7 +5625,7 @@ async function executeToolBatch(input2, pipeline, maxParallel) {
         name: block.name,
         arguments: parseArguments(block.arguments),
         ...agent === void 0 ? {} : { agent },
-        ...toolSet === void 0 ? {} : { toolSet },
+        ...toolStep === void 0 ? {} : { toolStep },
         signal
       }
     }));
@@ -5543,7 +5638,7 @@ async function executeToolBatch(input2, pipeline, maxParallel) {
       const outcome = await runGroup(
         pipeline,
         settlement,
-        maxParallelToolCalls ?? maxParallel(),
+        maxParallelToolCalls ?? DEFAULT_MAX_PARALLEL_TOOL_CALLS,
         group,
         mode,
         signal
@@ -5707,9 +5802,34 @@ var BatchSettlement = class {
   }
 };
 
+// third_party/dsh-tools/packages/core/tools/src/native-registry.ts
+var NativeToolRegistry = class {
+  entries;
+  /** @param label - registry name used in duplicate and cycle diagnostics. */
+  constructor(label = "a native tool registry") {
+    this.entries = new ToolEntries(label);
+  }
+  register(tool) {
+    return this.entries.register(tool);
+  }
+  include(registry) {
+    return this.entries.include(registry);
+  }
+  get(name4, scope) {
+    return this.entries.get(name4, scope);
+  }
+  getAll(scope) {
+    return this.entries.getAll(scope);
+  }
+};
+
 // third_party/dsh-tools/packages/core/tools/src/pipeline.ts
 var ToolExecutionPipeline = class {
-  constructor(ctx2, source = {}) {
+  /**
+   * @param ctx - registry context owning policy events and approval lookup.
+   * @param source - registry lookup and refusals for every call this pipeline runs.
+   */
+  constructor(ctx2, source) {
     this.ctx = ctx2;
     this.source = source;
     this.tools = ctx2.tools;
@@ -5717,12 +5837,48 @@ var ToolExecutionPipeline = class {
   ctx;
   source;
   tools;
-  get(name4, scope, toolSet) {
-    return this.source.get === void 0 ? this.tools.executable(name4, scope, toolSet) : this.source.get(name4, scope, toolSet);
+  resolveExecution(exec) {
+    return this.source.get(exec.name, exec.agent, exec.toolStep);
   }
-  resolveExecution(name4, scope, nested, toolSet) {
-    const tool = this.get(name4, scope, toolSet);
-    return tool !== void 0 && this.source.reject?.(name4, nested) === void 0 ? tool : void 0;
+  /**
+   * Run one source lookup or refusal for a call being prepared or dispatched.
+   * A composition failure, such as two definitions that appear under the
+   * call's name during a step, is logged once with its message, and the call
+   * fails with a message the model can act on.
+   * @param call - name, call id, and Agent of the call the lookup serves.
+   * @param lookup - source lookup or refusal.
+   * @returns the lookup result.
+   * @throws ToolCompositionError with the model-facing message when the lookup meets a composition failure.
+   */
+  lookup(call, lookup) {
+    try {
+      return lookup();
+    } catch (error) {
+      if (!(error instanceof ToolCompositionError)) throw error;
+      const caller = call.agent === void 0 ? "" : ` from Agent ${call.agent.id}`;
+      this.ctx.logger.warn(`tool "${call.name}" (call ${call.callId}${caller}) cannot run: ${error.message}`);
+      throw new ToolCompositionError(`tool "${call.name}" cannot run because it is misconfigured in this environment; do not retry it; use another tool or tell the user`);
+    }
+  }
+  /**
+   * The definition prepare captured for one call, while the source still offers exactly it; checked as dispatch starts.
+   * @throws ToolNotFoundError when prepare captured none or the source now resolves another definition or none.
+   * @throws ToolCompositionError when the lookup meets a composition failure.
+   */
+  capturedDefinition(exec) {
+    const definition = this.dispatchedDefinition(exec);
+    if (this.lookup(exec, () => this.resolveExecution(exec)) !== definition) throw new ToolNotFoundError(exec.name);
+    return definition;
+  }
+  /**
+   * The definition whose output contract a dispatched call's result follows. A
+   * call that started keeps it even if its source withdraws the tool meanwhile.
+   * @throws ToolNotFoundError when prepare captured no definition.
+   */
+  dispatchedDefinition(exec) {
+    const definition = exec.definition;
+    if (definition === void 0) throw new ToolNotFoundError(exec.name);
+    return definition;
   }
   /** Context deferred by a running tool body, keyed by its scheduler-owned execution. */
   deferredContexts = /* @__PURE__ */ new WeakMap();
@@ -5737,14 +5893,15 @@ var ToolExecutionPipeline = class {
   /**
    * Classify a pending call through the caller's visible tool definition. Only
    * an exact `true` is parallel; unknown, hidden, undeclared, invalid, or
-   * throwing classifiers are exclusive.
+   * throwing classifiers are exclusive, and so is a call whose lookup throws,
+   * which preparation then fails alone.
    * @param exec - call name, parsed arguments, and optional agent scope.
    * @returns the fail-closed scheduling mode.
    */
   executionMode(exec) {
-    const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== void 0, exec.toolSet);
-    if (!tool?.isConcurrencySafe) return { kind: "exclusive" };
     try {
+      const tool = this.resolveExecution(exec);
+      if (!tool?.isConcurrencySafe) return { kind: "exclusive" };
       const concurrencySafe = tool.isConcurrencySafe(exec.arguments);
       return concurrencySafe === true ? { kind: "parallel" } : { kind: "exclusive" };
     } catch {
@@ -5760,9 +5917,48 @@ var ToolExecutionPipeline = class {
     const agent = exec.agent;
     const parent = exec.parent;
     const signal = exec.signal;
-    const visible = this.get(name4, agent, exec.toolSet);
-    const rejection = visible === void 0 ? void 0 : this.source.reject?.(name4, parent !== void 0);
-    const rejected = rejection !== void 0;
+    let visible;
+    let refusal2;
+    try {
+      const call = { name: name4, callId, ...agent !== void 0 ? { agent } : {} };
+      visible = this.lookup(call, () => this.source.get(name4, agent, exec.toolStep));
+      const rejection = this.lookup(call, () => this.source.reject?.(exec));
+      if (rejection !== void 0) refusal2 = { error: rejection };
+    } catch (error) {
+      refusal2 = { error };
+    }
+    if (refusal2 !== void 0) visible = void 0;
+    let capturedFinalizer = visible?.finalizeContent?.bind(visible);
+    const capturedProjector = visible?.projectContent?.bind(visible);
+    let args;
+    try {
+      const detached = snapshotJsonValue(exec.arguments);
+      if (detached === void 0) {
+        throw new TypeError("tool execution arguments must be losslessly JSON-serializable");
+      }
+      args = { value: deepFreeze(detached) };
+    } catch (error) {
+      args = { error };
+    }
+    let host2;
+    if (visible !== void 0 && "value" in args) {
+      try {
+        host2 = this.resolveCallHost({
+          callId,
+          rootCallId,
+          name: name4,
+          signal,
+          arguments: args.value,
+          ...agent !== void 0 ? { agent } : {},
+          ...exec.toolStep !== void 0 ? { toolStep: exec.toolStep } : {},
+          ...parent !== void 0 ? { parent } : {}
+        }, visible);
+      } catch (error) {
+        refusal2 = { error };
+        visible = void 0;
+        capturedFinalizer = void 0;
+      }
+    }
     const concludingExecutions = this.concludingExecutions;
     const base = {
       token,
@@ -5771,9 +5967,11 @@ var ToolExecutionPipeline = class {
       name: name4,
       signal,
       ...agent !== void 0 ? { agent } : {},
-      ...exec.toolSet !== void 0 ? { toolSet: exec.toolSet } : {},
+      ...exec.toolStep !== void 0 ? { toolStep: exec.toolStep } : {},
+      ...visible !== void 0 ? { definition: visible } : {},
       ...parent !== void 0 ? { parent } : {},
       ...exec.schema !== void 0 ? { schema: exec.schema } : {},
+      ...host2 !== void 0 ? { host: host2 } : {},
       deferContext(context) {
         deferredContexts.push(context);
       },
@@ -5781,42 +5979,49 @@ var ToolExecutionPipeline = class {
         concludingExecutions.add(this);
       }
     };
-    const capturedFinalizer = visible?.finalizeContent?.bind(visible);
-    const capturedProjector = visible?.projectContent?.bind(visible);
-    const finalizerFor = () => rejected && !signal.aborted ? void 0 : capturedFinalizer;
-    try {
-      const detached = snapshotJsonValue(exec.arguments);
-      if (detached === void 0) {
-        throw new TypeError("tool execution arguments must be losslessly JSON-serializable");
-      }
-      const execution = { ...base, arguments: deepFreeze(detached) };
-      this.deferredContexts.set(execution, deferredContexts);
-      this.contentFinalizers.set(execution, finalizerFor());
-      if (!rejected) this.contentProjectors.set(execution, capturedProjector);
-      this.cancellationStates.set(execution, {
-        callerSignal: signal,
-        bodyInvoked: false
-      });
-      if (rejected) {
-        if (signal.aborted) {
-          return { kind: "final-result", exec: execution, result: toolAbortedBeforeDispatchResult() };
-        }
-        return {
-          kind: "final-result",
-          exec: execution,
-          result: toolErrorResult(rejection)
-        };
-      }
-      return { kind: "ready", exec: execution };
-    } catch (error) {
-      const execution = { ...base, arguments: void 0 };
-      this.contentFinalizers.set(execution, finalizerFor());
-      return { kind: "final-result", exec: execution, result: toolErrorResult(error) };
+    if ("error" in args) {
+      const execution2 = { ...base, arguments: void 0 };
+      this.contentFinalizers.set(execution2, capturedFinalizer);
+      return { kind: "final-result", exec: execution2, result: toolErrorResult(args.error) };
     }
+    const execution = { ...base, arguments: args.value };
+    this.deferredContexts.set(execution, deferredContexts);
+    this.contentFinalizers.set(execution, capturedFinalizer);
+    this.cancellationStates.set(execution, {
+      callerSignal: signal,
+      bodyInvoked: false
+    });
+    if (refusal2 !== void 0) {
+      const result = signal.aborted ? toolAbortedBeforeDispatchResult() : toolErrorResult(refusal2.error);
+      return { kind: "final-result", exec: execution, result };
+    }
+    this.contentProjectors.set(execution, capturedProjector);
+    return { kind: "ready", exec: execution };
   }
   /**
-   * Snapshot input, assign its correlation token, and run ordered pre-execute
-   * policy and guards. Cancellation skips a body that has not started.
+   * The target one call runs on: none for an `'explicit'` or `'independent'`
+   * tool; otherwise a program call inherits the target its enclosing execution
+   * was prepared with, and a root call asks its definition. The definition must
+   * support it.
+   * @param exec - the call with its snapshotted arguments.
+   * @param definition - the definition the call resolved.
+   * @returns the target, or undefined for the local host.
+   * @throws HostUnsupportedError when the definition does not support the host.
+   */
+  resolveCallHost(exec, definition) {
+    if (definition.host === "explicit" || definition.host === "independent") return void 0;
+    const host2 = exec.parent === void 0 ? definition.resolveHost?.(exec.arguments, exec) : exec.parent.host;
+    if (host2 !== void 0 && definition.host !== "bound") {
+      throw new HostUnsupportedError(definition.name, host2.id);
+    }
+    return host2;
+  }
+  /**
+   * Snapshot input, assign its correlation token, settle a call the source
+   * refuses, and run ordered pre-execute policy and guards for the others.
+   * A refused call reaches no policy, approval, guard, or execution wrapper.
+   * Cancellation skips a body that has not started and takes precedence over
+   * a refusal.
    * @param input - the caller-supplied execution input.
    * @returns the prepared execution plus the next scheduler stage.
    */
@@ -5843,9 +6048,9 @@ var ToolExecutionPipeline = class {
       if (decision.kind === "cancel") {
         return { kind: "post-result", exec, result: toolAbortedBeforeDispatchResult() };
       }
-      const denialReason = decision.kind === "allow" ? this.tools.checkGuards(exec) : decision.reason;
-      const denialInfo = decision.kind === "deny" ? decision.info : void 0;
-      if (denialReason !== void 0) {
+      const denial = decision.kind === "allow" ? this.tools.checkGuards(exec) : decision;
+      if (denial !== void 0) {
+        const { reason: denialReason, info: denialInfo } = denial;
         return {
           kind: "post-result",
           exec,
@@ -5880,6 +6085,11 @@ var ToolExecutionPipeline = class {
    * Dispatch the registered body with the original caller signal fused back
    * into any around-wrapper replacement. Cancellation never abandons the body:
    * a started promise reaches quiescence before its outcome becomes `ABORTED`.
+   * After cancellation, a thrown signal reason or an `Error` named
+   * `AbortError` without `HarnessError` identity keeps its message, or the
+   * canonical abort message for a messageless reason object, and gains the
+   * `ABORTED` identity, whichever operation inside the body aborted; a
+   * thrown `HarnessError` and any other failure stay unchanged.
    */
   async dispatchToolBody(exec) {
     const state = this.cancellationStates.get(exec);
@@ -5893,14 +6103,13 @@ var ToolExecutionPipeline = class {
     }
     exec.signal = signal;
     try {
-      const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== void 0, exec.toolSet);
-      if (!tool) throw new ToolNotFoundError(exec.name);
+      const tool = this.capturedDefinition(exec);
       state.bodyInvoked = true;
       const returned = await tool.execute(exec.arguments, exec);
       const result = this.createSuccessResult(exec, tool, returned);
       return isAborted(signal) ? toolAbortedResult(result) : result;
     } catch (error) {
-      return toolErrorResult(error);
+      return isAborted(signal) && isUnclassifiedCancellation(error, signal) ? cancellationErrorResult(error, true) : toolErrorResult(error);
     } finally {
       fused.dispose();
       exec.signal = wrapperSignal;
@@ -5909,7 +6118,12 @@ var ToolExecutionPipeline = class {
   /**
    * Run around-dispatch and the tool body. Tool and unknown-tool failures still
    * receive post-execute; pipeline failures are already final. Started bodies
-   * drain on cancellation before a successful outcome becomes `ABORTED`.
+   * drain on cancellation before a successful outcome becomes `ABORTED`. After
+   * caller cancellation, a wrapper that throws the caller signal's reason or an
+   * `Error` named `AbortError` without `HarnessError` identity keeps its message,
+   * or the canonical abort message for a messageless reason object, and gains
+   * `ABORTED`, or `ABORTED_BEFORE_DISPATCH` when the body never started; a
+   * wrapper's `HarnessError` and other failures stay unchanged.
    * @param exec - the execution returned by this pipeline's prepare stage.
    * @returns whether the result still needs post-execute.
    */
@@ -5938,8 +6152,15 @@ var ToolExecutionPipeline = class {
         result: this.callerCancelled(exec) && !resultWithDeferredContexts.isError ? this.cancellationResult(exec, resultWithDeferredContexts) : resultWithDeferredContexts
       };
     } catch (error) {
-      return { kind: "final-result", result: toolErrorResult(error) };
+      return { kind: "final-result", result: this.wrapperFailureResult(exec, error) };
     }
+  }
+  /** Classify a failure thrown around dispatch; see {@link dispatch}. */
+  wrapperFailureResult(exec, error) {
+    const state = this.cancellationStates.get(exec);
+    if (state === void 0) throw new Error("tool registry scheduler invariant violated: missing cancellation state");
+    if (!isAborted(state.callerSignal) || !isUnclassifiedCancellation(error, state.callerSignal)) return toolErrorResult(error);
+    return cancellationErrorResult(error, state.bodyInvoked);
   }
   /**
    * Run post-execute when required, apply definition-owned content finalization,
@@ -6011,7 +6232,7 @@ var ToolExecutionPipeline = class {
     Object.freeze(exec);
     const { name: toolName, callId } = exec;
     const reportFailure = (error) => {
-      this.ctx.logger.warn(`tool "${toolName}" (${callId}): tools/result observer failed: ${toolErrorMessage(error)}`);
+      this.ctx.logger.warn(`tool "${toolName}" (${callId}): tools/result observer failed: ${errorMessage(error)}`);
     };
     const callbacks = this.ctx.events.dispatch("emit", [
       scopeTarget(this.tools, exec.agent),
@@ -6037,19 +6258,20 @@ var ToolExecutionPipeline = class {
    * session to audit to and no UI to route to. Otherwise the outcome maps
    * one-to-one — `allowed-once` proceeds; the three non-grants deny with
    * distinct reasons so the model can tell a human "no" from an absent
-   * approval channel.
+   * approval channel. Every denial carries `ApprovalError` with
+   * `APPROVAL_REJECTED`, `APPROVAL_CANCELLED`, or `APPROVAL_UNAVAILABLE`.
    */
   async serviceAsk(exec, ask) {
     const approval = this.ctx.get("approval");
     if (approval === void 0) {
       return {
-        decision: { kind: "deny", reason: ask.reason ?? `tool "${exec.name}" requires approval (not yet supported)` },
+        decision: approvalDenial(ask.reason ?? `tool "${exec.name}" requires approval (not yet supported)`, APPROVAL_UNAVAILABLE),
         approvalCancelled: false
       };
     }
     if (exec.agent === void 0) {
       return {
-        decision: { kind: "deny", reason: `tool "${exec.name}" requires approval, but the call has no agent to route it through` },
+        decision: approvalDenial(`tool "${exec.name}" requires approval, but the call has no agent to route it through`, APPROVAL_UNAVAILABLE),
         approvalCancelled: false
       };
     }
@@ -6066,17 +6288,17 @@ var ToolExecutionPipeline = class {
         return { decision: { kind: "allow" }, approvalCancelled: false };
       case "rejected":
         return {
-          decision: { kind: "deny", reason: `the user rejected tool "${exec.name}"` },
+          decision: approvalDenial(`the user rejected tool "${exec.name}"`, APPROVAL_REJECTED),
           approvalCancelled: false
         };
       case "cancelled":
         return {
-          decision: { kind: "deny", reason: `approval for tool "${exec.name}" was cancelled` },
+          decision: approvalDenial(`approval for tool "${exec.name}" was cancelled`, APPROVAL_CANCELLED),
           approvalCancelled: true
         };
       case "unavailable":
         return {
-          decision: { kind: "deny", reason: `tool "${exec.name}" requires approval, but no approval channel is available` },
+          decision: approvalDenial(`tool "${exec.name}" requires approval, but no approval channel is available`, APPROVAL_UNAVAILABLE),
           approvalCancelled: false
         };
       default:
@@ -6108,7 +6330,7 @@ var ToolExecutionPipeline = class {
       return this.markCanonical(exec, {
         content: decision.feedback,
         isError: true,
-        error: { message },
+        error: { message, ...decision.info === void 0 ? {} : { info: decision.info } },
         ...decisionContexts.length > 0 ? { additionalContexts: decisionContexts } : {}
       });
     }
@@ -6123,9 +6345,7 @@ var ToolExecutionPipeline = class {
       if (result.isError) {
         throw new TypeError("tools/post-execute cannot replace the value of a failed result");
       }
-      const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== void 0, exec.toolSet);
-      if (tool === void 0) throw new ToolNotFoundError(exec.name);
-      const replaced = this.createSuccessResult(exec, tool, decision.value);
+      const replaced = this.createSuccessResult(exec, this.dispatchedDefinition(exec), decision.value);
       return this.markCanonical(exec, {
         ...replaced,
         ...additionalContexts.length > 0 ? { additionalContexts } : {}
@@ -6188,9 +6408,7 @@ var ToolExecutionPipeline = class {
         ...result.additionalContexts !== void 0 ? { additionalContexts: result.additionalContexts } : {}
       });
     }
-    const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== void 0, exec.toolSet);
-    if (tool === void 0) throw new ToolNotFoundError(exec.name);
-    const normalized = this.createSuccessResult(exec, tool, result.value);
+    const normalized = this.createSuccessResult(exec, this.dispatchedDefinition(exec), result.value);
     return this.markCanonical(exec, {
       ...normalized,
       ...result.additionalContexts !== void 0 ? { additionalContexts: result.additionalContexts } : {}
@@ -6215,7 +6433,7 @@ var ToolExecutionPipeline = class {
   }
 };
 function projectionError(toolName, projector, error) {
-  return new ToolOutputError(toolName, [`output.${projector} failed: ${toolErrorMessage(error)}`]);
+  return new ToolOutputError(toolName, [`output.${projector} failed: ${errorMessage(error)}`]);
 }
 function snapshotProjection(toolName, projector, candidate) {
   try {
@@ -6236,18 +6454,7 @@ function snapshotToolValue(toolName, candidate) {
     return detached;
   } catch (error) {
     if (error instanceof ToolOutputError) throw error;
-    throw new ToolOutputError(toolName, [`value snapshot failed: ${toolErrorMessage(error)}`]);
-  }
-}
-function toolErrorMessage(error) {
-  try {
-    if (error instanceof Error) return error.message;
-    if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") {
-      return error.message;
-    }
-    return String(error);
-  } catch {
-    return "<unprintable thrown value>";
+    throw new ToolOutputError(toolName, [`value snapshot failed: ${errorMessage(error)}`]);
   }
 }
 function failureMessageFromContent(content) {
@@ -6268,12 +6475,33 @@ function errorInfo(error) {
     return void 0;
   }
 }
+function approvalDenial(reason, code) {
+  return { kind: "deny", reason, info: { name: APPROVAL_ERROR_NAME, code } };
+}
+function isUnclassifiedCancellation(error, signal) {
+  if (errorInfo(error) !== void 0) return false;
+  try {
+    return error === signal.reason || error instanceof Error && error.name === "AbortError";
+  } catch {
+    return false;
+  }
+}
+function cancellationErrorResult(error, bodyInvoked) {
+  if (isMessagelessObject(error)) return bodyInvoked ? toolAbortedResult() : toolAbortedBeforeDispatchResult();
+  return toolErrorResult(error, { name: "AbortError", code: bodyInvoked ? TOOL_ABORTED : TOOL_ABORTED_BEFORE_DISPATCH });
+}
+function isMessagelessObject(error) {
+  try {
+    return typeof error === "object" && error !== null && !(error instanceof Error) && !("message" in error && typeof error.message === "string");
+  } catch {
+    return false;
+  }
+}
 function createExecutionToken() {
   return /* @__PURE__ */ Symbol("dsh.tool.execution");
 }
-function toolErrorResult(error) {
-  const info = errorInfo(error);
-  const message = toolErrorMessage(error);
+function toolErrorResult(error, info = errorInfo(error)) {
+  const message = errorMessage(error);
   return {
     content: [{ type: "text", text: `Error: ${message}` }],
     isError: true,
@@ -6339,25 +6567,515 @@ function toolAbortedBeforeDispatchResult(prior) {
   };
 }
 
-// third_party/dsh-tools/packages/core/tool-executor-native/src/index.ts
-var NativeToolExecutor = class {
-  constructor(ctx2, maxParallel = () => 10) {
-    this.maxParallel = maxParallel;
-    this.pipeline = new ToolExecutionPipeline(ctx2);
+// third_party/dsh-tools/packages/core/tools/src/index.ts
+var ToolLayer = class {
+  tools;
+  includes = new AnonymousEntries();
+  restrictions = new AnonymousEntries();
+  constructor(scope) {
+    this.tools = new NamedEntries((name4) => new Error(scope === void 0 ? `tool "${name4}" is already registered (for a per-agent variant, register through that agent's \`agent.ctx\` instead)` : `tool "${name4}" is already registered in this scope`));
   }
-  maxParallel;
-  pipeline;
-  describe(tools) {
-    return { schemas: tools.map((definition) => projectToolSchema(definition, false)) };
+  /** Whether every contribution table in this layer is empty. */
+  isEmpty() {
+    return this.tools.isEmpty() && this.includes.isEmpty() && this.restrictions.isEmpty();
   }
-  execute(input2) {
-    return executeToolBatch(input2, this.pipeline, this.maxParallel);
+  /** Whether every compiled restriction in this layer admits an inherited tool name. */
+  admits(name4) {
+    for (const filter of this.restrictions.values()) {
+      if (filter.allow !== void 0 && !filter.allow.has(name4) || filter.deny !== void 0 && filter.deny.has(name4)) return false;
+    }
+    return true;
+  }
+  /** Registrations, then included entries, as the viewing scope resolves them. */
+  candidates(scope) {
+    return collectToolCandidates(this.tools.values(), this.includes.values(), scope);
+  }
+  /** The registration or included entry with one name, as the viewing scope resolves it. */
+  candidate(name4, scope) {
+    return findToolCandidate(this.tools.get(name4), this.includes.values(), name4, scope);
+  }
+  /** Every name this layer can offer: registrations plus each inclusion's unscoped entries. */
+  names() {
+    return [...this.tools.keys(), ...[...this.includes.values()].flatMap((source) => source.getAll().map((tool) => tool.name))];
   }
 };
-var name = "native-tool-executor";
+var GuardLayer = class {
+  guards = new AnonymousEntries();
+  isEmpty() {
+    return this.guards.isEmpty();
+  }
+};
+var ToolsService = class extends cordis_exports.Service {
+  static inject = ["systemPrompt"];
+  static Config = z.object({
+    mode: z.never().description("Removed. Mount a native or PTC root tool registry instead."),
+    maxParallelSubCalls: z.never().description("Moved to the PTC tool registry configuration.")
+  });
+  /** Emit `tools/change` from this service's own context, which outlives a caller that unloads. */
+  notifyChange = () => {
+    this.ctx.emit("tools/change");
+  };
+  layers = new ScopedLayers((scope) => new ToolLayer(scope), this.notifyChange);
+  /** Root selections by scope key; ended scopes release theirs, while an unloaded selection stays recorded. */
+  roots = /* @__PURE__ */ new WeakMap();
+  /** The `roots` key of the unscoped selection, which serves every scope without its own. */
+  unscoped = {};
+  /** Host registries by scope key, keyed like `roots`. */
+  hosts = /* @__PURE__ */ new WeakMap();
+  guards = new ScopedLayers(() => new GuardLayer(), () => {
+  });
+  viewing = false;
+  /** Whether `ctx.tools` is calling into a root, which must not read `ctx.tools`. */
+  callingRoot = false;
+  /** Roots that already include the registrations, which serve every scope that selects them. */
+  includedRoots = /* @__PURE__ */ new WeakSet();
+  /** Registered tools with guidance by section name; their registrations render the shared section. */
+  guidanceTools = /* @__PURE__ */ new Map();
+  /** The registrations each scope sees, which every selected root includes. */
+  registrations = {
+    get: (name4, scope) => this.registered(name4, scope),
+    getAll: (scope) => listToolCandidates(this.visible(scope))
+  };
+  constructor(ctx2) {
+    super(ctx2, "tools");
+    ctx2.systemPrompt.tools(({ scope, toolStep }) => {
+      const declared = toolStep !== void 0 && toolStep.agent === scope ? toolStep.declarations : this.getAll(scope);
+      return {
+        schemas: declared.map((definition) => projectToolSchema(definition, false)),
+        knownNames: [.../* @__PURE__ */ new Set([...declared.map((definition) => definition.name), ...this.names(scope).known])]
+      };
+    });
+  }
+  /**
+   * Register in the calling scope. The tool reaches the root the scope
+   * selects and the roots its descendant scopes select: a native root offers
+   * it as an entry, a PTC root binds it in programs. Nearer scopes shadow
+   * farther ones; duplicates within one scope, a name an inclusion in the
+   * scope already offers, and the reserved `run_code` name fail. A tool's
+   * `guidance` registers its system prompt section in the same effect; the
+   * section renders while the viewing scope's registrations resolve the tool.
+   * @param tool - tool schema, execution, and optional finalization, presentation, or guidance.
+   * @returns the exact disposer that unregisters the tool and its guidance.
+   * @throws ToolCompositionError when the scope's inclusions already offer another definition with the name.
+   */
+  register(tool) {
+    assertToolDefinition(tool);
+    this.read(() => {
+      const offered = findToolCandidate(void 0, this.ownLayer()?.includes.values() ?? [], tool.name, void 0);
+      if (offered !== void 0) resolveToolCandidate(tool.name, mergeToolCandidate(offered, tool));
+    });
+    const guidance = tool.guidance;
+    if (guidance === void 0) {
+      return this.layers.effect(this.ctx, (layer) => layer.tools.insert(tool.name, tool), { label: "tools.register()" });
+    }
+    const section = guidance.section ?? `tool:${tool.name}`;
+    return this.ctx.effect(function* () {
+      yield this.layers.effect(this.ctx, (layer) => layer.tools.insert(tool.name, tool), { label: "tools.register()" });
+      const tools = this.guidanceTools.get(section) ?? [];
+      this.guidanceTools.set(section, tools);
+      tools.push(tool);
+      yield () => {
+        tools.splice(tools.indexOf(tool), 1);
+        if (tools.length === 0) this.guidanceTools.delete(section);
+      };
+      yield this.ctx.systemPrompt.section({
+        name: section,
+        order: this.ctx.systemPrompt.getSectionOrder(guidance.order),
+        interpolate: false,
+        ...guidance.retirement === void 0 ? {} : { retirement: guidance.retirement },
+        text: (context) => this.guidanceText(tools, guidance, context)
+      });
+    }.bind(this), "tools.register()");
+  }
+  /**
+   * Render a guidance section for the viewing scope.
+   * @param tools - the tools that share the section.
+   * @param guidance - guidance of the registration the system prompt renders.
+   * @param context - the assembly context, whose scope views the tools.
+   * @returns the section text, or empty text when the scope's registrations resolve none of the tools.
+   * @throws ToolCompositionError when the deciding scope offers several definitions under one of the names.
+   */
+  guidanceText(tools, guidance, context) {
+    const available = new Set(tools.filter((tool) => this.registered(tool.name, context.scope) === tool).map((tool) => tool.name));
+    if (available.size === 0) return "";
+    return typeof guidance.text === "string" ? guidance.text : guidance.text([...available].sort());
+  }
+  /**
+   * Include another registry's entries in the calling scope; they reach roots
+   * as registrations do. Each query reads the source for the viewing scope.
+   * Descendant scopes inherit the entries, so their restrictions apply; the
+   * including scope's own restrictions do not.
+   * @param registry - source that keeps ownership of its definitions.
+   * @returns the exact disposer that removes this inclusion.
+   * @throws ToolCompositionError when the scope already offers another definition under one of the source's names,
+   * when the source itself offers several definitions under one of them, or when the source includes this service.
+   */
+  include(registry) {
+    this.read(() => {
+      const layer = this.ownLayer();
+      const sources = [...layer?.includes.values() ?? [], registry];
+      for (const name4 of new Set(registry.getAll().map((definition) => definition.name))) {
+        resolveToolCandidate(name4, findToolCandidate(layer?.tools.get(name4), sources, name4, void 0));
+      }
+    });
+    return this.layers.effect(this.ctx, (layer) => layer.includes.append(registry), { label: "tools.include()" });
+  }
+  /**
+   * The calling scope's existing layer; the global layer for an unscoped context.
+   * Conflicts are checked against every name a contribution can offer, before it
+   * publishes, so a conflicting plugin fails at load. Later changes inside an
+   * included registry fail the queries that reach them.
+   */
+  ownLayer() {
+    const scope = scopeOf(this.ctx);
+    return scope === void 0 ? this.layers.global : this.layers.peek(scope);
+  }
+  /**
+   * Run one read of contributions, rejecting a read that re-enters through an inclusion.
+   * @param read - lookup over this service's layers and their inclusions.
+   * @returns the lookup result.
+   * @throws ToolCompositionError when an included registry reads this service again.
+   */
+  read(read) {
+    if (this.viewing) throw inclusionCycle();
+    this.viewing = true;
+    try {
+      return read();
+    } finally {
+      this.viewing = false;
+    }
+  }
+  /**
+   * Restrict inherited tools for the calling scope. Restrictions intersect;
+   * the scope's own registrations and inclusions stay visible. `allow` names
+   * must be ones an inherited registration or inclusion can offer; an
+   * inclusion contributes its unscoped entries, so a tool a provider adds to
+   * Agents later can be allowed in advance. `deny` accepts any name, so a
+   * scope can deny a tool before anything offers it.
+   * @param filter - inherited-tool mask: `allow` (keep only) and/or `deny` (remove).
+   * @returns the exact disposer that lifts this restriction.
+   * @throws Error when the context is unscoped, the filter is empty, a name is `run_code`, or an `allow` name is not inherited.
+   */
+  restrict(filter) {
+    const scope = scopeOf(this.ctx);
+    if (scope === void 0) {
+      throw new Error("tools.restrict() requires a scoped context (agent.ctx): a context-global restriction would mask every agent \u2014 deny the tool for the intended agent instead");
+    }
+    const allow = filter.allow;
+    const deny = filter.deny;
+    if (allow === void 0 && deny === void 0) {
+      throw new Error("tools.restrict({}) is a no-op: pass `allow` and/or `deny` (an empty filter is almost always a materialized-empty-config bug)");
+    }
+    const compiled = {
+      ...allow !== void 0 ? { allow: new Set(allow) } : {},
+      ...deny !== void 0 ? { deny: new Set(deny) } : {}
+    };
+    if ([...allow ?? [], ...deny ?? []].includes(RUN_CODE_NAME)) {
+      throw new Error(`tools.restrict() cannot name reserved PTC program entry "${RUN_CODE_NAME}"; restrict the tools programs call instead`);
+    }
+    const known = this.names(scope).restrictable;
+    const unknown = (allow ?? []).filter((name4) => !known.has(name4));
+    if (unknown.length > 0) {
+      throw new Error(`tools.restrict() names unknown inherited tool${unknown.length > 1 ? "s" : ""} ${unknown.map((n) => `"${n}"`).join(", ")}; known inherited tools: ${[...known].sort().join(", ") || "(none)"}`);
+    }
+    return this.layers.effect(this.ctx, (layer) => layer.restrictions.append(compiled), { label: "tools.restrict()" });
+  }
+  /**
+   * Resolve the deciding candidates a scope sees. Restrictions across the scope
+   * chain intersect over inherited tools; the viewing scope's own contributions
+   * remain exempt. The nearest place offering a name decides it.
+   * @param scope - the viewing scope, or undefined for the unscoped view.
+   * @returns visible candidates by name.
+   */
+  visible(scope) {
+    return this.read(() => {
+      const layers = this.layers.chainLayers(scope);
+      const own = this.layers.peek(scope);
+      const inherited = this.layers.global.candidates(scope);
+      for (const layer of layers) {
+        if (layer === own) continue;
+        for (const [name4, candidate] of layer.candidates(scope)) inherited.set(name4, candidate);
+      }
+      const visible = /* @__PURE__ */ new Map();
+      for (const [name4, candidate] of inherited) {
+        if (layers.every((layer) => layer.admits(name4))) visible.set(name4, candidate);
+      }
+      for (const [name4, candidate] of own?.candidates(scope) ?? []) visible.set(name4, candidate);
+      return visible;
+    });
+  }
+  /**
+   * Collect the names a scope's contributions can offer before restrictions,
+   * including every entry its inclusions offer to any Agent.
+   * @param scope - the viewing scope, or undefined for the unscoped view.
+   * @returns known and restrictable names.
+   */
+  names(scope) {
+    return this.read(() => {
+      const layers = this.layers.chainLayers(scope);
+      const own = this.layers.peek(scope);
+      const inheritedLayers = [this.layers.global, ...layers.filter((layer) => layer !== own)];
+      const restrictable = new Set(inheritedLayers.flatMap((layer) => layer.names()));
+      return { restrictable, known: /* @__PURE__ */ new Set([...restrictable, ...own?.names() ?? []]) };
+    });
+  }
+  /**
+   * Resolve one registration as a scope sees it: nearer contributions shadow
+   * farther ones, and a restricted inherited tool reads as absent.
+   * @param name - the tool name as registered or included.
+   * @param scope - the viewing scope (the agent); omitted selects the unscoped view.
+   * @returns the registration the scope resolves, or undefined when none is visible.
+   * @throws ToolCompositionError when the deciding scope offers several definitions.
+   */
+  registered(name4, scope) {
+    return resolveToolCandidate(name4, this.read(() => {
+      const layers = this.layers.chainLayers(scope);
+      const own = this.layers.peek(scope);
+      const owned = own?.candidate(name4, scope);
+      if (owned !== void 0) return owned;
+      if (!layers.every((layer) => layer.admits(name4))) return void 0;
+      for (const layer of layers.toReversed()) {
+        if (layer === own) continue;
+        const inherited = layer.candidate(name4, scope);
+        if (inherited !== void 0) return inherited;
+      }
+      return this.layers.global.candidate(name4, scope);
+    }));
+  }
+  /**
+   * Resolve one entry of the root a scope selects: a native root resolves the
+   * scope's registrations, a PTC root only its program entry.
+   * @param name - entry name.
+   * @param scope - the viewing scope (the agent); omitted reads the root the unscoped context selects.
+   * @returns the root's entry, or undefined when the root has none with that name.
+   * @throws ToolRegistryUnavailableError when the scope's selected root is missing or unloaded.
+   * @throws ToolCompositionError when the deciding scope offers several definitions, or when the root
+   * or an included registry reads `ctx.tools`.
+   */
+  get(name4, scope) {
+    return this.callRoot(() => this.selectRoot(scope).get(name4, scope));
+  }
+  /**
+   * List the entries of the root a scope selects, which its model steps
+   * declare: a native root lists the scope's registrations after shadowing and
+   * restrictions, a PTC root only its program entry.
+   * @param scope - the viewing scope (the agent); omitted reads the root the unscoped context selects.
+   * @returns the root's entries.
+   * @throws ToolRegistryUnavailableError when the scope's selected root is missing or unloaded.
+   * @throws ToolCompositionError when a visible name has several definitions in its deciding scope, or
+   * when the root or an included registry reads `ctx.tools`.
+   */
+  getAll(scope) {
+    return this.callRoot(() => resolveToolList(this.selectRoot(scope).getAll(scope)));
+  }
+  /**
+   * Run one call into a root registry. A root receives the registrations from
+   * `setRoot()`, so a root that reads `ctx.tools` during the call would read
+   * itself; that read fails instead of recursing. A read that arrives while the
+   * registrations are being read comes from an included registry and fails as
+   * an inclusion cycle.
+   * @param call - lookup or inclusion on a root registry.
+   * @returns the call's result.
+   * @throws ToolCompositionError when the root or an included registry reads `ctx.tools` during the call.
+   */
+  callRoot(call) {
+    if (this.viewing) throw inclusionCycle();
+    if (this.callingRoot) {
+      throw new ToolCompositionError("a root tool registry must not include or read ctx.tools; ctx.tools.setRoot() gives the root the registrations each scope sees");
+    }
+    this.callingRoot = true;
+    try {
+      return call();
+    } finally {
+      this.callingRoot = false;
+    }
+  }
+  /**
+   * Select the root registry for the calling scope; an unscoped call selects
+   * the root for every scope without its own. Agents use the nearest selected root. The
+   * root includes the registrations each viewing scope sees, and keeps them
+   * after unloading so accepted batches settle their calls; selecting the
+   * same registry again does not include them twice. A root must not include
+   * or read `ctx.tools`: such a read fails with `ToolCompositionError` when
+   * the root is selected or, for a root that reads it later, in the lookup or
+   * batch that reaches it. Register tools through `ctx.tools`: a tool
+   * registered directly in a root skips the scope's conflict check, so another
+   * definition registered under its name through `ctx.tools` is accepted and
+   * the next `ctx.tools.getAll()` throws. Selecting or unloading a root emits
+   * `tools/change`; every observer runs, and an observer that throws fails the
+   * selection, which restores the scope's earlier selection, or none, and
+   * emits `tools/change` again.
+   * @param registry - initialized root owned by the contributing plugin.
+   * @returns the effect disposer. Unloading leaves the selection unavailable until it is replaced.
+   * @throws Error when the calling scope already has a live root.
+   * @throws ToolCompositionError when the root's own entries conflict with the registrations, or when the root reads `ctx.tools`.
+   * @throws an `AggregateError` whose `errors` holds the observer failures when a `tools/change` observer fails the selection.
+   */
+  setRoot(registry) {
+    const scope = scopeOf(this.ctx);
+    const key = scope ?? this.unscoped;
+    const existing = this.roots.get(key);
+    if (existing?.registry !== void 0) throw new Error("Only one root tool registry may be installed in each scope");
+    const record = { registry };
+    const select = (selection) => {
+      if (selection === void 0) this.roots.delete(key);
+      else this.roots.set(key, selection);
+    };
+    return this.ctx.effect(function* () {
+      const undo = this.callRoot(() => {
+        const removeInclusion = this.includedRoots.has(registry) ? void 0 : registry.include(this.registrations);
+        try {
+          resolveToolList(registry.getAll(scope));
+        } catch (error) {
+          removeInclusion?.();
+          throw error;
+        }
+        return removeInclusion;
+      });
+      select(record);
+      let committed = false;
+      yield () => {
+        if (committed) record.registry = void 0;
+        else {
+          select(existing);
+          undo?.();
+        }
+        this.notifyChange();
+      };
+      this.notifyChange();
+      committed = true;
+      this.includedRoots.add(registry);
+    }.bind(this), "tools.setRoot()");
+  }
+  /**
+   * Resolve the nearest root selected along the scope chain, ending with the unscoped selection.
+   * @param scope - Agent or preset scope; omitted reads only the unscoped selection.
+   * @returns the selected root; throws when it is missing or unloaded.
+   */
+  selectBaseRoot(scope) {
+    const record = [...scopeChainOf(scope), this.unscoped].map((key) => this.roots.get(key)).find((found) => found !== void 0);
+    if (record?.registry === void 0) throw new ToolRegistryUnavailableError();
+    return record.registry;
+  }
+  /**
+   * The registry that answers a scope's lookups: the nearest host
+   * registry, which reads the scope's root, else the root itself.
+   * @param scope - Agent or preset scope; omitted reads only the unscoped selections.
+   * @throws ToolRegistryUnavailableError when the scope's root is missing or unloaded.
+   */
+  selectRoot(scope) {
+    const root = this.selectBaseRoot(scope);
+    return [...scopeChainOf(scope), this.unscoped].map((key) => this.hosts.get(key)).find((found) => found !== void 0) ?? root;
+  }
+  /**
+   * Select the execution host registry for the calling scope and the scopes
+   * below it without their own. `ctx.tools` includes the root each viewing
+   * scope selects in it, resolved at every query, so it stays above any root
+   * the scope selects, including one that loads later or reloads; lookups,
+   * declarations, and calls then go through it. It offers the root's entries
+   * on execution hosts, such as copies with `resolveHost` whose
+   * `origin` names the root's definition, and must not read `ctx.tools`.
+   * Selecting or removing it emits `tools/change`.
+   * @param registry - the execution host registry; its `include()` receives, once, a view of the root each scope selects.
+   * @returns the effect disposer that removes the registry and its inclusion.
+   * @throws Error when the calling scope already has a host registry.
+   * @throws ToolCompositionError when the registry reads `ctx.tools` or offers conflicting entries for the calling scope's root.
+   */
+  setHosts(registry) {
+    const scope = scopeOf(this.ctx);
+    const key = scope ?? this.unscoped;
+    if (this.hosts.has(key)) throw new Error("Only one tool host registry may be set in each scope");
+    return this.ctx.effect(function* () {
+      const removeInclusion = this.callRoot(() => registry.include({
+        get: (name4, viewer) => this.selectBaseRoot(viewer).get(name4, viewer),
+        getAll: (viewer) => this.selectBaseRoot(viewer).getAll(viewer)
+      }));
+      this.hosts.set(key, registry);
+      yield () => {
+        this.hosts.delete(key);
+        removeInclusion();
+        this.notifyChange();
+      };
+      const record = [...scopeChainOf(scope), this.unscoped].map((found) => this.roots.get(found)).find((found) => found !== void 0);
+      if (record?.registry !== void 0) this.callRoot(() => resolveToolList(registry.getAll(scope)));
+      this.notifyChange();
+    }.bind(this), "tools.setHosts()");
+  }
+  /**
+   * Execute a complete batch of calls to the entries of the root the Agent
+   * selects, or the unscoped context's root for a standalone call. Each call runs the entry the root
+   * resolves for the Agent; with a model step, only the exact entry the step
+   * declared, and any other call fails as `UNKNOWN_TOOL`. A call naming a
+   * tool the Agent can reach only from the root's entries, such as a program
+   * binding, fails as `UNKNOWN_TOOL` before `tools/pre-execute`, approval,
+   * guards, and execution wrappers, and its message names the entries the
+   * Agent can call directly. An accepted batch settles through the root it
+   * started with even if that root unloads. With log, root call/result events are committed to
+   * the Agent's Session; without log, they are omitted. One outcome is
+   * returned per input call in input order, including skipped calls on abort,
+   * and the batch never settles while started work is still running.
+   * Internal failures reject with ToolBatchExecutionError after draining,
+   * preserving committed outcomes and context; callers must stop dependent
+   * work and repair missing log results.
+   * @param input - original calls, cancellation, optional concurrency override, Agent, model step, and logging step.
+   * @returns settled results, deferred context, and whether a success concludes the turn.
+   * @throws ToolRegistryUnavailableError when the Agent's selected root is missing or unloaded.
+   */
+  async execute(input2) {
+    const root = this.selectRoot(input2.agent);
+    const pipeline = new ToolExecutionPipeline(this.ctx, {
+      get: (name4, scope, toolStep) => {
+        const entry = this.callRoot(() => root.get(name4, scope));
+        return entry !== void 0 && (toolStep?.declares(entry) ?? true) ? entry : void 0;
+      },
+      reject: (exec) => {
+        if (this.callRoot(() => root.get(exec.name, exec.agent)) !== void 0) return void 0;
+        if (this.registered(exec.name, exec.agent) === void 0) return void 0;
+        const callable = exec.toolStep === void 0 ? this.callRoot(() => root.getAll(exec.agent)) : exec.toolStep.declarations.filter((entry) => this.callRoot(() => root.get(entry.name, exec.agent)) === entry);
+        return new ToolNotFoundError(exec.name, [...new Set(callable.map((entry) => entry.name))]);
+      }
+    });
+    return executeToolBatch(input2, pipeline);
+  }
+  /**
+   * Register a monotonic denial in the calling scope.
+   * @param guard - evaluated after extensible pre-execute policy by the shared pipeline.
+   * @returns the effect disposer that removes this guard.
+   */
+  guard(guard) {
+    return this.guards.effect(this.ctx, (layer) => layer.guards.append(guard), { label: "tools.guard()" });
+  }
+  /**
+   * Check global and inherited guards after pre-execute policy and approval resolve.
+   * @param exec - invocation whose guards are checked before dispatch.
+   * @returns the first denial with its optional structured identity, or undefined when no guard denies.
+   */
+  checkGuards(exec) {
+    for (const layer of [this.guards.global, ...this.guards.chainLayers(exec.agent)]) {
+      for (const guard of layer.guards.values()) {
+        const denial = guard(exec);
+        if (denial !== void 0) return typeof denial === "string" ? { reason: denial } : denial;
+      }
+    }
+    return void 0;
+  }
+};
+function inclusionCycle() {
+  return new ToolCompositionError("tool registry inclusion cycle reaches ctx.tools");
+}
+
+// third_party/dsh-tools/packages/core/tool-registry-native/src/index.ts
+var src_exports = {};
+__export(src_exports, {
+  NativeToolRegistry: () => NativeToolRegistry,
+  apply: () => apply,
+  inject: () => inject,
+  name: () => name
+});
+var name = "native-tool-registry";
 var inject = ["tools"];
 function apply(ctx2) {
-  ctx2.tools.setExecutor(new NativeToolExecutor(ctx2));
+  ctx2.tools.setRoot(new NativeToolRegistry());
 }
 
 // third_party/dsh-tools/packages/shell/tool-pwsh/src/index.ts
@@ -6373,43 +7091,55 @@ import z2 from "@deepseek-ai/schemastery";
 
 // third_party/dsh-tools/packages/sandbox/sandbox/src/locales.ts
 var en = {
-  escalation: (mode, justification) => `Allow this operation with ${mode} permissions: ${justification}`
+  escalation: (mode, justification) => `Allow this operation with ${mode} permissions: ${justification}`,
+  escalationIn: (mode, host2, directory, justification) => `Allow this operation on ${host2} in ${directory} with ${mode} permissions: ${justification}`
 };
 var zh = {
-  escalation: (mode, justification) => `\u5141\u8BB8\u672C\u6B21\u64CD\u4F5C\u4F7F\u7528 ${mode} \u6743\u9650\uFF1A${justification}`
+  escalation: (mode, justification) => `\u5141\u8BB8\u672C\u6B21\u64CD\u4F5C\u4F7F\u7528 ${mode} \u6743\u9650\uFF1A${justification}`,
+  escalationIn: (mode, host2, directory, justification) => `\u5141\u8BB8\u672C\u6B21\u64CD\u4F5C\u5728 ${host2} \u7684 ${directory} \u4E2D\u4F7F\u7528 ${mode} \u6743\u9650\uFF1A${justification}`
 };
 var ja = {
-  escalation: (mode, justification) => `${mode} \u6A29\u9650\u3067\u3053\u306E\u64CD\u4F5C\u3092\u8A31\u53EF\u3057\u307E\u3059\uFF1A${justification}`
+  escalation: (mode, justification) => `${mode} \u6A29\u9650\u3067\u3053\u306E\u64CD\u4F5C\u3092\u8A31\u53EF\u3057\u307E\u3059\uFF1A${justification}`,
+  escalationIn: (mode, host2, directory, justification) => `${mode} \u6A29\u9650\u3067 ${host2} \u306E ${directory} \u306B\u304A\u3051\u308B\u3053\u306E\u64CD\u4F5C\u3092\u8A31\u53EF\u3057\u307E\u3059\uFF1A${justification}`
 };
 var es = {
-  escalation: (mode, justification) => `Permitir esta operaci\xF3n con permisos ${mode}: ${justification}`
+  escalation: (mode, justification) => `Permitir esta operaci\xF3n con permisos ${mode}: ${justification}`,
+  escalationIn: (mode, host2, directory, justification) => `Permitir esta operaci\xF3n en ${host2} dentro de ${directory} con permisos ${mode}: ${justification}`
 };
 var fr = {
-  escalation: (mode, justification) => `Autoriser cette op\xE9ration avec les permissions ${mode} : ${justification}`
+  escalation: (mode, justification) => `Autoriser cette op\xE9ration avec les permissions ${mode} : ${justification}`,
+  escalationIn: (mode, host2, directory, justification) => `Autoriser cette op\xE9ration sur ${host2} dans ${directory} avec les permissions ${mode} : ${justification}`
 };
 var de = {
-  escalation: (mode, justification) => `Diesen Vorgang mit ${mode}-Berechtigungen zulassen: ${justification}`
+  escalation: (mode, justification) => `Diesen Vorgang mit ${mode}-Berechtigungen zulassen: ${justification}`,
+  escalationIn: (mode, host2, directory, justification) => `Diesen Vorgang auf ${host2} in ${directory} mit ${mode}-Berechtigungen zulassen: ${justification}`
 };
 var ru = {
-  escalation: (mode, justification) => `\u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044C \u044D\u0442\u0443 \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u044E \u0441 \u043F\u0440\u0430\u0432\u0430\u043C\u0438 ${mode}: ${justification}`
+  escalation: (mode, justification) => `\u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044C \u044D\u0442\u0443 \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u044E \u0441 \u043F\u0440\u0430\u0432\u0430\u043C\u0438 ${mode}: ${justification}`,
+  escalationIn: (mode, host2, directory, justification) => `\u0420\u0430\u0437\u0440\u0435\u0448\u0438\u0442\u044C \u044D\u0442\u0443 \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u044E \u043D\u0430 ${host2} \u0432 ${directory} \u0441 \u043F\u0440\u0430\u0432\u0430\u043C\u0438 ${mode}: ${justification}`
 };
 var pt = {
-  escalation: (mode, justification) => `Permitir esta opera\xE7\xE3o com permiss\xF5es ${mode}: ${justification}`
+  escalation: (mode, justification) => `Permitir esta opera\xE7\xE3o com permiss\xF5es ${mode}: ${justification}`,
+  escalationIn: (mode, host2, directory, justification) => `Permitir esta opera\xE7\xE3o em ${host2} dentro de ${directory} com permiss\xF5es ${mode}: ${justification}`
 };
-function escalationDisplayReason(mode, justification) {
-  return {
-    en: en.escalation(mode, justification),
-    zh: zh.escalation(mode, justification),
-    ja: ja.escalation(mode, justification),
-    es: es.escalation(mode, justification),
-    fr: fr.escalation(mode, justification),
-    de: de.escalation(mode, justification),
-    ru: ru.escalation(mode, justification),
-    pt: pt.escalation(mode, justification)
-  };
+function escalationDisplayReason(mode, justification, host2) {
+  const text = (locale) => host2 === void 0 ? locale.escalation(mode, justification) : locale.escalationIn(mode, host2.name, host2.directory, justification);
+  return { en: text(en), zh: text(zh), ja: text(ja), es: text(es), fr: text(fr), de: text(de), ru: text(ru), pt: text(pt) };
 }
 
 // third_party/dsh-tools/packages/sandbox/sandbox/src/escalation.ts
+var SandboxEscalationError = class extends HarnessError {
+  code;
+  /**
+   * @param message - the model-facing explanation and the safe next step.
+   * @param code - the failure class consumers route on.
+   */
+  constructor(message, code) {
+    super(message, code);
+    this.name = "SandboxEscalationError";
+    this.code = code;
+  }
+};
 var WIDER_MODES = {
   "read-only": ["workspace-write", "danger-full-access"],
   "workspace-write": ["danger-full-access"]
@@ -6417,13 +7147,13 @@ var WIDER_MODES = {
 var ESCALATION_TARGETS = ["workspace-write", "danger-full-access"];
 function validateEscalationArgs(sandboxPermissions, justification) {
   if (sandboxPermissions !== void 0 && justification === void 0) {
-    throw new Error("invalid escalation: sandbox_permissions requires a justification");
+    throw new SandboxEscalationError("invalid escalation: sandbox_permissions requires a justification", "SANDBOX_ESCALATION_INVALID_ARGUMENT");
   }
   if (justification !== void 0 && sandboxPermissions === void 0) {
-    throw new Error("invalid escalation: justification is only valid together with sandbox_permissions");
+    throw new SandboxEscalationError("invalid escalation: justification is only valid together with sandbox_permissions", "SANDBOX_ESCALATION_INVALID_ARGUMENT");
   }
   if (justification !== void 0 && justification.trim().length === 0) {
-    throw new Error("invalid justification: expected a non-empty sentence");
+    throw new SandboxEscalationError("invalid justification: expected a non-empty sentence", "SANDBOX_ESCALATION_INVALID_ARGUMENT");
   }
 }
 function sandboxDenialMarker(mode) {
@@ -6436,23 +7166,32 @@ function sandboxPermissionsDescription(subject) {
   return `The narrowest wider sandbox mode for a one-shot retry of the exact ${subject} the sandbox just denied; the retry asks the user for approval.`;
 }
 async function approveEscalation(request2, approval) {
-  const { requestedMode: mode, effectiveMode, justification, subject } = request2;
-  if (mode === effectiveMode) return effectiveMode;
+  const { requestedMode: mode, effectiveMode, justification, subject, host: host2 } = request2;
+  if (mode === effectiveMode || (WIDER_MODES[mode] ?? []).includes(effectiveMode)) return effectiveMode;
   if (!(WIDER_MODES[effectiveMode] ?? []).includes(mode)) {
-    throw new Error(`sandbox escalation to "${mode}" is not strictly wider than this call's current "${effectiveMode}" mode`);
+    throw new SandboxEscalationError(
+      `unsupported sandbox escalation from "${effectiveMode}" to "${mode}"`,
+      "SANDBOX_ESCALATION_INVALID_ARGUMENT"
+    );
   }
   if (approval.approver === void 0) {
-    throw new Error(`sandbox escalation to "${mode}" requires approval, but no approval service is composed`);
+    throw new SandboxEscalationError(
+      `sandbox escalation to "${mode}" requires approval, but no approval service is composed`,
+      "SANDBOX_ESCALATION_UNAVAILABLE"
+    );
   }
   if (approval.agent === void 0) {
-    throw new Error(`sandbox escalation to "${mode}" requires approval, but the call has no agent to route it through`);
+    throw new SandboxEscalationError(
+      `sandbox escalation to "${mode}" requires approval, but the call has no agent to route it through`,
+      "SANDBOX_ESCALATION_UNAVAILABLE"
+    );
   }
   const outcome = await approval.approver.request({
     agent: approval.agent,
     toolName: approval.toolName,
     callId: approval.callId,
-    reason: `escalate sandbox to ${mode}: ${justification}`,
-    displayReason: escalationDisplayReason(mode, justification),
+    reason: host2 === void 0 ? `escalate sandbox to ${mode}: ${justification}` : `escalate sandbox to ${mode} on ${host2.name} in ${host2.directory}: ${justification}`,
+    displayReason: escalationDisplayReason(mode, justification, host2),
     ...approval.signal ? { signal: approval.signal } : {}
   });
   switch (outcome) {
@@ -6461,14 +7200,29 @@ async function approveEscalation(request2, approval) {
     case "allowed-once":
       return mode;
     case "rejected":
-      throw new Error(`the user rejected escalating this ${subject} to "${mode}"; it stays denied, so stop and explain instead of working around it`);
+      throw new SandboxEscalationError(
+        `the user rejected escalating this ${subject} to "${mode}"; it stays denied, so stop and explain instead of working around it`,
+        "SANDBOX_ESCALATION_REJECTED"
+      );
     case "cancelled":
-      throw new Error(`approval for escalating to "${mode}" was cancelled`);
+      approval.signal?.throwIfAborted();
+      throw new SandboxEscalationError(`approval for escalating to "${mode}" was cancelled`, "SANDBOX_ESCALATION_CANCELLED");
     case "unavailable":
-      throw new Error(`sandbox escalation to "${mode}" requires approval, but no approval channel is available`);
+      throw new SandboxEscalationError(
+        `sandbox escalation to "${mode}" requires approval, but no approval channel is available`,
+        "SANDBOX_ESCALATION_UNAVAILABLE"
+      );
     default:
       return assertNever(outcome, "EscalationOutcome");
   }
+}
+
+// third_party/dsh-tools/packages/sandbox/sandbox/src/remote-policy.ts
+async function remoteSandboxPolicy(policy, directory, defaultDirectory) {
+  if (policy === void 0) return void 0;
+  if (directory !== void 0) return { mode: policy.mode, workspaceRoot: directory };
+  if (policy.mode === "danger-full-access") return void 0;
+  return { mode: policy.mode, workspaceRoot: await defaultDirectory() };
 }
 
 // third_party/dsh-tools/packages/sandbox/sandbox/src/diagnostics.ts
@@ -6549,6 +7303,14 @@ var ShellExecutor = class extends cordis_exports.Service {
   get sandboxMode() {
     return void 0;
   }
+  /**
+   * Identity of the shell program every command runs through.
+   * Executors construct their command argv from this value; reporting consumers may probe it.
+   * @returns the shell dialect and executable, or `undefined` when unknown.
+   */
+  get program() {
+    return void 0;
+  }
 };
 
 // third_party/dsh-tools/packages/shell/tool-pwsh/src/background.ts
@@ -6564,7 +7326,7 @@ function sandboxNotes(sandbox, escalationModes) {
   return [];
 }
 function processOutcome(proc, escalationModes = []) {
-  const base = proc.status === "killed" ? { status: "killed", detail: proc.signal !== null ? `signal: ${proc.signal}` : "killed before exit" } : { status: "completed", detail: `exit code: ${proc.exitCode ?? 0}` };
+  const base = proc.status === "killed" ? { status: "killed", detail: proc.signal !== null ? `signal: ${proc.signal}` : "killed before exit" } : { status: "completed", detail: `exit code: ${proc.exitCode ?? 0}`, exitCode: proc.exitCode ?? 0 };
   const notes = sandboxNotes(proc.sandbox, escalationModes);
   return notes.length === 0 ? base : { ...base, detail: `${base.detail}; ${notes.join(" ")}` };
 }
@@ -6588,6 +7350,7 @@ ${err}` : "");
 function processJob(start, outcome) {
   const controller = new AbortController();
   let process2;
+  let failure;
   const done = (async () => {
     try {
       process2 = await start(controller.signal);
@@ -6598,8 +7361,10 @@ function processJob(start, outcome) {
       }
       return outcome(process2);
     } catch (error) {
+      const killed = controller.signal.aborted && process2 === void 0;
+      if (!killed) failure = { error };
       return {
-        status: controller.signal.aborted && process2 === void 0 ? "killed" : "failed",
+        status: killed ? "killed" : "failed",
         detail: error instanceof Error ? error.message : String(error)
       };
     }
@@ -6610,7 +7375,8 @@ function processJob(start, outcome) {
       controller.abort(reason);
       process2?.kill();
     },
-    done
+    done,
+    failure: () => failure
   };
 }
 
@@ -6677,16 +7443,25 @@ var Config = z2.object({
   enableRunInBackground: z2.boolean().default(true),
   promoteOnTimeout: z2.boolean().default(true)
 });
-function validatePwshArgs(args) {
+function rejectUnadvertisedArgs(args, advertised) {
+  if (!advertised.escalation && (args.sandbox_permissions !== void 0 || (args.justification ?? "").trim() !== "")) {
+    throw new ToolArgsError(["sandbox_permissions and justification are not available in this composition (no sandboxing executor to escalate)"]);
+  }
+  if (!advertised.background && args.run_in_background === true) {
+    throw new ToolArgsError(["run_in_background is disabled for this deployment (enableRunInBackground: false)"]);
+  }
+}
+function validatePwshArgs(args, advertised) {
   if (args.command.trim().length === 0) {
-    throw new Error("invalid command: expected a non-empty string");
+    throw new ToolArgsError(["invalid command: expected a non-empty string"]);
   }
   if (args.description.trim().length === 0) {
-    throw new Error("invalid description: expected a non-empty string");
+    throw new ToolArgsError(["invalid description: expected a non-empty string"]);
   }
   if (args.timeoutMs !== void 0 && (!Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0)) {
-    throw new Error(`invalid timeoutMs: expected a positive number, got ${JSON.stringify(args.timeoutMs)}`);
+    throw new ToolArgsError([`invalid timeoutMs: expected a positive number, got ${JSON.stringify(args.timeoutMs)}`]);
   }
+  rejectUnadvertisedArgs(args, advertised);
   validateEscalationArgs(args.sandbox_permissions, args.justification);
 }
 function pwshDescription(windowsSandbox) {
@@ -6733,6 +7508,9 @@ function toolAborted() {
   error.name = "AbortError";
   return error;
 }
+function launchFailure(error, signal) {
+  return signal.aborted && error === signal.reason ? error : subprocessSpawnFailure(error, "pwsh");
+}
 var BACKGROUND_OUTPUT_PROPERTIES = {
   kind: { type: "string", required: true, const: "background" },
   jobId: { type: "string", required: true },
@@ -6749,9 +7527,6 @@ function apply2(ctx2, config = {}) {
   }
   const resolveSandboxPolicy = (exec) => sandboxPolicy?.resolve(exec.agent === void 0 ? {} : { session: exec.agent.session });
   const approvePwshEscalation = (mode, justification, exec, standingPolicy) => {
-    if (escalationModes.length === 0) {
-      throw new Error("sandbox_permissions is not available in this composition (no sandboxing executor to escalate)");
-    }
     const effectiveMode = standingPolicy.mode;
     return approveEscalation(
       { requestedMode: mode, justification, effectiveMode, subject: "command" },
@@ -6767,7 +7542,8 @@ function apply2(ctx2, config = {}) {
   ctx2.systemPrompt.section({
     name: "tool:pwsh",
     order: ctx2.systemPrompt.getSectionOrder("TOOL_PWSH"),
-    text: "Non-zero exits are reported as `[exit code: N]` markers; investigate failures before moving on. On Windows a killed process settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure."
+    text: "Non-zero exits are reported as `[exit code: N]` markers; investigate failures before moving on. On Windows a killed process settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure.",
+    retirement: "The pwsh tool is no longer available. Its guidance no longer applies."
   });
   const pwshTool = (jobs) => {
     const background = jobs !== void 0;
@@ -6775,6 +7551,7 @@ function apply2(ctx2, config = {}) {
     const startJob = (registry, args, exec, spec) => {
       let proc;
       let stopped;
+      let hooks;
       const id = registry.start({
         kind: "pwsh",
         label: args.command,
@@ -6782,25 +7559,26 @@ function apply2(ctx2, config = {}) {
         ...exec.agent ? { owner: exec.agent.id } : {},
         output: processSources(() => proc),
         run: () => {
-          const hooks = processJob(
+          const job = processJob(
             async (signal) => {
               proc = await ctx2.shell.execute({ ...spec, signal });
               return proc;
             },
             (started) => processOutcome(started, escalationModes)
           );
+          hooks = job;
           return {
-            done: hooks.done,
+            done: job.done,
             // A kill from outside this call (the human's, a parallel job_kill)
             // reaches the process here; its reason is what the model reads.
             cancel: (reason) => {
               stopped = reason;
-              hooks.cancel(reason);
+              job.cancel(reason);
             }
           };
         }
       });
-      return { id, process: () => proc, stopped: () => stopped };
+      return { id, process: () => proc, stopped: () => stopped, failure: () => hooks?.failure() };
     };
     const waitOnJob = async (registry, attached, exec, spec) => {
       const owner = exec.agent?.id;
@@ -6851,8 +7629,13 @@ function apply2(ctx2, config = {}) {
       }
       registry.remove(attached.id, owner);
       const process2 = attached.process();
-      if (process2 === void 0) throw new Error(view.detail);
-      const result = await process2.result();
+      if (process2 === void 0) {
+        const failure = attached.failure();
+        throw failure === void 0 ? new Error(view.detail) : launchFailure(failure.error, exec.signal);
+      }
+      const result = await process2.result().catch((error) => {
+        throw launchFailure(error, exec.signal);
+      });
       const stopped = attached.stopped();
       return { ...canonicalPwshResult(result, spec.workdir), ...stopped !== void 0 ? { stopped } : {} };
     };
@@ -6966,7 +7749,7 @@ function apply2(ctx2, config = {}) {
       },
       /* jscpd:ignore-start -- the execute path mirrors dsh-tool-bash's by design (see the pwsh-tool-and-executor Agent Note). */
       async execute(args, exec) {
-        validatePwshArgs(args);
+        validatePwshArgs(args, { escalation: escalationModes.length > 0, background: backgroundEnabled });
         const standingPolicy = resolveSandboxPolicy(exec);
         const approvedMode = args.sandbox_permissions !== void 0 && args.justification !== void 0 ? await approvePwshEscalation(args.sandbox_permissions, args.justification, exec, standingPolicy) : void 0;
         const policy = approvedMode === void 0 ? standingPolicy : { ...standingPolicy, mode: approvedMode };
@@ -6980,11 +7763,8 @@ function apply2(ctx2, config = {}) {
           ...policy !== void 0 ? { sandboxPolicy: policy } : {}
         };
         if (args.run_in_background === true) {
-          if (!backgroundEnabled) {
-            throw new Error("run_in_background is disabled for this deployment (enableRunInBackground: false)");
-          }
           if (jobs === void 0) {
-            throw new Error("background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs");
+            throw new ToolContextUnavailableError("background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs");
           }
           if (exec.signal.aborted) throw toolAborted();
           const spec2 = ctx2.shell.resolve({ ...request2, onExpiry: "none" });
@@ -7001,8 +7781,12 @@ function apply2(ctx2, config = {}) {
           if (attached !== void 0) return waitOnJob(jobs, attached, exec, spec2);
         }
         const spec = ctx2.shell.resolve({ ...request2, signal: exec.signal });
-        const foreground = await ctx2.shell.execute(spec);
-        const result = await foreground.result();
+        let result;
+        try {
+          result = await (await ctx2.shell.execute(spec)).result();
+        } catch (error) {
+          throw launchFailure(error, exec.signal);
+        }
         if (result.aborted) throw toolAborted();
         return canonicalPwshResult(result, spec.workdir);
       },
@@ -7068,7 +7852,7 @@ __export(src_exports3, {
   inject: () => inject3,
   name: () => name3
 });
-import z3 from "@deepseek-ai/schemastery";
+import z4 from "@deepseek-ai/schemastery";
 import { isAbsolute as isAbsolute5, sep } from "node:path";
 
 // third_party/dsh-tools/packages/shell/tool-bash/src/background.ts
@@ -7084,7 +7868,7 @@ function sandboxNotes2(sandbox, escalationModes) {
   return [];
 }
 function processOutcome2(proc, escalationModes = []) {
-  const base = proc.status === "killed" ? { status: "killed", detail: proc.signal !== null ? `signal: ${proc.signal}` : "killed before exit" } : { status: "completed", detail: `exit code: ${proc.exitCode ?? 0}` };
+  const base = proc.status === "killed" ? { status: "killed", detail: proc.signal !== null ? `signal: ${proc.signal}` : "killed before exit" } : { status: "completed", detail: `exit code: ${proc.exitCode ?? 0}`, exitCode: proc.exitCode ?? 0 };
   const notes = sandboxNotes2(proc.sandbox, escalationModes);
   return notes.length === 0 ? base : { ...base, detail: `${base.detail}; ${notes.join(" ")}` };
 }
@@ -7108,6 +7892,7 @@ ${err}` : "");
 function processJob2(start, outcome) {
   const controller = new AbortController();
   let process2;
+  let failure;
   const done = (async () => {
     try {
       process2 = await start(controller.signal);
@@ -7118,8 +7903,10 @@ function processJob2(start, outcome) {
       }
       return outcome(process2);
     } catch (error) {
+      const killed = controller.signal.aborted && process2 === void 0;
+      if (!killed) failure = { error };
       return {
-        status: controller.signal.aborted && process2 === void 0 ? "killed" : "failed",
+        status: killed ? "killed" : "failed",
         detail: error instanceof Error ? error.message : String(error)
       };
     }
@@ -7130,15 +7917,17 @@ function processJob2(start, outcome) {
       controller.abort(reason);
       process2?.kill();
     },
-    done
+    done,
+    failure: () => failure
   };
 }
 
 // third_party/dsh-tools/packages/shell/tool-bash/src/render.ts
 function streamText2(output) {
   if (!output.truncated) return output.text;
-  return `${output.text}
-[output truncated; full output: ${output.spillPath ?? "(unavailable)"}]`;
+  const notice = `[output truncated; full output: ${output.spillPath ?? "(unavailable)"}]`;
+  return output.text.length === 0 ? notice : `${output.text}
+${notice}`;
 }
 function renderResult(result, escalationModes = []) {
   const out = streamText2(result.stdout);
@@ -7190,23 +7979,244 @@ function renderJobRead(delta, lossy, spillPaths, sandbox, escalationModes = []) 
   return `${delta}${delta.length > 0 && !delta.endsWith("\n") ? "\n" : ""}${notices.join("\n")}`;
 }
 
+// third_party/dsh-tools/packages/shell/tool-bash/src/exec-host.ts
+import { posix } from "node:path";
+import { z as z3 } from "zod";
+var EXEC_HOST_RUN_STOPPED = "EXEC_HOST_RUN_STOPPED";
+var EXEC_HOST_OUTCOME_UNKNOWN = "EXEC_HOST_OUTCOME_UNKNOWN";
+var streamSchema = z3.object({ text: z3.string(), truncated: z3.boolean() });
+var sandboxSchema = z3.object({
+  mode: z3.enum(["read-only", "workspace-write", "danger-full-access"]),
+  enforcement: z3.enum(["full", "none"]).optional(),
+  denied: z3.boolean()
+});
+var outcomeSchema = z3.discriminatedUnion("kind", [
+  z3.object({
+    kind: z3.literal("exited"),
+    cwd: z3.string(),
+    exitCode: z3.number().int().nullable(),
+    signal: z3.string().nullable(),
+    stdout: streamSchema,
+    stderr: streamSchema,
+    sandbox: sandboxSchema.optional()
+  }),
+  z3.object({ kind: z3.literal("workdir"), cwd: z3.string() }),
+  z3.object({ kind: z3.literal("platform"), platform: z3.string() })
+]);
+async function execHostBash(request2, host2) {
+  if (host2.platform === "win32") return { kind: "platform", platform: host2.platform };
+  const base = request2.cwd ?? host2.cwd;
+  const cwd = request2.workdir === void 0 ? base : host2.path.resolve(base, request2.workdir);
+  let directory = false;
+  try {
+    directory = (await host2.fs.stat(cwd)).isDirectory();
+  } catch (_missing) {
+  }
+  if (!directory) return { kind: "workdir", cwd };
+  const budget = Math.max(0, Math.min(request2.maxBytes, Math.floor((host2.limits.maxMessageBytes - 4096 - 2 * cwd.length) / 4)));
+  const tail = (text, discarded) => {
+    const bytes = Buffer.from(text, "utf8");
+    if (bytes.length <= budget) return { text, truncated: discarded };
+    let start = bytes.length - budget;
+    while (start < bytes.length && (bytes[start] & 192) === 128) start++;
+    return { text: bytes.subarray(start).toString("utf8"), truncated: true };
+  };
+  const result = await host2.exec(["/usr/bin/env", "bash", "-c", request2.command], { cwd });
+  const { sandbox } = result;
+  return {
+    kind: "exited",
+    cwd,
+    exitCode: result.exitCode,
+    signal: result.signal,
+    stdout: tail(result.stdout, result.stdoutTruncated),
+    stderr: tail(result.stderr, result.stderrTruncated),
+    ...sandbox === void 0 ? {} : { sandbox }
+  };
+}
+function sandboxFacts(policy, report) {
+  if (policy === void 0) return void 0;
+  if (report === void 0) return { mode: policy.mode, denied: false, remote: true };
+  return {
+    mode: report.mode,
+    denied: report.denied,
+    remote: true,
+    // The exec host either enforces the run's policy completely or runs the command unwrapped, which reports no
+    // enforcement at all: only `full` is a fact the shell seam's completeness vocabulary can carry.
+    ...report.enforcement === "full" ? { enforcement: "full" } : {}
+  };
+}
+async function execute({ execHosts, run }, target, signal, command, awaitStop) {
+  const handle = execHosts.handle(target.id);
+  const sandbox = await remoteSandboxPolicy(
+    command.sandboxPolicy,
+    target.cwd,
+    async () => (await execHosts.capabilities(handle, { signal })).cwd
+  );
+  return run(handle, {
+    command: command.command,
+    cwd: target.cwd,
+    workdir: command.workdir,
+    maxBytes: command.maxBytes
+  }, { signal, awaitStop, ...sandbox === void 0 ? {} : { sandbox } });
+}
+function requestedDirectory(target, workdir) {
+  if (workdir === void 0) return target.cwd ?? ".";
+  return posix.isAbsolute(workdir) || target.cwd === void 0 ? workdir : posix.join(target.cwd, workdir);
+}
+function refusal(outcome, host2) {
+  switch (outcome.kind) {
+    case "workdir":
+      return new ToolArgsError([`workdir "${outcome.cwd}" is not a directory on host "${host2}"`]);
+    case "platform":
+      return new HarnessError(`bash runs only on POSIX hosts; host "${host2}" runs on ${outcome.platform}`, "REMOTE_SHELL_UNSUPPORTED");
+  }
+}
+function rejectedOutcome(error, signal, host2) {
+  const code = error instanceof HarnessError ? error.code : void 0;
+  if (code === EXEC_HOST_RUN_STOPPED || signal.aborted && error === signal.reason) {
+    return { status: "killed", detail: `stopped on host "${host2}"` };
+  }
+  const { message } = error;
+  if (code !== EXEC_HOST_OUTCOME_UNKNOWN) return { status: "failed", detail: message };
+  const ended = signal.aborted ? "before it confirmed that the command stopped" : "before the command finished";
+  return {
+    status: "failed",
+    detail: `the connection to host "${host2}" ended ${ended}, so whether the command still runs there is unknown: ${message}`
+  };
+}
+function appendStream(job, stream, channel) {
+  job.append(stream.text, { channel, ...stream.truncated ? { gapBefore: true } : {} });
+}
+var UNCONFINABLE_HINT = "[sandbox: no confined mode can run commands on this host \u2014 retry this exact command once with sandbox_permissions: danger-full-access + justification; the approval prompt asks the user]";
+function withEscalationHint(error, escalationModes) {
+  if (!escalationModes.includes("danger-full-access") || !(error instanceof HarnessError) || error.code !== "SANDBOX_UNAVAILABLE") {
+    return error;
+  }
+  const hinted = new HarnessError(`${error.message}
+${UNCONFINABLE_HINT}`, error.code, { cause: error });
+  hinted.name = error.name;
+  return hinted;
+}
+function execHostBashRunners(ctx2, escalationModes) {
+  let defined;
+  ctx2.inject(["execHosts"], (scoped) => {
+    defined = { execHosts: scoped.execHosts, run: scoped.execHosts.define(execHostBash, { result: outcomeSchema }) };
+    scoped.effect(() => () => {
+      defined = void 0;
+    });
+  });
+  const registered = (target) => {
+    if (defined === void 0) throw new HostUnavailableError(target.id);
+    return defined;
+  };
+  return {
+    async escalationHost(target, signal) {
+      const { execHosts } = registered(target);
+      const handle = execHosts.handle(target.id);
+      const directory = target.cwd ?? (await execHosts.capabilities(handle, { signal })).cwd;
+      return { name: execHosts.get(handle).displayName, directory };
+    },
+    async run(target, signal, call) {
+      const definition = registered(target);
+      const timeout = new AbortController();
+      const timer = setTimeout(() => {
+        timeout.abort(new Error(`timed out after ${call.timeoutMs}ms`));
+      }, call.timeoutMs);
+      let outcome;
+      try {
+        outcome = await execute(definition, target, AbortSignal.any([signal, timeout.signal]), call, false);
+      } catch (error) {
+        if (signal.aborted || !timeout.signal.aborted) throw error;
+        const sandbox2 = sandboxFacts(call.sandboxPolicy, void 0);
+        return {
+          kind: "foreground",
+          cwd: requestedDirectory(target, call.workdir),
+          exitCode: null,
+          signal: null,
+          timedOut: true,
+          aborted: false,
+          timeoutMs: call.timeoutMs,
+          stdout: { text: "", truncated: true },
+          stderr: { text: "", truncated: false },
+          ...sandbox2 !== void 0 ? { sandbox: sandbox2 } : {}
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+      if (outcome.kind !== "exited") throw refusal(outcome, target.id);
+      const { sandbox: report, ...exited } = outcome;
+      const sandbox = sandboxFacts(call.sandboxPolicy, report);
+      return {
+        ...exited,
+        kind: "foreground",
+        timedOut: false,
+        aborted: false,
+        timeoutMs: call.timeoutMs,
+        ...sandbox !== void 0 ? { sandbox } : {}
+      };
+    },
+    start(target, command) {
+      return {
+        cwd: requestedDirectory(target, command.workdir),
+        run: (job) => {
+          const definition = registered(target);
+          const controller = new AbortController();
+          const done = (async () => {
+            let outcome;
+            try {
+              outcome = await execute(definition, target, controller.signal, command, true);
+            } catch (error) {
+              return rejectedOutcome(withEscalationHint(error, escalationModes), controller.signal, target.id);
+            }
+            if (outcome.kind !== "exited") return { status: "failed", detail: refusal(outcome, target.id).message };
+            appendStream(job, outcome.stdout, "stdout");
+            appendStream(job, outcome.stderr, "stderr");
+            const sandbox = sandboxFacts(command.sandboxPolicy, outcome.sandbox);
+            return processOutcome2({
+              status: outcome.exitCode === null ? "killed" : "completed",
+              exitCode: outcome.exitCode,
+              signal: outcome.signal,
+              ...sandbox !== void 0 ? { sandbox } : {}
+            }, escalationModes);
+          })();
+          return { cancel: () => {
+            controller.abort(new Error("the background job was stopped"));
+          }, done };
+        }
+      };
+    }
+  };
+}
+
 // third_party/dsh-tools/packages/shell/tool-bash/src/index.ts
 var name3 = "tool-bash";
 var inject3 = ["tools", "shell", "systemPrompt", "shellEnv", "workingDirectory"];
-var Config2 = z3.object({
-  enableRunInBackground: z3.boolean().default(true),
-  promoteOnTimeout: z3.boolean().default(true)
+var Config2 = z4.object({
+  enableRunInBackground: z4.boolean().default(true),
+  promoteOnTimeout: z4.boolean().default(true)
 });
-function validateBashArgs(args, effectiveMode) {
+function rejectUnadvertisedArgs2(args, advertised) {
+  if (!advertised.escalation && (args.sandbox_permissions !== void 0 || (args.justification ?? "").trim() !== "")) {
+    throw new ToolArgsError(["sandbox_permissions and justification are not available in this composition (no sandboxing executor to escalate)"]);
+  }
+  if (!advertised.background && args.run_in_background === true) {
+    throw new ToolArgsError(["run_in_background is disabled for this deployment (enableRunInBackground: false)"]);
+  }
+}
+function validateCommandArgs(args) {
   if (args.command.trim().length === 0) {
-    throw new Error("invalid command: expected a non-empty string");
+    throw new ToolArgsError(["invalid command: expected a non-empty string"]);
   }
   if (args.description.trim().length === 0) {
-    throw new Error("invalid description: expected a non-empty string");
+    throw new ToolArgsError(["invalid description: expected a non-empty string"]);
   }
   if (args.timeoutMs !== void 0 && (!Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0)) {
-    throw new Error(`invalid timeoutMs: expected a positive number, got ${JSON.stringify(args.timeoutMs)}`);
+    throw new ToolArgsError([`invalid timeoutMs: expected a positive number, got ${JSON.stringify(args.timeoutMs)}`]);
   }
+}
+function validateBashArgs(args, effectiveMode, advertised) {
+  validateCommandArgs(args);
+  rejectUnadvertisedArgs2(args, advertised);
   if (args.sandbox_permissions !== void 0 && args.sandbox_permissions === effectiveMode) return;
   const justification = args.sandbox_permissions === void 0 && args.justification?.trim() === "" ? void 0 : args.justification;
   validateEscalationArgs(args.sandbox_permissions, justification);
@@ -7282,6 +8292,18 @@ function toolAborted2() {
   error.name = "AbortError";
   return error;
 }
+function launchFailure2(error, signal) {
+  return signal.aborted && error === signal.reason ? error : subprocessSpawnFailure(error, "bash");
+}
+var BACKGROUND_UNAVAILABLE = "background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs";
+function jobIdentity(args, exec) {
+  return {
+    kind: "bash",
+    label: args.command,
+    toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
+    ...exec.agent ? { owner: exec.agent.id } : {}
+  };
+}
 var BACKGROUND_OUTPUT_PROPERTIES2 = {
   kind: { type: "string", required: true, const: "background" },
   jobId: { type: "string", required: true },
@@ -7297,13 +8319,10 @@ function apply3(ctx2, config = {}) {
     throw new Error("tool-bash: the mounted bash executor confines but ctx.sandboxPolicy is missing");
   }
   const resolveSandboxPolicy = (exec) => sandboxPolicy?.resolve(exec.agent === void 0 ? {} : { session: exec.agent.session });
-  const approveBashEscalation = (mode, justification, exec, standingPolicy) => {
-    if (escalationModes.length === 0) {
-      throw new Error("sandbox_permissions is not available in this composition (no sandboxing executor to escalate)");
-    }
+  const approveBashEscalation = (mode, justification, exec, standingPolicy, host2) => {
     const effectiveMode = standingPolicy.mode;
     return approveEscalation(
-      { requestedMode: mode, justification, effectiveMode, subject: "command" },
+      { requestedMode: mode, justification, effectiveMode, subject: "command", ...host2 === void 0 ? {} : { host: host2 } },
       {
         approver: ctx2.get("approval"),
         agent: exec.agent,
@@ -7316,40 +8335,79 @@ function apply3(ctx2, config = {}) {
   ctx2.systemPrompt.section({
     name: "tool:bash",
     order: ctx2.systemPrompt.getSectionOrder("TOOL_BASH"),
-    text: "Check the [exit code: N] marker on every bash result; investigate failures before moving on."
+    text: "Check the [exit code: N] marker on every bash result; investigate failures before moving on.",
+    retirement: "The bash tool is no longer available. Its guidance no longer applies."
   });
+  const execHostBash2 = execHostBashRunners(ctx2, escalationModes);
+  const executeOnExecHost = async (args, exec, target, jobs) => {
+    const standingPolicy = resolveSandboxPolicy(exec);
+    validateBashArgs(args, standingPolicy?.mode, { escalation: escalationModes.length > 0, background: backgroundEnabled });
+    const approvedMode = args.sandbox_permissions !== void 0 && args.justification !== void 0 ? await approveBashEscalation(
+      args.sandbox_permissions,
+      args.justification,
+      exec,
+      standingPolicy,
+      await execHostBash2.escalationHost(target, exec.signal)
+    ) : void 0;
+    const resolved = approvedMode === void 0 ? standingPolicy : { ...standingPolicy, mode: approvedMode };
+    if (args.run_in_background === true) {
+      if (jobs === void 0) throw new ToolContextUnavailableError(BACKGROUND_UNAVAILABLE);
+      if (exec.signal.aborted) throw toolAborted2();
+      const { stdoutMaxBytes } = ctx2.shell.resolve({ command: args.command, onExpiry: "none" });
+      const job = execHostBash2.start(target, {
+        command: args.command,
+        workdir: args.workdir,
+        maxBytes: stdoutMaxBytes,
+        sandboxPolicy: resolved
+      });
+      return { kind: "background", jobId: jobs.start({ ...jobIdentity(args, exec), run: job.run }), cwd: job.cwd };
+    }
+    const spec = ctx2.shell.resolve({ command: args.command, ...args.timeoutMs !== void 0 ? { timeoutMs: args.timeoutMs } : {} });
+    try {
+      const request2 = {
+        command: args.command,
+        workdir: args.workdir,
+        timeoutMs: spec.timeoutMs,
+        maxBytes: spec.stdoutMaxBytes,
+        sandboxPolicy: resolved
+      };
+      return await execHostBash2.run(target, exec.signal, request2);
+    } catch (error) {
+      if (exec.signal.aborted) throw toolAborted2();
+      throw withEscalationHint(error, escalationModes);
+    }
+  };
   const bashTool = (jobs) => {
     const background = jobs !== void 0;
     const promote = background && promoteOnTimeout;
     const startJob = (registry, args, exec, spec) => {
       let proc;
       let stopped;
+      let hooks;
       const id = registry.start({
-        kind: "bash",
-        label: args.command,
-        toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
-        ...exec.agent ? { owner: exec.agent.id } : {},
+        ...jobIdentity(args, exec),
         output: processSources2(() => proc),
         run: () => {
-          const hooks = processJob2(
+          const job = processJob2(
             async (signal) => {
               proc = await ctx2.shell.execute({ ...spec, signal });
               return proc;
             },
             (started) => processOutcome2(started, escalationModes)
           );
+          hooks = job;
           return {
-            done: hooks.done,
+            done: job.done,
             // A kill from outside this call (the human's, a parallel job_kill)
             // reaches the process here; its reason is what the model reads.
             cancel: (reason) => {
               stopped = reason;
-              hooks.cancel(reason);
+              job.cancel(reason);
             }
           };
         }
       });
-      return { id, process: () => proc, stopped: () => stopped };
+      return { id, process: () => proc, stopped: () => stopped, failure: () => hooks?.failure() };
     };
     const waitOnJob = async (registry, attached, exec, spec) => {
       const owner = exec.agent?.id;
@@ -7400,8 +8458,13 @@ function apply3(ctx2, config = {}) {
       }
       registry.remove(attached.id, owner);
       const process2 = attached.process();
-      if (process2 === void 0) throw new Error(view.detail);
-      const result = await process2.result();
+      if (process2 === void 0) {
+        const failure = attached.failure();
+        throw failure === void 0 ? new Error(view.detail) : launchFailure2(failure.error, exec.signal);
+      }
+      const result = await process2.result().catch((error) => {
+        throw launchFailure2(error, exec.signal);
+      });
       const stopped = attached.stopped();
       return { kind: "foreground", ...canonicalBashResult(result, spec.workdir), ...stopped !== void 0 ? { stopped } : {} };
     };
@@ -7493,22 +8556,29 @@ function apply3(ctx2, config = {}) {
                     mode: { type: "string", required: true },
                     denied: { type: "boolean", required: true },
                     enforcement: { type: "string" },
-                    runnerFailed: { type: "boolean" }
+                    runnerFailed: { type: "boolean" },
+                    remote: { type: "boolean" }
                   }
                 }
               }
             }
           ]
         },
-        render: (_args, value) => [{
-          type: "text",
-          text: value.kind === "background" ? `started background job ${value.jobId}` : value.kind === "promoted" ? renderPromoted(value) : renderResult(value, escalationModes)
-        }],
+        render: (_args, value) => {
+          if (value.kind === "background") return [{ type: "text", text: `started background job ${value.jobId}` }];
+          if (value.kind === "promoted") return [{ type: "text", text: renderPromoted(value) }];
+          return [{
+            type: "text",
+            text: renderResult(value, escalationModes)
+          }];
+        },
         presentationMeta: (_args, value) => ({ cwd: value.cwd })
       },
+      host: "bound",
       async execute(args, exec) {
+        if (exec.host !== void 0) return executeOnExecHost(args, exec, exec.host, jobs);
         const standingPolicy = resolveSandboxPolicy(exec);
-        validateBashArgs(args, standingPolicy?.mode);
+        validateBashArgs(args, standingPolicy?.mode, { escalation: escalationModes.length > 0, background: backgroundEnabled });
         const approvedMode = args.sandbox_permissions !== void 0 && args.justification !== void 0 ? await approveBashEscalation(args.sandbox_permissions, args.justification, exec, standingPolicy) : void 0;
         const policy = approvedMode === void 0 ? standingPolicy : { ...standingPolicy, mode: approvedMode };
         const cwd = exec.agent === void 0 ? void 0 : await ctx2.workingDirectory.ensure(exec.agent, exec.signal);
@@ -7522,12 +8592,7 @@ function apply3(ctx2, config = {}) {
           ...policy !== void 0 ? { sandboxPolicy: policy } : {}
         };
         if (args.run_in_background === true) {
-          if (!backgroundEnabled) {
-            throw new Error("run_in_background is disabled for this deployment (enableRunInBackground: false)");
-          }
-          if (jobs === void 0) {
-            throw new Error("background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs");
-          }
+          if (jobs === void 0) throw new ToolContextUnavailableError(BACKGROUND_UNAVAILABLE);
           if (exec.signal.aborted) throw toolAborted2();
           const spec2 = ctx2.shell.resolve({ ...request2, onExpiry: "none" });
           return { kind: "background", jobId: startJob(jobs, args, exec, spec2).id, cwd: spec2.workdir };
@@ -7543,8 +8608,12 @@ function apply3(ctx2, config = {}) {
           if (attached !== void 0) return waitOnJob(jobs, attached, exec, spec2);
         }
         const spec = ctx2.shell.resolve({ ...request2, signal: exec.signal });
-        const foreground = await ctx2.shell.execute(spec);
-        const result = await foreground.result();
+        let result;
+        try {
+          result = await (await ctx2.shell.execute(spec)).result();
+        } catch (error) {
+          throw launchFailure2(error, exec.signal);
+        }
         if (result.aborted) throw toolAborted2();
         return { kind: "foreground", ...canonicalBashResult(result, spec.workdir) };
       },
@@ -7569,7 +8638,7 @@ function apply3(ctx2, config = {}) {
 }
 
 // third_party/dsh-tools/packages/shell/pwsh-local/src/index.ts
-import z4 from "@deepseek-ai/schemastery";
+import z5 from "@deepseek-ai/schemastery";
 
 // third_party/dsh-tools/packages/shell/pwsh-local/src/resolve.ts
 import { lstatSync as lstatSync3 } from "node:fs";
@@ -7647,14 +8716,14 @@ var PwshLocalExecutor = class _PwshLocalExecutor extends ShellExecutor {
   }
   config;
   static inject = ["subprocess"];
-  static Config = z4.object({
-    cwd: z4.string().volatile(),
-    timeoutMs: z4.number().default(12e4).volatile(),
-    maxTimeoutMs: z4.number().default(6e5).volatile(),
-    maxOutputBytes: z4.number().default(64e3).volatile(),
-    maxSpillBytes: z4.number().default(DEFAULT_MAX_SPILL_BYTES).volatile(),
-    graceMs: z4.number().default(DEFAULT_GRACE_MS).volatile(),
-    pwshPath: z4.string().volatile()
+  static Config = z5.object({
+    cwd: z5.string().volatile(),
+    timeoutMs: z5.number().default(12e4).volatile(),
+    maxTimeoutMs: z5.number().default(6e5).volatile(),
+    maxOutputBytes: z5.number().default(64e3).volatile(),
+    maxSpillBytes: z5.number().default(DEFAULT_MAX_SPILL_BYTES).volatile(),
+    graceMs: z5.number().default(DEFAULT_GRACE_MS).volatile(),
+    pwshPath: z5.string().volatile()
   });
   /** The declared executable the current {@link pwshPath} was resolved from. */
   declaredPwshPath;
@@ -7668,6 +8737,10 @@ var PwshLocalExecutor = class _PwshLocalExecutor extends ShellExecutor {
       this.declaredPwshPath = declared;
     }
     return this.resolvedPwshPath;
+  }
+  /** Commands run through the configured or resolved PowerShell executable. */
+  get program() {
+    return { dialect: "pwsh", executable: this.pwshPath };
   }
   /**
    * Resolve a request into a fully-specified spec: fill `workdir` from
@@ -7704,7 +8777,7 @@ var PwshLocalExecutor = class _PwshLocalExecutor extends ShellExecutor {
    * `@deepseek-ai/dsh-pwsh-sandbox`).
    */
   argv(spec) {
-    return [this.pwshPath, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `${ENCODING_PREAMBLE}${spec.command}`];
+    return [this.program.executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `${ENCODING_PREAMBLE}${spec.command}`];
   }
   /** Map one resolved spec plus its argv onto a fully-specified subprocess spawn. */
   spawnSpec(spec, stdoutMaxBytes, signal, argv) {
@@ -7848,7 +8921,7 @@ var PwshLocalExecutor = class _PwshLocalExecutor extends ShellExecutor {
         let detail = "unprintable provider failure";
         try {
           detail = String(error);
-        } catch {
+        } catch (_unprintableRejection) {
         }
         providerFailure = { error, note: `subprocess failed before reporting an outcome: ${detail}` };
         this.onProcessDone(proc, providerFailure.note, true, error);
@@ -8076,7 +9149,7 @@ var SandboxPwshExecutor = class _SandboxPwshExecutor extends PwshLocalExecutor {
 };
 
 // third_party/dsh-tools/packages/shell/bash-local/src/index.ts
-import z5 from "@deepseek-ai/schemastery";
+import z6 from "@deepseek-ai/schemastery";
 var ENV_OVERRIDES2 = {
   NO_COLOR: "1",
   TERM: "dumb",
@@ -8115,14 +9188,18 @@ var LocalBashExecutor = class _LocalBashExecutor extends ShellExecutor {
   }
   config;
   static inject = ["subprocess"];
-  static Config = z5.object({
-    cwd: z5.string().volatile(),
-    timeoutMs: z5.number().default(12e4).volatile(),
-    maxTimeoutMs: z5.number().default(6e5).volatile(),
-    maxOutputBytes: z5.number().default(64e3).volatile(),
-    maxSpillBytes: z5.number().default(DEFAULT_MAX_SPILL_BYTES2).volatile(),
-    graceMs: z5.number().default(DEFAULT_GRACE_MS2).volatile()
+  static Config = z6.object({
+    cwd: z6.string().volatile(),
+    timeoutMs: z6.number().default(12e4).volatile(),
+    maxTimeoutMs: z6.number().default(6e5).volatile(),
+    maxOutputBytes: z6.number().default(64e3).volatile(),
+    maxSpillBytes: z6.number().default(DEFAULT_MAX_SPILL_BYTES2).volatile(),
+    graceMs: z6.number().default(DEFAULT_GRACE_MS2).volatile()
   });
+  /** Commands run through the declared PATH-resolved `bash` executable. */
+  get program() {
+    return { dialect: "bash", executable: "bash" };
+  }
   /**
    * Resolve a request into a fully-specified spec: fill `workdir` from
    * `config.cwd` (else `process.cwd()`), and `timeoutMs` from
@@ -8187,7 +9264,7 @@ var LocalBashExecutor = class _LocalBashExecutor extends ShellExecutor {
     return { stdout, stderr };
   }
   async execute(spec) {
-    return this.executeArgv(spec, ["bash", "-c", spec.command]);
+    return this.executeArgv(spec, [this.program.executable, "-c", spec.command]);
   }
   /**
    * Execute an explicit argv with the lifecycle, environment, output,
@@ -8304,7 +9381,7 @@ var LocalBashExecutor = class _LocalBashExecutor extends ShellExecutor {
         let detail = "unprintable provider failure";
         try {
           detail = String(error);
-        } catch {
+        } catch (_unprintableRejection) {
         }
         providerFailure = { error, note: `subprocess failed before reporting an outcome: ${detail}` };
         this.onProcessDone(proc, providerFailure.note, true, error);
@@ -8490,7 +9567,8 @@ var SandboxBashExecutor = class _SandboxBashExecutor extends LocalBashExecutor {
 };
 
 // third_party/dsh-tools/packages/shell/shell-env/src/index.ts
-import z6 from "@deepseek-ai/schemastery";
+import { dirname as dirname3 } from "node:path";
+import z7 from "@deepseek-ai/schemastery";
 
 // third_party/dsh-tools/packages/util/home-paths/src/index.ts
 import { homedir } from "node:os";
@@ -8517,20 +9595,38 @@ function resolveDshHome(configured, env = process.env) {
   return resolveRoot(configured, env, DSH_HOME_ENV, defaultDshHome);
 }
 
+// third_party/dsh-tools/packages/shell/shell-env/src/error.ts
+var ShellEnvError = class extends HarnessError {
+  code;
+  /**
+   * @param message - names the contributor and the offending key.
+   * @param code - the failure class consumers route on.
+   */
+  constructor(message, code) {
+    super(message, code);
+    this.name = "ShellEnvError";
+    this.code = code;
+  }
+};
+
 // third_party/dsh-tools/packages/shell/shell-env/src/index.ts
-var Config3 = z6.object({
-  dshHome: z6.string()
+var Config3 = z7.object({
+  dshHome: z7.string()
 });
 var DSH_SHELL_KEY = `${DSH_ENV_PREFIX}SHELL`;
 var DSH_SESSION_ID_KEY = `${DSH_ENV_PREFIX}SESSION_ID`;
 var DSH_PROFILE_KEY = `${DSH_ENV_PREFIX}PROFILE`;
 var DSH_PROFILE_DIR_KEY = `${DSH_ENV_PREFIX}PROFILE_DIR`;
+var DSH_INSTALL_DIR_KEY = `${DSH_ENV_PREFIX}INSTALL_DIR`;
+var DSH_NODE_EXECUTABLE_KEY = `${DSH_ENV_PREFIX}NODE_EXECUTABLE`;
 var RESERVED_BASH_ENV_KEYS = /* @__PURE__ */ new Set([
   DSH_HOME_ENV,
   DSH_SHELL_KEY,
   DSH_SESSION_ID_KEY,
   DSH_PROFILE_KEY,
-  DSH_PROFILE_DIR_KEY
+  DSH_PROFILE_DIR_KEY,
+  DSH_INSTALL_DIR_KEY,
+  DSH_NODE_EXECUTABLE_KEY
 ]);
 var BASH_ENV_KEY_SUFFIX = /^[A-Z][A-Z0-9_]*$/;
 var ShellEnvRegistry = class extends cordis_exports.Service {
@@ -8595,6 +9691,8 @@ var ShellEnvRegistry = class extends cordis_exports.Service {
       [DSH_HOME_ENV]: this.dshHome,
       [DSH_SHELL_KEY]: "1"
     };
+    const sea = process.getBuiltinModule("node:sea");
+    if (sea === void 0 || !sea.isSea()) values[DSH_NODE_EXECUTABLE_KEY] = process.execPath;
     if (execution.agent !== void 0) {
       values[DSH_SESSION_ID_KEY] = execution.agent.session.header.id;
     }
@@ -8602,16 +9700,20 @@ var ShellEnvRegistry = class extends cordis_exports.Service {
     if (profile !== void 0) {
       values[DSH_PROFILE_KEY] = profile.name;
       values[DSH_PROFILE_DIR_KEY] = profile.dir;
+      values[DSH_INSTALL_DIR_KEY] = dirname3(profile.installAnchor);
     }
     for (const contributor of [...this.contributors.values()].sort((left, right) => left.name.localeCompare(right.name))) {
       const resolved = contributor.resolve(execution);
       for (const [rawKey, value] of Object.entries(resolved)) {
         const key = rawKey;
         if (!Object.hasOwn(contributor.variables, key)) {
-          throw new Error(`bash env contributor "${contributor.name}" returned undeclared key "${key}"`);
+          throw new ShellEnvError(`bash env contributor "${contributor.name}" returned undeclared key "${key}"`, "SHELL_ENV_CONTRIBUTION_INVALID");
         }
         if (typeof value !== "string") {
-          throw new Error(`bash env contributor "${contributor.name}" returned a non-string value for "${key}"`);
+          throw new ShellEnvError(
+            `bash env contributor "${contributor.name}" returned a non-string value for "${key}"`,
+            "SHELL_ENV_CONTRIBUTION_INVALID"
+          );
         }
         values[key] = value;
       }
@@ -8635,7 +9737,7 @@ var ShellEnvRegistry = class extends cordis_exports.Service {
 
 // third_party/dsh-tools/packages/jobs/jobs-local/src/index.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import z7 from "@deepseek-ai/schemastery";
+import z8 from "@deepseek-ai/schemastery";
 
 // third_party/dsh-tools/packages/jobs/jobs/src/archive-admission.ts
 function installJobArchiveAdmission(ctx2, registry) {
@@ -8660,10 +9762,20 @@ function runningJobs(registry, owner) {
   return registry.list(owner).filter((job) => job.owner === owner && (job.status === "running" || job.status === "stopping"));
 }
 
-// third_party/dsh-tools/packages/jobs/jobs/src/brand.ts
-function JobId(id) {
-  return id;
-}
+// third_party/dsh-tools/packages/jobs/jobs/src/error.ts
+var JobError = class extends HarnessError {
+  code;
+  /**
+   * @param message - names the job operation and the safe next step.
+   * @param code - the failure class consumers route on.
+   * @param options - standard `cause` chaining.
+   */
+  constructor(message, code, options) {
+    super(message, code, options);
+    this.name = "JobError";
+    this.code = code;
+  }
+};
 
 // third_party/dsh-tools/packages/jobs/jobs/src/index.ts
 var JobRegistry = class _JobRegistry extends cordis_exports.Service {
@@ -8880,15 +9992,20 @@ var DEFAULT_MAX_CONCURRENT_JOBS_PER_OWNER = 10;
 var DEFAULT_RETAIN_BYTES = 256 * 1024;
 var DEFAULT_SETTLED_RETAIN_BYTES = 16 * 1024;
 var DEFAULT_PUMP_POLL_MS = 150;
+function waitAborted() {
+  const error = new Error("wait aborted");
+  error.name = "AbortError";
+  return error;
+}
 function isTerminal(status) {
   return status === "completed" || status === "killed" || status === "failed";
 }
 var LocalJobRegistry = class extends JobRegistry {
-  static Config = z7.object({
-    maxConcurrentJobsPerOwner: z7.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_MAX_CONCURRENT_JOBS_PER_OWNER),
-    retainBytes: z7.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_RETAIN_BYTES),
-    settledRetainBytes: z7.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_SETTLED_RETAIN_BYTES),
-    pumpPollMs: z7.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_PUMP_POLL_MS)
+  static Config = z8.object({
+    maxConcurrentJobsPerOwner: z8.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_MAX_CONCURRENT_JOBS_PER_OWNER),
+    retainBytes: z8.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_RETAIN_BYTES),
+    settledRetainBytes: z8.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_SETTLED_RETAIN_BYTES),
+    pumpPollMs: z8.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_PUMP_POLL_MS)
   });
   /** Schemastery-defaulted active-job limit. */
   maxConcurrentJobsPerOwner;
@@ -8945,7 +10062,10 @@ var LocalJobRegistry = class extends JobRegistry {
   start(spec) {
     const owner = this.resolveOwner(spec.owner);
     if (!this.servesOwner(owner)) {
-      throw new Error("background jobs unavailable: no job controller serves this agent (load @deepseek-ai/dsh-tool-jobs in its composition)");
+      throw new JobError(
+        "background jobs unavailable: no job controller serves this agent (load @deepseek-ai/dsh-tool-jobs in its composition)",
+        "JOB_CONTROLLER_UNAVAILABLE"
+      );
     }
     if (spec.kind.length === 0) throw new Error("invalid job kind: expected a non-empty string");
     if (spec.label.length === 0) throw new Error("invalid job label: expected a non-empty string");
@@ -8955,13 +10075,14 @@ var LocalJobRegistry = class extends JobRegistry {
     if (owner !== void 0) this.ensureOwnerCleanup(owner);
     const active2 = this.activeJobCount(owner);
     if (active2 >= this.maxConcurrentJobsPerOwner) {
-      throw new Error(
-        `background job limit reached for this owner (limit: ${this.maxConcurrentJobsPerOwner}); use job_kill to stop an unneeded job, wait for it to finish, then retry`
+      throw new JobError(
+        `background job limit reached for this owner (limit: ${this.maxConcurrentJobsPerOwner}); use job_kill to stop an unneeded job, wait for it to finish, then retry`,
+        "JOB_LIMIT_REACHED"
       );
     }
     let id;
     do {
-      id = JobId(`${spec.kind}-${randomUUID2().replaceAll("-", "").slice(0, 16)}`);
+      id = brandString(`${spec.kind}-${randomUUID2().replaceAll("-", "").slice(0, 16)}`);
     } while (this.store.has(id));
     const toolCall = spec.toolCall === void 0 ? void 0 : { ...spec.toolCall };
     const ring = new OutputRing();
@@ -8994,6 +10115,7 @@ var LocalJobRegistry = class extends JobRegistry {
       resultDelivered: false,
       state,
       detail: void 0,
+      exitCode: void 0,
       result: void 0,
       startedAt: Date.now(),
       finishedAt: void 0,
@@ -9081,11 +10203,11 @@ var LocalJobRegistry = class extends JobRegistry {
     if (session === void 0) return void 0;
     const agents = this.selfCtx.get("agents");
     if (agents === void 0) {
-      throw new Error("background job ownership requires the agent registry (load @deepseek-ai/dsh-agent)");
+      throw new JobError("background job ownership requires the agent registry (load @deepseek-ai/dsh-agent)", "JOB_OWNER_REGISTRY_UNAVAILABLE");
     }
     const owner = agents.get(session);
     if (owner === void 0) {
-      throw new Error(`session "${session}" has no live agent (background job owner must be live)`);
+      throw new JobError(`session "${session}" has no live agent (background job owner must be live)`, "JOB_OWNER_NOT_LIVE");
     }
     return owner;
   }
@@ -9112,7 +10234,7 @@ var LocalJobRegistry = class extends JobRegistry {
   /** Look up a job and enforce caller access. */
   expect(id, caller) {
     const job = this.store.get(id);
-    if (job === void 0) throw new Error(`unknown job ${id}`);
+    if (job === void 0) throw new JobError(`unknown job ${id}`, "JOB_NOT_FOUND");
     this.assertAccess(job, caller);
     return job;
   }
@@ -9123,7 +10245,7 @@ var LocalJobRegistry = class extends JobRegistry {
    */
   assertAccess(job, caller) {
     if (job.owner !== void 0 && job.owner.id !== caller) {
-      throw new Error(`job ${job.id} belongs to another session`);
+      throw new JobError(`job ${job.id} belongs to another session`, "JOB_FOREIGN_SESSION");
     }
   }
   /** Project a fresh read-only view from the mutable record. */
@@ -9139,6 +10261,7 @@ var LocalJobRegistry = class extends JobRegistry {
       status: job.status,
       ...job.state.progress !== void 0 ? { progress: job.state.progress } : {},
       ...job.detail !== void 0 ? { detail: job.detail } : {},
+      ...job.exitCode !== void 0 ? { exitCode: job.exitCode } : {},
       startedAt: job.startedAt,
       ...job.finishedAt !== void 0 ? { finishedAt: job.finishedAt } : {},
       output: {
@@ -9205,7 +10328,7 @@ var LocalJobRegistry = class extends JobRegistry {
     if (!isTerminal(job.status)) {
       var _stack = [];
       try {
-        if (signal?.aborted) throw new Error("wait aborted");
+        if (signal?.aborted) throw waitAborted();
         const d = __using(_stack, deadline(signal, timeoutMs, TASK_WAIT_TIMEOUT));
         await new Promise((resolve3, reject) => {
           const onSettled = () => {
@@ -9218,7 +10341,7 @@ var LocalJobRegistry = class extends JobRegistry {
             if (timeoutOf(d.signal, TASK_WAIT_TIMEOUT) !== void 0) {
               resolve3();
             } else {
-              reject(new Error("wait aborted"));
+              reject(waitAborted());
             }
           };
           job.waitResolvers.add(onSettled);
@@ -9304,6 +10427,7 @@ var LocalJobRegistry = class extends JobRegistry {
       job.detail = outcome.detail;
     }
     job.state.progress = void 0;
+    job.exitCode = outcome.exitCode;
     job.result = outcome.result;
     job.finishedAt = Date.now();
     this.recordSessionEvent(job, {
@@ -9385,7 +10509,7 @@ var LocalJobRegistry = class extends JobRegistry {
 
 // command-host.ts
 import { appendFileSync } from "node:fs";
-import { dirname as dirname3, join as join7 } from "node:path";
+import { dirname as dirname4, join as join7 } from "node:path";
 var CommandHost = class {
   constructor(ctx2, request2, send2) {
     this.ctx = ctx2;
@@ -9422,7 +10546,7 @@ var CommandHost = class {
     const session = {
       header: { id: request2.session ?? request2.operation, cwd: request2.cwd },
       append(type, data) {
-        appendFileSync(join7(dirname3(request2.stdout_path), "jobs.jsonl"), JSON.stringify({ type, data }) + "\n");
+        appendFileSync(join7(dirname4(request2.stdout_path), "jobs.jsonl"), JSON.stringify({ type, data }) + "\n");
       }
     };
     this.owner = { id: request2.session ?? request2.operation, session, ctx: this.ctx };
@@ -9511,7 +10635,7 @@ var CommandHost = class {
     await this.ctx.plugin(process.platform === "win32" ? src_exports2 : src_exports3);
     const outcome = await this.ctx.tools.execute({
       calls: [{
-        type: "tool_call",
+        type: "tool-call",
         id: request2.operation ?? "bridge-command",
         name: process.platform === "win32" ? "pwsh" : "bash",
         arguments: JSON.stringify({
@@ -9734,6 +10858,9 @@ try {
   send({ event: "failed", error: errorValue(error) });
   process.exitCode = 1;
 } finally {
+  input.off("close", stop);
+  process.off("SIGTERM", stop);
+  process.off("SIGINT", stop);
   input.close();
   process.stdin.destroy();
 }

@@ -6,7 +6,7 @@ import type {ComputerHubCore} from "./hub";
 import type {Data} from "./types";
 import {toolSpecs,serverInstructions,helpText,promptText,approvalRouting} from "./contracts";
 import {VERSION} from './releases';
-import {commandDecision} from './approvals';
+import {hostDecision} from './cua';
 import {chatToolSpecs,chatInstructions,chatToolContext} from './chat_contracts';
 import {hasToolPermission} from './tool_permissions';
 import {admitMcpRequest} from './mcp_body';
@@ -57,10 +57,11 @@ export function handler(hub: ComputerHubCore) {
           return withToolObservationReceipt(response,receipt);
         };
         const finishResult=(result:Data)=>{
-          if(name==='computer.module_call' && args.module==='cua' && result._cua_result) {
-            const r=result._cua_result;
+          const r=name==='computer.module_call' && args.module==='cua'?result._cua_result:
+            name==='computer.recover'?result._cua_result??result.result?._cua_result:undefined;
+          if(r) {
             // Direct and approval-resumed calls preserve ordered blocks and driver-issued IDs.
-            return finish({content:r.content,...(r.structuredContent?{structuredContent:r.structuredContent}:{})},
+            return finish({content:r.content,...(r.isError?{isError:true}:{}),...(r.structuredContent?{structuredContent:r.structuredContent}:{})},
               {module:'cua',action:args.action,content_types:r.content.map((b:Data)=>b.type)});
           }
           return finish(toolResult(result),result);
@@ -78,53 +79,45 @@ export function handler(hub: ComputerHubCore) {
           if(summaryContinuation!==undefined)return summaryContinuation;
           const requestState=ctx.mcpReq.requestState<string>();
           const commandTicket=typeof requestState==='string' && requestState.startsWith('command:') ? requestState.slice(8) : undefined;
+          let result:Data;
           if(commandTicket !== undefined) {
             const record=await hub.approvals.resume(commandTicket,caller,name,args);
             const answer=ctx.mcpReq.inputResponses?.command as Data | undefined;
-            if(answer && ['accept','decline','cancel'].includes(answer.action)) {
-              const decision=commandDecision(answer.action==='accept'&&record.projection.module_confirmation&&answer.content?.start!==true
-                ?'decline':answer.action);
-              const result=await hub.approvalResult(record.id,decision,caller,actor);
-              return finishResult(result);
+            if(!answer || !['accept','decline','cancel'].includes(answer.action))throw new Error('请完成宿主审批');
+            result=await hub.approvalResult(record.id,hostDecision({...record.projection,...record.tool},answer),caller,actor);
+          } else {
+            await hub.checkToolPermission(name,args,actor,observation);
+            // An outstanding pre-upgrade Work Tree form was already routed to the host.
+            let confirmed=false;
+            if(typeof requestState==='string' && name==='computer.module_call' &&
+              (await hub.modules.require(args.module)).confirmation(args.action)){
+              await hub.consumeHumanTicket(requestState,args,actor);
+              const answer=ctx.mcpReq.inputResponses?.confirm as Data|undefined;
+              confirmed=answer?.action==='accept'&&answer?.content?.start===true;
+              if(!confirmed)return finish(toolResult({started:false}),{started:false});
             }
+            result=await hub.invoke(name,args,confirmed,ctx.mcpReq.signal,caller,actor,observation);
           }
-          await hub.checkToolPermission(name,args,actor,observation);
-          // An outstanding pre-upgrade Work Tree form was already routed to the host.
-          let confirmed=false;
-          if(typeof requestState==='string' && commandTicket===undefined && name==='computer.module_call' &&
-            (await hub.modules.require(args.module)).confirmation(args.action)){
-            await hub.consumeHumanTicket(requestState,args,actor);
-            const answer=ctx.mcpReq.inputResponses?.confirm as Data|undefined;
-            confirmed=answer?.action==='accept'&&answer?.content?.start===true;
-            if(!confirmed)return finish(toolResult({started:false}),{started:false});
-          }
-          const result = await hub.invoke(name, args, confirmed, ctx.mcpReq.signal,caller,actor,observation);
-          if(result.state==='awaiting_approval' && result.approval?.channel==='host') {
-            const elicit=capabilities?.elicitation;
-            const supportsForm=elicit !== undefined && ('form' in elicit || Object.keys(elicit).length===0);
-            if(supportsForm) {
-              const details=await hub.approvals.details(result.approval.id,caller);
-              const params={mode:'form' as const,
-                message:details.method
-                  ? (details.module_confirmation?.message??'批准本次工具调用。')+
-                    (details.module_confirmation&&details.permission_confirmation?'\n此电脑也要求确认本次工具使用。':'')+
-                    '\n设备 '+details.device+'\n'+details.summary
-                  : (details.permission_confirmation?'此电脑要求确认本次工具使用。\n':'')
-                    +'批准本次命令以当前登录用户权限在工作区沙盒外运行。授权包含子进程及后续交互输入。\n'
-                    +'设备 '+details.device+'\n目录 '+details.cwd+'\n命令\n'+details.command+'\n理由 '+details.justification,
-                requestedSchema:details.module_confirmation?.schema??{type:'object' as const,properties:{}}};
-              if(era==='modern') {
-                const ticket=commandTicket !== undefined ? commandTicket :
-                  await hub.approvals.ticket(result.approval.id,caller,name,args);
-                return finish(inputRequired({inputRequests:{command:{method:'elicitation/create',params}},
-                  requestState:'command:'+ticket}),result);
-              }
-              const answer=await ctx.mcpReq.elicitInput(params);
-              const decision=commandDecision(answer.action==='accept'&&details.module_confirmation&&answer.content?.start!==true
-                ?'decline':answer.action);
-              const completed=await hub.approvalResult(result.approval.id,decision,caller,actor);
-              return finishResult(completed);
+          const elicit=capabilities?.elicitation;
+          const supportsForm=elicit!==undefined && ('form' in elicit || Object.keys(elicit).length===0);
+          while(supportsForm && result.state==='awaiting_approval' && result.approval?.channel==='host') {
+            const details=await hub.approvals.details(result.approval.id,caller);
+            const params={mode:'form' as const,
+              message:details.method
+                ? (details.module_confirmation?.message??'批准本次工具调用。')+
+                  (details.module_confirmation&&details.permission_confirmation?'\n此电脑也要求确认本次工具使用。':'')+
+                  '\n设备 '+details.device+'\n'+details.summary
+                : (details.permission_confirmation?'此电脑要求确认本次工具使用。\n':'')
+                  +'批准本次命令以当前登录用户权限在工作区沙盒外运行。授权包含子进程及后续交互输入。\n'
+                  +'设备 '+details.device+'\n目录 '+details.cwd+'\n命令\n'+details.command+'\n理由 '+details.justification,
+              requestedSchema:details.module_confirmation?.schema??{type:'object' as const,properties:{}}};
+            if(era==='modern') {
+              const ticket=await hub.approvals.ticket(result.approval.id,caller,name,args);
+              return finish(inputRequired({inputRequests:{command:{method:'elicitation/create',params}},
+                requestState:'command:'+ticket}),result);
             }
+            const answer=await ctx.mcpReq.elicitInput(params);
+            result=await hub.approvalResult(result.approval.id,hostDecision(details,answer),caller,actor);
           }
           if(name==='chat.context'||name==='chat.resume')result.host_capabilities={sampling:observeSamplingCapabilities(era,capabilities)};
           return finishResult(result);

@@ -1,0 +1,95 @@
+[
+  {
+    "url": "https://registry.npmjs.org/@deepseek-ai/dsh-cua-macos/-/dsh-cua-macos-0.3.0-rc.2.tgz",
+    "integrity": "sha512-3HRm21TmyWvg/N/tt2w+55HlQNRlTgWwYf0hwMLrX9+y/PA+p87UCb8pmX4dcytSG/C4rowZ6j8x+z963Tubew==",
+    "version": "0.3.0-rc.2",
+    "package": "@deepseek-ai/dsh-cua-macos",
+    "platforms": {
+      "darwin-arm64": {
+        "entry": "DSH Computer Use.app/Contents/MacOS/dsh-cua-native",
+        "sha256": "1bb7719dc9fdc7c0a7bc2047630cdd179a118467e01e2953df23e6c1dd4aa315",
+        "prefix": "34d73eda7a98f952774fa4a1c46c315eb54947406dd00122bf3f1b14b4c13792/",
+        "files": {
+          "DSH Computer Use.app/Contents/CodeResources": "c3f3b7f05f5309893c53b5f2c6e552a86e9953be1724cc95c12ec9ed68a99e91",
+          "DSH Computer Use.app/Contents/Helpers/dsh-app-cast-helper": "abba2b22428cedf69e85701433dca52b6546ad3472675c3493b118c29c1f2532",
+          "DSH Computer Use.app/Contents/Info.plist": "a8be01ab07d3d3e820119e221332e0257a01ae3bbdda6eb0bd2f9905853e792c",
+          "DSH Computer Use.app/Contents/MacOS/dsh-cua-native": "1bb7719dc9fdc7c0a7bc2047630cdd179a118467e01e2953df23e6c1dd4aa315",
+          "DSH Computer Use.app/Contents/Resources/DSHComputerUse.icns": "b4b2f3d5f945a7547bc2538e869d459fde37e400330b01dbe30fca5a7bf4cfe4",
+          "DSH Computer Use.app/Contents/Resources/LICENSE.computer-use-icon": "981a2896b47fe934aca1ee49ffa5dbf8498efeeace5673c89eb390fdc5e12657",
+          "DSH Computer Use.app/Contents/Resources/LICENSE.cua-driver": "c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9",
+          "DSH Computer Use.app/Contents/Resources/LICENSE.frame-forwarding": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+          "DSH Computer Use.app/Contents/_CodeSignature/CodeResources": "990f91584db7a7b4ddcd4b752c3da7e2b796433aa45759a79b15266a0fa176c2"
+        }
+      },
+      "darwin-x64": {
+        "entry": "DSH Computer Use.app/Contents/MacOS/dsh-cua-native",
+        "sha256": "508fa50ba2db022fd45e0fbb6daa6d3f53647171af24a8cd14df8254b9b505cf",
+        "prefix": "a79fd05a91c980c6230e222e8176ee43ebb566954615850d18c37b658fa56411/",
+        "files": {
+          "DSH Computer Use.app/Contents/CodeResources": "48ead8db82c91cd56b878a3c322619d8dbada3f587ff3e86b14cc03e03d121ac",
+          "DSH Computer Use.app/Contents/Helpers/dsh-app-cast-helper": "5d189c50ac2b9ee6218e7a79f3afde32e730bc6722761916ab32dbb7ee305434",
+          "DSH Computer Use.app/Contents/Info.plist": "a8be01ab07d3d3e820119e221332e0257a01ae3bbdda6eb0bd2f9905853e792c",
+          "DSH Computer Use.app/Contents/MacOS/dsh-cua-native": "508fa50ba2db022fd45e0fbb6daa6d3f53647171af24a8cd14df8254b9b505cf",
+          "DSH Computer Use.app/Contents/Resources/DSHComputerUse.icns": "b4b2f3d5f945a7547bc2538e869d459fde37e400330b01dbe30fca5a7bf4cfe4",
+          "DSH Computer Use.app/Contents/Resources/LICENSE.computer-use-icon": "981a2896b47fe934aca1ee49ffa5dbf8498efeeace5673c89eb390fdc5e12657",
+          "DSH Computer Use.app/Contents/Resources/LICENSE.cua-driver": "c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9",
+          "DSH Computer Use.app/Contents/Resources/LICENSE.frame-forwarding": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+          "DSH Computer Use.app/Contents/_CodeSignature/CodeResources": "e757bd267fa293f0072443e5340dca72c397d1e4f4a7bcbde60758afc6aca2e6"
+        }
+      }
+    }
+  },
+  {
+    "url": "https://registry.npmjs.org/@deepseek-ai/dsh-cua-windows/-/dsh-cua-windows-0.3.0-rc.2.tgz",
+    "integrity": "sha512-G6P/a14RaZJD4bBhUqpYABlJkrYms0pQvoNJUTMO0pk9UV5lWs/ZTnkhufbdmvS7LRJmLcDWbNzjtBNQSQiBJw==",
+    "version": "0.3.0-rc.2",
+    "package": "@deepseek-ai/dsh-cua-windows",
+    "platforms": {
+      "win-x64": {
+        "entry": "dsh-cua-windows.exe",
+        "sha256": "88ec116ee1d9a4d8690d9acc09cd06139d38810412daafa489598313398836c1",
+        "files": {
+          "CuaProtocol.dll": "caf9d840284d05cf502c2c8a202cb6e1524212b64cb9acc5be1bd18e9be2029d",
+          "Humanizer.dll": "545f7dbe75f4c8a99ac308454831f54a584aa7eedb4b9b663a700ea50eec3981",
+          "Json.More.dll": "b6776991a869d61a71188b1c08c6568598f9d7f0a81c85794c2b6ac5ef65bb1b",
+          "JsonPointer.Net.dll": "4a41b852194f15747f85e851dbbea4a89e3b0bb7e421d3fcaf7d570620051710",
+          "JsonSchema.Net.dll": "26b17a60baa6af2a6bfe4eee30ce57e5a38bb49d54a9c0b8a41190b5688b16a0",
+          "Microsoft.Bcl.AsyncInterfaces.dll": "5ec1d4c6bd9c232a3124015b254a80968305782ae7d26bfe3638e52d1b1a939d",
+          "Microsoft.WindowsAPICodePack.Core.dll": "c8af8c356aa489b44d25ffaf8aa4274650c765045a25b6f46ac79868bd374e6a",
+          "Microsoft.WindowsAPICodePack.ExtendedLinguisticServices.dll": "526d54a02e80e3d58dd52e51c8065051cb1bea260c61669fe5ff6349a23627b4",
+          "Microsoft.WindowsAPICodePack.Sensors.dll": "effe590e0571acd33eff0ba3f89a5342f7d53db4aa3de32f293b0d3917a85cde",
+          "Microsoft.WindowsAPICodePack.Shell.dll": "99f6e4ea5b3020b98abe1c3909848e3db7a5318e83cf28d76e354db28f6294f0",
+          "Microsoft.WindowsAPICodePack.ShellExtensions.dll": "2071dcc83dc8213a0fe0564bbb8f72fcadb8da353d206b7df749280a7210cb65",
+          "Microsoft.WindowsAPICodePack.dll": "bf67af9710e14d97b2d7c9c62462fb9d57fe4eca26d52ba9c866929a9e8518cb",
+          "System.Buffers.dll": "2d78d770c9cb997199154ae8c018b9f1d1efbc86729f7264dde6dbad2a12cac3",
+          "System.Collections.Immutable.dll": "3ed2aaec4942b8dae5e1b4c2cf204f3f38033b436d656607ef1571e778453ee0",
+          "System.CommandLine.dll": "567da5a7489c3c935b28d2f42170a1dd3b87fb6b251cd6408e91941e4127bcfe",
+          "System.ComponentModel.Annotations.dll": "04113c8549185519f3202790ceb23df609644872b9c249a56d2bcf59566102c4",
+          "System.IO.Pipelines.dll": "fe8a96be0e0516fd83f6f0469284ff1b97f22d6555fd70a120aed4dc347da1d5",
+          "System.Memory.dll": "d5e8e4866f9cfa66f7765660f84b210198893e55335487afe5ebda342c0e913d",
+          "System.Numerics.Vectors.dll": "20c2fa81b8c70d651099d762954f285fd4f942e63b2d7217c145dab8d4b2f4c9",
+          "System.Runtime.CompilerServices.Unsafe.dll": "08cbd7278b66f1e68425a82d4b97181a4130d93e3dd91831407aba7212ccdacf",
+          "System.Text.Encodings.Web.dll": "9725f15a977f9592955c0f8fd06ad6903deed081c222c89ef232d5b7c3525c7c",
+          "System.Text.Json.dll": "3dbe6d82ccd63aad9f5aaa2369999aa4f40bbca8d7b4be9a862ed8ff477ba8e8",
+          "System.Threading.Tasks.Extensions.dll": "af4e13ef418fd89b432de20cd1dfb7fa10a7179c8dd049c9856316e50c5949ca",
+          "cs/System.CommandLine.resources.dll": "6f9d0520cf8da404cf88a7ebf93adf2bbeff6c727f6a07f2d03b646b5501df6a",
+          "cua-helper.json": "9c10052318342ade8312bc78da169d0596fab9e40dc72f55537b2d8223bc5c27",
+          "de/System.CommandLine.resources.dll": "fdd1cd573a92820baa9a37fbbe5b69af3c449426fc8a01e7a8808d374f540e48",
+          "dsh-cua-windows.exe": "88ec116ee1d9a4d8690d9acc09cd06139d38810412daafa489598313398836c1",
+          "dsh-cua-windows.exe.config": "0ccac3815cd0cf1e22e4ddd6fb634c6866d7aa7a02a136e1f0b035b4fb0740ff",
+          "es/System.CommandLine.resources.dll": "d68f0101f83f95295ddb5f46c9db4bf22298c42435174aaa880fde754aad4b98",
+          "fr/System.CommandLine.resources.dll": "822adcffa73fa1ad3cf96dd2ffb3cf77cd2117276b10373d7bfc81067c769747",
+          "it/System.CommandLine.resources.dll": "0a4ffedf777779df7230737ac12d269926e512c9b7553d5f88fa3625fb10cb6b",
+          "ja/System.CommandLine.resources.dll": "2de2bc17364a08a5e0bd1779fa4d4f434932b64cde546811a3076522a4e3154f",
+          "ko/System.CommandLine.resources.dll": "93ee9c6677f480e00cfb02851a7abcbe0ccb17be99b784ff2864835fb6508ed7",
+          "pl/System.CommandLine.resources.dll": "b95b4ba367ede838d2dbe28ae17012a4fce5a57e0879f5434fabe30050aa1bd8",
+          "pt-BR/System.CommandLine.resources.dll": "dd37548357b2b243656e1bb8c649143df08d605ed9d3f54b48fad6ac035a8b72",
+          "ru/System.CommandLine.resources.dll": "2f2c709be53fc04b9bc3a877fa9103ec44e448e2a4292624172c579ca60c5c19",
+          "tr/System.CommandLine.resources.dll": "ae0fa2815e727bc3cd92bdb8d2e5f9010a900f06db96007aa7b7123847836d0b",
+          "zh-Hans/System.CommandLine.resources.dll": "2d58e97e1d21cba1e59835ffd48c0c61d7e7920fe04fbf4c439c8e54eb7ef72c",
+          "zh-Hant/System.CommandLine.resources.dll": "0535502be6511e488374c9cffe5402cfef4837ebf304ad300b73f91b0a8c983c"
+        }
+      }
+    }
+  }
+]

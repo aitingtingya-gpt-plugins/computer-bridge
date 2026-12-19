@@ -32,6 +32,7 @@ class Connection:
         self.sender = Sender(socket.send)
         self.ready = ready if ready is not None else asyncio.Event()
         self.heartbeat: dict[str, asyncio.Future[None]] = {}
+        self.network_probe = asyncio.Event()
         self.ingress_rebind = bool(socket.response and socket.response.headers.get("X-Bridge-Device-Rebind") == "1")
         self.upstream_paused = self.ingress_rebind
 
@@ -93,8 +94,9 @@ class Connection:
                     else:
                         answer = {"result": await perform()}
             response = {"type": "response", "id": value["id"], **answer}
-            if value.get("request_id") and not value["method"].startswith("bridge."):
-                # Only execute() returning proves that both receipt writes committed.
+            # Only the final desktop response is durable.
+            if (value.get("request_id") and not value["method"].startswith("bridge.")
+                    and "_cua_pending" not in answer.get("result", {})):
                 response["receipt"] = {"request_id": value["request_id"], "state": "completed"}
         except Exception as exc:
             response = {
@@ -161,7 +163,14 @@ class Connection:
                 while True:
                     if not self.ingress_rebind and not self.sender.confirmed:
                         return
-                    await asyncio.sleep(15)
+                    # A Windows interface notification advances the next heartbeat.
+                    # Use the same acknowledgement and timeout as the periodic check.
+                    try:
+                        async with asyncio.timeout(15):
+                            await self.network_probe.wait()
+                    except TimeoutError:
+                        pass
+                    self.network_probe.clear()
                     if self.upstream_paused or not self.sender.confirmed:
                         continue
                     identity = str(asyncio.get_running_loop().time())
@@ -306,11 +315,17 @@ async def serve(config: Path) -> None:
     )
     loop = asyncio.get_running_loop()
     network_changed = asyncio.Event()
+    connection: Connection | None = None
 
     def network_event() -> None:
-        loop.call_soon_threadsafe(network_changed.set)
+        if sys.platform == "win32" and connection is not None and connection.sender.confirmed:
+            # Duplicate interface notifications share the pending round trip.
+            if not connection.heartbeat:
+                connection.network_probe.set()
+            return
+        network_changed.set()
 
-    network = await asyncio.to_thread(NetworkEvents, network_event)
+    network = await asyncio.to_thread(NetworkEvents, lambda: loop.call_soon_threadsafe(network_event))
     current = asyncio.current_task()
     if sys.platform != "win32" and current:
         loop.add_signal_handler(signal.SIGTERM, current.cancel)
@@ -328,8 +343,8 @@ async def serve(config: Path) -> None:
         computer.power.resume.clear()
         network_changed.clear()
 
-    async def connection_cycle(ready: asyncio.Event) -> None:
-        nonlocal retry
+    async def connection_cycle() -> None:
+        nonlocal retry, connection
         log.info("connection opening device=%s", settings["device_id"])
         network_settings = json.loads(config.read_text(encoding="utf-8"))
         async with connect(
@@ -344,24 +359,26 @@ async def serve(config: Path) -> None:
         ) as socket:
             retry = 1
             log.info("connection established device=%s connection=%s", settings["device_id"], socket.id)
+            connection = Connection(socket, computer, tasks)
             try:
-                await Connection(socket, computer, tasks, ready).run()
+                await connection.run()
             except asyncio.CancelledError:
                 socket.transport.abort()
                 raise
+            finally:
+                connection = None
 
     try:
         while True:
             try:
-                ready = asyncio.Event()
-                running = asyncio.create_task(connection_cycle(ready))
+                running = asyncio.create_task(connection_cycle())
                 wake = asyncio.create_task(resumed())
                 try:
                     while True:
                         done, _ = await asyncio.wait({running, wake}, return_when=asyncio.FIRST_COMPLETED)
                         if running in done:
                             break
-                        if not ready.is_set():
+                        if connection is None or not connection.ready.is_set():
                             # Changes during opening are already reflected by this connection attempt.
                             # Finish its bounded handshake instead of repeatedly cancelling it.
                             wake = asyncio.create_task(resumed())

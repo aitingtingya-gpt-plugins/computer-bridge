@@ -217,7 +217,7 @@ async function commandApproval(request: Request, env: ApplicationEnv): Promise<R
   if(form) {
     if(form.get('csrf')!==actor.nonce) return json({error:'invalid_form'},403);
     const decision=String(form.get('decision') || '');
-    if(!['allowed-once','rejected','cancelled'].includes(decision)) return json({error:'invalid_decision'},400);
+    if(!['allowed-once','rejected','cancelled','allowed-always','rejected-always'].includes(decision)) return json({error:'invalid_decision'},400);
     const response=await control(env,'command-approval',{id,decision},actor);
     const value=await response.json<Data>();
     if(response.ok) return page('命令审批','<p>决定已提交。请回到原对话继续等待同一任务。</p>');
@@ -257,7 +257,7 @@ async function download(request:Request,env:ApplicationEnv):Promise<Response> {
   return env.service(new Request(request,{headers}));
 }
 
-const chatActions=new Set(['unread','read','list','create','connect','disconnect','channel','get','history','context','repository','task','interaction','goal','plan','sync','timing','timer','send','rename','delete','upload-start','upload-chunk',
+const chatActions=new Set(['unread','read','list','create','connect','disconnect','channel','get','history','search','context','repository','task','interaction','goal','plan','sync','timing','timer','send','rename','delete','upload-start','upload-chunk',
   'upload-complete','attachment','read-attachment','devices','approvals','approval-details','approval-decide','approval-claim','device-access','device-access-save','cua']);
 
 /** Native device credentials are supplied in headers, never in a URL or browser cookie. */
@@ -475,8 +475,8 @@ async function defaults(request: Request, env: AuthEnv): Promise<Response> {
     if(request.headers.get('x-csrf-token')!==actor.nonce ||
        (request.headers.has('origin') && request.headers.get('origin')!==new URL(env.PUBLIC_URL).origin))
       return json({error:'invalid_form'},403);
-    const {device_id,cua_action,path}=await request.json<Data>();
-    return control(env,'chat-cua',{device_id,cua_action,path},actor);
+    const {device_id,cua_action,path,permission,profile,application}=await request.json<Data>();
+    return control(env,'chat-cua',{device_id,cua_action,path,permission,profile,application},actor);
   }
   if(url.pathname==='/manage/updates') {
     const actor=await identity(request,env);

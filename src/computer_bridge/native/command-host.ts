@@ -1,7 +1,7 @@
 /** Host services for unchanged DSH tool, approval, job and sandbox execution. */
 import {Context} from '@deepseek-ai/cordis'
 import {ToolsService} from '@deepseek-ai/dsh-tools'
-import * as nativeExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as nativeExecutor from '@deepseek-ai/dsh-tool-registry-native'
 import * as pwshTool from '@deepseek-ai/dsh-tool-pwsh'
 import * as bashTool from '@deepseek-ai/dsh-tool-bash'
 import {SandboxPwshExecutor} from '@deepseek-ai/dsh-pwsh-sandbox'
@@ -128,7 +128,7 @@ export class CommandHost {
     await this.ctx.plugin(ObservedExecutor, {cwd: request.cwd, maxOutputBytes: 4096})
     await this.ctx.plugin(process.platform === 'win32' ? pwshTool : bashTool)
     const outcome = await this.ctx.tools.execute({
-      calls: [{type: 'tool_call', id: request.operation ?? 'bridge-command',
+      calls: [{type: 'tool-call', id: request.operation ?? 'bridge-command',
         name: process.platform === 'win32' ? 'pwsh' : 'bash',
         arguments: JSON.stringify({
           command: request.command, workdir: request.cwd,

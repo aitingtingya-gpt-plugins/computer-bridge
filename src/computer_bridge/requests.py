@@ -50,6 +50,7 @@ class Requests:
         self.db.execute("UPDATE requests SET state='unknown' WHERE state='running'")
         self.db.commit()
         self.tasks: dict[str, asyncio.Task[Json]] = {}
+        self.desktop: set[str] = set()
         self.expire()
 
     def expire(self) -> None:
@@ -61,6 +62,22 @@ class Requests:
             (self.directory / (row["id"] + ".read.json")).unlink(missing_ok=True)
             self.db.execute("UPDATE requests SET state='expired' WHERE id=?", (row["id"],))
         self.db.commit()
+
+    async def observe(self, identity: str, seconds: float = 20) -> Json:
+        """A long desktop program keeps running under its original request ID."""
+        task = self.tasks.get(identity)
+        if task is None:
+            return await self.result(identity)
+        if identity not in self.desktop:
+            return await asyncio.shield(task)
+        await asyncio.wait({task}, timeout=seconds)
+        if task.done():
+            return task.result()
+        return {"result": {"_cua_pending": {}}}
+
+    def _settled(self, identity: str) -> None:
+        self.tasks.pop(identity, None)
+        self.desktop.discard(identity)
 
     async def execute(self, request: Json, perform: Callable[[], Awaitable[Json]],
                       received: Callable[[], Awaitable[None]] | None = None) -> Json:
@@ -74,7 +91,7 @@ class Requests:
             if received:
                 await received()
             if identity in self.tasks:
-                return await asyncio.shield(self.tasks[identity])
+                return await self.observe(identity)
             return await self.result(identity)
         self.db.execute(
             "INSERT INTO requests(id,fingerprint,method,state,created,transfer_args) VALUES(?,?,?,'running',?,?)",
@@ -114,12 +131,14 @@ class Requests:
             self.db.commit()
             return response
 
+        if request["method"] == "computer.module_call" and request.get("params", {}).get("_cua_scope"):
+            self.desktop.add(identity)
         task = asyncio.create_task(run())
         self.tasks[identity] = task
-        task.add_done_callback(lambda _: self.tasks.pop(identity, None))
+        task.add_done_callback(lambda _: self._settled(identity))
         if received:
             await received()
-        return await asyncio.shield(task)
+        return await self.observe(identity)
 
     @staticmethod
     def transfer_recipe(request: Json) -> str | None:
@@ -207,6 +226,11 @@ class Requests:
                 WHERE state IN ('running','unknown') OR (state='completed' AND acknowledged=0)
                 ORDER BY created DESC""").fetchall()
             return {"requests": [dict(row) for row in rows]}
+        if identity in self.desktop:
+            response = await self.observe(identity, max(0, min(seconds, 30)))
+            if "_cua_pending" in response.get("result", {}):
+                return {"state": "running", **response["result"]}
+            return {"state": "completed", "response": response}
         task = self.tasks.get(identity)
         if task:
             await asyncio.wait({task}, timeout=max(0, min(seconds, 30)))

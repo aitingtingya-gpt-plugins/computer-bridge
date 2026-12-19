@@ -1,17 +1,21 @@
 {
   "repository": "https://github.com/deepseek-ai/deepseek-harness",
-  "commit": "b830ec950faba0a46dda564be3e2d854afed94f1",
+  "commit": "3c8592f5417a5cb74e52832ac656260f3a3b58ee",
   "license": "MIT",
   "files": {
     "LICENSE": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
-    "packages/api/terminal-controller/src/terminal.ts": "34cfb1f5165051f7e082565c0e980fd33e40b738c66edb27f016bce19eaa5e82",
-    "packages/api/terminal-controller/src/types.ts": "bfbbac370b7d197561644fff3115821d6301a3e526b4bbd29b2f60765823a72e",
+    "packages/api/terminal-controller/src/terminal.ts": "72579ce76694d8bad09323ad8040ad5085de82a4bcba48821a3c999dfcb92bb5",
+    "packages/api/terminal-controller/src/types.ts": "d8a55d663cd85df49869b249a776eaf713c579cdcff6fa461ace8dd051c48e9b",
     "packages/api/terminal-controller/src/stream.ts": "ee2be2eafd6f0d32e215a98ca9776e06f30a114619e9b14697abcd6d2c65e96b",
-    "packages/api/terminal-controller/src/shells.ts": "2726ff1d32d038465c4618e797be1d9a8e951edd2a4a210884e49f18bef70684",
+    "packages/api/terminal-controller/src/shells.ts": "f7e6be45e83c1761a4fd97bd6c019955b235bc0eca8c555e644178e57bda288f",
     "packages/api/terminal-controller/src/retention.ts": "fb853787cf4944c5a7d4b37c9f8aaf11cbd17e4578c86339fc0d12f24295bd09",
-    "packages/util/values/src/index.ts": "b550a5db58f714197e49c3a5bfb4c241f33b859c95f772957a50d89c3b917fd8",
+    "packages/util/values/src/index.ts": "93d7d5c6a0bf14442534226ca127308ffb4bf9dae297ed6e5f435603c9fd30a5",
     "packages/util/values/src/partial-json.ts": "d06228f26e0c670dc18615082b5be283f72a1562220c977c3c5d54edc0b5971e",
     "packages/util/deque/src/index.ts": "6dd9b24cc99aeeffb1e70c880306d76ced4a3b769dbd2131d7f129fa8a6649e7",
-    "packages/typert/protocol/src/remote-error.ts": "bb902ec537e1dfbc74885e77a01192e6532b50a959a5bc4cc55c1fbf52e0a368"
-  }
+    "packages/typert/protocol/src/remote-error.ts": "268522872d3687137a024061faa396669e0a379e8412446b0ed1fe7d7b3cc88b",
+    "packages/api/terminal-controller/src/agent.ts": "4fdaf731965c09a10161b04d17c7222109abcac05b0dd57b23133617d8dc8931",
+    "packages/api/terminal-controller/src/screen.ts": "97a7122ab866f562f63f9276df8fa63a8dffb57a7143831287064e1b8f9b4495",
+    "packages/util/values/src/browser-user-agent.ts": "7afaf6eb8e244fddc6813c0f32812e1820feb9458937f5f668bed51dd034967c"
+  },
+  "release": "dsh-v0.3.0-rc.2"
 }

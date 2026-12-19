@@ -56,8 +56,12 @@ export function createCloudSyncDependencies(env, ledger) {
     }};
   };
   const capacityEvidence=async id=>{
+    const node=nodes.find(n=>n.id===id);
+    let sample;try{sample=await policy.measure(node);}catch(error){sample=error.partialMeasurement;}
+    return capacityReport(id,sample);
+  };
+  const capacityReport=(id,sample)=>{
     const node=nodes.find(n=>n.id===id),dimensions=policy.dimensions(node);
-    let sample;try{sample=await policy.measure(node);}catch{/* Unknown capacity is recorded, never admitted. */}
     const at=Date.now(),reserveMs=quota.reserveWindowMs??300000;
     const status=quotaStatus(dimensions,sample,at,{maxAgeMs:60000,reserveWindowMs:reserveMs});
     const limits=Object.fromEntries(dimensions.map(d=>{
@@ -70,7 +74,7 @@ export function createCloudSyncDependencies(env, ledger) {
       !status.known?'stale_or_incomplete_measurement':verdict.due?'migration_threshold':
       !status.accepts?'missing_inbound_reserve':!verdict.accepts?'below_service_reserve':'eligible';
     return {id,at,measuredAt:sample?.at??null,pool:node.accountId,policyRevision:settings.policyRevision??null,
-      eligible:reason==='eligible',reason,limits};
+      eligible:reason==='eligible',reason,limits,...(sample?.missing?{missing:sample.missing}:{})};
   };
   return {
     controller:settings.controller,nodes,policy,controlPeer,
@@ -99,9 +103,9 @@ export function createCloudSyncDependencies(env, ledger) {
       source: peer(nodes.find(n => n.id === id), generation),
       replicas: nodes.filter(n => n.id !== id).map(n => peer(n, generation + 1)),
     }),
-    capacityEvidence,
+    capacityEvidence,capacityReport,
     serviceCapacity:async id=>(await capacityEvidence(id)).eligible,
-    calendar: policy.calendar, quota: policy.quota, reserveTransfer: policy.reserveTransfer,
+    calendar: policy.calendar, quota: policy.quota, reserveTransfer: policy.reserveTransfer,reserveTransferResult:policy.reserveTransferResult,
     pagedSnapshot: policy.pagedSnapshot, pinLimits: quota.snapshot,
   };
 }

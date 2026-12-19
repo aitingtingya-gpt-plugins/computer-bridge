@@ -1,5 +1,5 @@
 import {assertStagedKeyset} from '../../failover/staged-keyset';
-import {StagedStreams,syncNotice,type RouteIdentity} from '../staged-availability';
+import {StagedStreams,syncNotice,publicRouteIdentity,type RouteIdentity} from '../staged-availability';
 import type {ComputerHubCore} from '../hub';
 import {MIGRATION_MODULES,type MigrationModule} from '../migration-admission';
 import {SOURCE_WRITER_FENCE_KEY} from '../source-writer-fence';
@@ -295,7 +295,7 @@ export async function openNodeStages(raw:Store,role:Role,epoch:number,verifySign
   }
   return {
     route:(targetId?:string)=>{const route=gate.route??(gate.phase==='active'&&targetId?{targetId,migrationId:gate.staged?.migrationId??null,generation:epoch}:null);
-      return route?{...route,phase:gate.phase==='standby'?'waiting':gate.phase,...(gate.sync?{batchId:gate.sync.batchId}:{})}:null;},
+      return route?publicRouteIdentity(route,gate):null;},
     sealedAlarm:()=>gate.phase==='frozen'?gate.alarm:gate.sync?.alarm,
     waitingSockets,streams,guard,admission,serving,permitsBackground,sourceDraining,roleIn,observe,pendingResponse,
     control(request:Request,core:ComputerHubCore){

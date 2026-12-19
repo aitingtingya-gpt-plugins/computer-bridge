@@ -17,7 +17,9 @@ Authentication and device grants apply at the HTTP boundary, at creation, for ev
 
 ## Storage and durability
 
-Storage chunks remain 256 KiB. Only one bounded partial chunk is merged in memory at a time. Binary HTTP bodies are consumed incrementally; no whole-file buffering/Base64 envelope is used. Backpressure comes from awaiting each storage transaction before reading more network data. The network adapter must also preserve streaming.
+The web composer sends up to 256 KiB per PATCH, aligning the first resumed request to the next storage boundary. It reports only acknowledged bytes. After an interruption it uses HEAD on the same upload URL before sending more bytes. The creation key persists across lost POST responses. A manual pause keeps the draft and lets the user send text. Re-selecting the same file in the same browser and conversation resumes an unfinished upload until it expires. Completion does not submit a chat message.
+
+Storage chunks remain 256 KiB. A PATCH commits on a full block or a clean request end. A partial tail lost to an interrupted request is retried from the last acknowledged offset. Only one bounded partial chunk is merged in memory at a time. Binary HTTP bodies are consumed incrementally; no whole-file buffering/Base64 envelope is used. Backpressure comes from awaiting each storage transaction before reading more network data. The network adapter must also preserve streaming.
 
 SQLite/Store metadata commits the visible offset only after the corresponding chunk write resolves. Node blob writes fsync the temporary file, atomically rename it, then fsync containing/ancestor directories before returning. This requires a server filesystem supporting these operations; failures do not advance the offset. Any bytes written before a failed metadata transaction are uncommitted tail bytes: the next append discards everything beyond the recorded offset. Completed objects are immutable. Store implementations must serialize transactions and durably commit them; multi-process deployments additionally need a store implementation providing cross-process serialization. The in-memory concurrency limit is not a distributed quota.
 

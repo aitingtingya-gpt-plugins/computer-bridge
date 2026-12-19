@@ -16,6 +16,11 @@ export function dailyWindow({offsetMinutes,startMinute,endMinute,windowTag='dail
   };
   return {
     batchDate:now=>localDay(now)?.date??null,
+    windowEnd(now){
+      const day=localDay(now);
+      return day?.open?Date.parse(day.date+'T00:00:00Z')+
+        (endMinute-offsetMinutes+(endMinute<startMinute?1440:0))*60000:null;
+    },
     windowKey(now){const day=localDay(now);return day?.open?windowTag+':'+day.date:null;}
   };
 }

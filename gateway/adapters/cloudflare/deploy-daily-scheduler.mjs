@@ -62,7 +62,10 @@ else if (action === 'status' || action === 'sync') {
     if (!nodeModels.has(serialized)) {nodeModels.set(serialized, models.length); models.push(model);}
     return {id,accountId,origin,projectName,quotaIndex:nodeModels.get(serialized),lines};
   });
-  const controller=config.controller?.requireArm?{...config.controller,frontProject:config.frontProject}:config.controller;
+  const controller=config.controller&&Object.fromEntries(
+    ['sourceId','initialGeneration','initialMigrationId','initialPrewarmId','inspectMs','requireArm','frontProject']
+      .filter(k=>Object.hasOwn(config.controller,k)).map(k=>[k,config.controller[k]]));
+  if(controller?.requireArm)controller.frontProject=config.frontProject;
   if(!controller||!config.nodes.some(n=>n.id===controller.sourceId)||!Number.isSafeInteger(controller.initialGeneration)||
     controller.initialGeneration<0||!(controller.initialMigrationId===null||typeof controller.initialMigrationId==='string'))
     throw Error('pin controller.sourceId / initialGeneration / initialMigrationId from the active Hub before deployment');

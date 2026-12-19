@@ -15,15 +15,16 @@ from . import __version__
 from .access import Access, check_write, reclaim_grants, validate_access
 from .adapters import Registry
 from .common import Error, Json, save, uid
-from .files import LocalFiles
 from .cua import Cua
-from .human_files import HumanFiles
+from .files import LocalFiles
 from .guidance import instructions
+from .human_files import HumanFiles
 from .modules import Modules
 from .operations import Operations
 from .power import Power
 from .requests import Requests
 from .tool_approvals import ToolApprovals
+from .tool_dispatch import DeviceDispatch
 from .transfers import Transfers
 from .update_control import UpdateControl
 from .workspace_paths import (
@@ -61,11 +62,17 @@ class Computer:
         from .human_terminals import HumanTerminals
         self.terminals = HumanTerminals(self.operations.node_path)
         self.human_files = HumanFiles(self.directory)
-        self.cua = Cua(self.directory, self.operations.node_path)
-        self.access_lock = asyncio.Lock()
+        self.cua = Cua(self.directory, self.operations.node_path, self.settings.get("cua_helper"),
+                       lambda: self.access.value["full_access"])
+        self.access_lock = DeviceDispatch(self.operations.node_path)
         self.power = Power(self.settings.get("lock_mode", {"enabled": True, "revision": 0}))
 
     def validate_receipt(self, method: str, response: Json) -> None:
+        result = response.get("result", {})
+        if (method == "computer.module_call" and "_cua_result" in result
+                or method == "computer.module_tools" and any(
+                    tool.get("name") == "cua_run_code" for tool in result.get("tools", []))):
+            self.cua.require_enabled()
         if method == "computer.transfer" and "result" in response:
             self.transfers.validate_receipt(response["result"])
         if method in {"computer.exec", "computer.web", "computer.wait"}:
@@ -84,10 +91,12 @@ class Computer:
             "shell": "PowerShell" if os.name == "nt" else "bash",
             "modules": self.settings.get("modules", []),
             "access_revision": self.access.value["revision"],
+            "cua_enabled": self.cua.enabled,
+            "cua_active": any(item.scope for item in self.cua.instances.values()),
             "lock_mode": self.power.status(),
             "request_protocol": 1,
             "protocol": {"min": 1, "max": 1},
-            "capabilities": ["request_recovery", "module_registry", "cua_external_v1", "human_terminal_v1", "transport_v2", "command_approval_v1", "tool_permissions_v1", "resumable_file_transfer_v1", "chat_auto_transfer_v1"]
+            "capabilities": ["request_recovery", "module_registry", "cua_dsh_v1", "cua_access_v1", "human_terminal_v1", "transport_v2", "command_approval_v1", "tool_permissions_v1", "resumable_file_transfer_v1", "chat_auto_transfer_v1"]
             + (["updates_v1"] if self.updates.supported() else []),
             "module_versions": self.modules.status(),
             "install_id": os.environ.get("COMPUTER_BRIDGE_INSTALL_ID"),
@@ -103,7 +112,7 @@ class Computer:
         roots = self.access.roots(self.sessions[session])
         path = LocalFiles(root).path(value)
         if write:
-            check_write(path, roots)
+            check_write(path, roots, self.operations.node_path)
         return path
 
     def transfer_permission(self, approved: bool) -> None:
@@ -118,16 +127,25 @@ class Computer:
         return self.modules.get(name)
 
     async def execute(self, method: str, args: Json, human_confirm: Any = None, *, _tool_approved: bool = False) -> Json:
+        if method == "computer.cua_scopes":
+            return {"scopes": [item.scope for item in self.cua.instances.values() if item.scope]}
+        if method == "computer.cua_close":
+            await self.cua.close(args["scope"])
+            return {"closed": True}
         if method == "computer.cua_manage":
-            return await self.cua.manage(args)
+            result = await self.cua.manage(args)
+            if args.get("action") == "disable":
+                self.tool_approvals.cancel_desktop()
+            return result
         if method in {"computer.module_tools", "computer.module_call"} and args.get("module") == "cua":
             async with self.access_lock:
                 await self.request_access(args)
-                self.root(args["session"])
-                if method == "computer.module_call" and not self.access.value["full_access"] and not _tool_approved:
-                    raise Error("cua_access", "桌面操作超出工作区范围，请设置工具逐次确认或启用完整访问")
-                return await self.cua.invoke(args["action"] if method == "computer.module_call" else None,
-                                             args.get("payload", {}))
+                self.cua.require_enabled()
+                cwd = self.root(args["session"])
+                roots = self.access.roots(self.sessions[args["session"]])
+                connection = await self.cua.connect(args, cwd, roots)
+            # Program execution and screenshots never hold the configuration lock.
+            return await self.cua.invoke(connection, args, method == "computer.module_tools")
         if method == "bridge.human_files":
             if self.draining and args["action"] not in {"job_cancel", "revoke_jobs", "upload_cancel", "download_cancel", "download_commit"}:
                 raise Error("update_busy", "电脑正在切换版本，请稍后重试")
@@ -137,6 +155,8 @@ class Computer:
             finally:
                 self.human_file_inflight -= 1
         if method == "computer.tool_prepare":
+            if args["method"] in {"computer.module_call", "computer.module_tools"} and args["params"].get("module") == "cua":
+                self.cua.require_enabled()
             return self.tool_approvals.prepare(args)
         if method == "computer.tool_decide":
             async def approved(original: Json) -> Json:
@@ -168,7 +188,7 @@ class Computer:
                     await self.request_access(args)
             result = await self._execute(method, args, human_confirm)
             return await self.attach_guidance(result, args)
-        async with self.access_lock:
+        async with self.access_lock.tool(method, args, self.access.value["revision"]):
             if method == "computer.configure":
                 return await self.configure(args["access"])
             if method == "computer.inspect_workspaces":
@@ -225,6 +245,9 @@ class Computer:
                 save(self.config, self.settings)
         # Publish revocation before waiting for command shutdown or cleanup.
         await asyncio.to_thread(apply_access)
+        if updated["revision"] != old["revision"] or not updated["full_access"]:
+            await self.cua.close()
+            self.tool_approvals.cancel_desktop()
         for identity, operation in list(self.operations.entries.items()):
             if operation.state == "awaiting_approval" and updated["revision"] != old["revision"]:
                 await self.operations.stop(operation.session, identity)
@@ -337,10 +360,7 @@ class Computer:
             return {"files": [await asyncio.to_thread(export_info, root, p) for p in args["files"]]}
         if method == "computer.modules":
             states = self.modules.status()
-            if self.cua.status()["registered"]:
-                state = await self.cua.manage({"action":"status"})
-                states.append({"id":"cua","version":state["version"],"state":state["state"],
-                               "installed":True,"enabled":state["state"]=="available"})
+            states.append({"id": "cua", **self.cua.status()})
             return {"modules": states}
         if method == "computer.module_tools":
             return cast(Json, await self.module(args["module"]).tools(root, args.get("payload", {})))
@@ -426,9 +446,9 @@ class Computer:
     async def close(self) -> None:
         self.tool_approvals.close()
         await asyncio.to_thread(self.human_files.close)
+        await self.cua.close()
         await self.requests.close()
         await self.power.close()
         await self.operations.close()
         await self.reclaim_grants()
-        await self.cua.close()
         await self.modules.close()

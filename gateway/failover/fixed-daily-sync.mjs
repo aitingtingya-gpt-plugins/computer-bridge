@@ -1,10 +1,11 @@
 import {applyVersionSlice} from './version-delta.mjs';
+import {fundTransfer,followWriter,readyForRetry,selectDonor,served,temporarilyUnavailable,waitForBudget,waitForSource,waiting} from './daily-transfer.mjs';
 import {createHash} from 'node:crypto';
 import {transferPagedSnapshot,pinnedSnapshotReadUnits} from './transfer-paged-snapshot.mjs';
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const byVersion=j=>j.copyProtocol==='version-1';
 const validCursor=x=>Number.isSafeInteger(x)&&x>=0;
-const terminal=t=>['verified','quota','failed','needs_supplement'].includes(t.status);
+const terminal=t=>['verified','quota','failed','needs_supplement','promoted'].includes(t.status);
 const initial=()=>({after:null,digest:'0'.repeat(64),rows:0,modules:{}});
 const candidateOffer=(j,t)=>({batchId:j.id,migrationId:'batch-'+hash(JSON.stringify([j.id,j.generation,t.id])).slice(0,32),sourceId:j.source,
   expectedGeneration:j.generation,targetId:t.id,generation:j.generation+1,through:j.head,
@@ -29,7 +30,7 @@ function budgetedReadWrite(j,d,windowKey,billingDay,open,purpose){
   const clock=d.clock??Date.now;
   return async(p,operation,units,fn)=>{
     if(!open())throw fault('window_closed');
-    if(p.id===j.writer?.id)throw Error('serving node cannot transfer');
+    if(served(j,p.id))throw Error('serving node cannot transfer');
     if(byVersion(j))return fn();
     const at=clock(), receipt={id:crypto.randomUUID(),batchId:j.id,pool:p.pool,nodeId:p.id,operation,units,
       billingDay,...(purpose?{purpose}:{}),at,state:'outcome_unknown'};
@@ -88,6 +89,14 @@ export async function advanceDaily(j,d){
   const clock=d.clock??Date.now;
   const open=()=>d.calendar.windowKey(clock())===j.windowKey&&(d.calendar.billingWindow?.(clock())??d.calendar.windowKey(clock()))===j.billingDay;
   const check=()=>{if(!open())throw fault('window_closed');};
+  if(j.writer&&d.currentWriter){
+    const active=await d.currentWriter();
+    if(!active?.id||active.migrating)return;
+    followWriter(j,active,clock());
+  }
+  check();
+  if(j.wakeAt>clock())return;
+  if(j.wakeAt!==undefined){delete j.wakeAt;j.stage='copy';}
   if(!j.source){
     check();
     const active=await d.authority.read();
@@ -129,17 +138,23 @@ export async function advanceDaily(j,d){
   // writer once it has no outstanding donor work.
   if(!j.writer&&!j.offer){
     if(d.capacityEvidence&&(!byVersion(j)||!j.candidates||clock()-(j.capacityAt??0)>=60000||j.targets.some(t=>t.status==='verified'&&!j.candidates[t.id]?.verified)||!j.targets.some(t=>!terminal(t)))){
-      j.capacityAt=clock();const evaluate=await Promise.all([j.source,...j.targets.map(t=>t.id)].map(d.capacityEvidence));
+      j.capacityAt=clock();const evaluate=await Promise.all([j.source,...j.targets.map(t=>t.id)].map(id=>{
+        const t=j.targets.find(x=>x.id===id);
+        return t&&waiting(t)?{id,eligible:false,reason:t.status}:d.capacityEvidence(id);
+      }));
       j.candidates=Object.fromEntries(evaluate.map(x=>[x.id,{...x,verified:x.id===j.source?!!j.manifest?.verifiedAt:
         j.targets.some(t=>t.id===x.id&&t.status==='verified')}]));
     }
     const usable=id=>j.candidates?j.candidates[id].eligible:d.serviceCapacity(id);
     const options=j.targets.filter(t=>checkedTarget(j,t));
     const remaining=j.targets.filter(t=>!terminal(t));
+    // The original source becomes idle when only deferred recipients remain.
+    // The verified standby can relay the sealed version after service resumes.
+    const deferred=remaining.every(t=>waiting(t)||t.status==='transfer'&&!t.reserved&&t.budget?.recoveredAt);
     const order=d.nodes?.map(n=>n.id)??[j.source,...j.targets.map(t=>t.id)];
     for(const id of order){
       if(id===j.source){
-        if(completeManifest(j)&&(!remaining.length||j.donor)&&await usable(id)){
+        if(completeManifest(j)&&(deferred||j.donor)&&await usable(id)){
           await resumeSource(j,d,source);return;
         }
       }else{
@@ -159,25 +174,29 @@ export async function advanceDaily(j,d){
         const next=remaining.find(t=>t.status==='transfer'&&!t.reserved);
         if(!next)continue;
         const recipient=peerOf(next.id);
-        check();if(!await d.reserveTransfer({windowKey:j.windowKey,head:j.head,from:donor.id,to:recipient.id,sourcePool:donor.pool,
-          targetPool:recipient.pool,cursor:next.cursor,reservationId:j.id+':transfer:'+donor.id+':'+recipient.id}))continue;
-        next.reserved=true;next.from=donor.id;
+        check();if(!await fundTransfer(j,d,next,donor,recipient))return;
         j.donor={id:donor.id,retainedAfter:b.retainedAfter};j.handoffSource=true;return;
       }
     }
   }
   // Inspect all recipient cursors before starting a bulk copy: an already
   // current idle node can return to service while the two lagging peers copy.
-  const t=j.targets.find(x=>x.status==='pending')??j.targets.find(x=>x.status==='verifying')??
-    j.targets.find(x=>!terminal(x));
+  const pending=j.targets.filter(x=>!terminal(x));
+  const retry=pending.find(x=>readyForRetry(x,clock()));
+  const running=pending.find(x=>x.status==='transfer'&&x.reserved);
+  const t=pending.find(x=>x.status==='pending')??pending.find(x=>x.status==='verifying')??
+    (retry?.status==='waiting_quota'&&running&&d.reserveTransferResult?retry:running)??
+    pending.find(x=>x.status==='transfer')??retry;
   if(!t){
+    if(pending.length){waitForBudget(j,d,pending);return;}
     if(!j.writer){
       if(!await d.serviceCapacity(j.source)){j.stage='awaiting_service_capacity';return;}
       await resumeSource(j,d,source);if(!j.writer)return;
     }
     j.status=j.targets.every(t=>t.status==='verified')?'complete':'partial';j.stage='finished';return;
   }
-  const p=peerOf(t.id), donor=j.donor?peerOf(j.donor.id):source;
+  const p=peerOf(t.id);
+  if(served(j,t.id))throw Error('serving node cannot receive a daily copy');
   // Losing a target's budget/retained range is terminal for that recipient in
   // this batch, while its peers keep their original head and receipts.
   try{
@@ -201,13 +220,28 @@ export async function advanceDaily(j,d){
         t.status='verified';t.verifiedAt=clock();
       }return;
     }
-    if(!t.reserved){
-      check();if(!await d.reserveTransfer({windowKey:j.windowKey,head:j.head,from:donor.id,to:p.id,
-        sourcePool:donor.pool,targetPool:p.pool,cursor:t.cursor,reservationId:j.id+':transfer:'+donor.id+':'+p.id}))rejectQuota();
-      t.reserved=true;t.from=donor.id;return;
+    let donor=j.donor?peerOf(j.donor.id):source;
+    if(j.writer&&!j.donor){
+      const candidates=[j.source,...j.targets.filter(x=>checkedTarget(j,x)).map(x=>x.id)];
+      donor=await selectDonor(j,candidates,peerOf);
+      if(!donor)return waitForSource(j,t,clock());
     }
+    if(served(j,donor.id))throw Error('serving node cannot send a daily copy');
+    if(t.status==='waiting_source'){t.status='transfer';delete t.nextRetryAt;}
+    if(t.reserved&&t.from&&t.from!==donor.id)delete t.reserved;
+    if(!t.reserved){
+      check();await fundTransfer(j,d,t,donor,p,{checkOnly:!!running});return;
+    }
+    const readDonor=async read=>{
+      try{return await read();}
+      catch(e){
+        if(j.writer&&temporarilyUnavailable(e))throw fault('source_unavailable');
+        throw e;
+      }
+    };
     if(byVersion(j)&&!t.reseed&&t.cursor!==null&&t.cursor>=(j.donor?.retainedAfter??j.retainedAfter)){
-      t.cursor=await applyVersionSlice(donor,p,t.cursor,j.head);
+      const journal={readDelta:range=>readDonor(()=>donor.readDelta(range))};
+      t.cursor=await applyVersionSlice(journal,p,t.cursor,j.head,check);
       delete t.interrupted;
       if(t.cursor===j.head)t.status='verifying';
       return;
@@ -222,11 +256,11 @@ export async function advanceDaily(j,d){
       for(const [key,op,units] of [['status','snapshot_status',1],['begin','begin_snapshot',2],['append','write_snapshot_page',null],['publish','publish_snapshot',5],['abort','abort_snapshot',2]]){
         target[key]=v=>io(p,op,units??(t.packed?3:JSON.parse(v.body).length+2),()=>p.pagedSnapshot[key](v));
       }
-      let ack;try{ack=await transferPagedSnapshot({source:{readSnapshotPage:({after})=>page(donor,after,t.pageRows??32)},target,
+      let ack;try{ack=await transferPagedSnapshot({source:{readSnapshotPage:({after})=>readDonor(()=>page(donor,after,t.pageRows??32))},target,
         id:(t.packed?'pk1.':'d-')+hash(JSON.stringify([j.id,j.generation,j.head,t.id])),through:j.head,after:t.cursor,
         restartStale:true,pageLimit:byVersion(j)?6:1,versionOnly:byVersion(j),checkpoint:t.checkpoint,pinAlarm:j.manifest.alarm});
       }catch(e){
-        if(!byVersion(j)||await p.getCursor()!==j.head)throw e;
+        if(e.code==='window_closed'||e.code==='source_unavailable'||!byVersion(j)||await p.getCursor()!==j.head)throw e;
         t.cursor=j.head;t.status='verifying';delete t.interrupted;return;
       }
       delete t.interrupted;
@@ -266,10 +300,11 @@ export async function advanceDaily(j,d){
     t.cursor=delta.through;delete t.intent;delete t.applyUnconfirmed;if(t.cursor===j.head)t.status='verifying';
   }catch(e){
     if(e.code==='window_closed')throw e;
+    if(e.code==='source_unavailable')return waitForSource(j,t,clock());
     // The peer's committed version or page index survives a lost reply. The
     // next slice reads it before sending another page, even after a restart.
     if(byVersion(j)&&t.status==='transfer'&&t.reserved&&
-       (e instanceof TypeError||e.name==='TimeoutError'||e.status>=500)&&
+       temporarilyUnavailable(e)&&
        (t.interrupted?.attempts??0)<2){
       t.interrupted={attempts:(t.interrupted?.attempts??0)+1,at:clock(),through:j.head,cursor:t.cursor,pages:t.pages??0};
       return;
@@ -283,6 +318,11 @@ export async function advanceDaily(j,d){
 // Charge those reads to the current provider cycle, never reopen on the clock.
 export async function closeDailyWindow(j,d){
   const clock=d.clock??Date.now;
+  delete j.wakeAt;
+  for(const t of j.targets??[])if(waiting(t)){
+    t.error=t.status==='waiting_quota'?'quota_unknown_at_cutoff':'no_source_at_cutoff';
+    t.status='needs_supplement';delete t.nextRetryAt;
+  }
   if(j.offer&&!j.writer){
     const a=await d.authority.read();
     if(a.id!==j.offer.targetId||a.migrationId!==j.offer.migrationId||a.generation!==j.offer.generation||a.migrating)return;
@@ -354,6 +394,9 @@ export async function closeDailyWindow(j,d){
       return;
     }
     if(j.paused)throw Error('source pause ended without a verified release');
+  }
+  for(const t of j.targets??[])if(!terminal(t)){
+    t.status='needs_supplement';t.error='window_closed';
   }
   j.status=j.head==null?'outside_window':j.targets.every(t=>t.status==='verified')?'complete':'partial';
   j.stage='window_closed';

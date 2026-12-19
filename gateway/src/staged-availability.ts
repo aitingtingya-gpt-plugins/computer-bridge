@@ -7,6 +7,16 @@ export const syncNotice='正在进行服务器数据自动同步';
 export interface StagedView {open:readonly MigrationModule[];progress:unknown;sync?:boolean}
 export interface RouteIdentity {batchId?:string;targetId:string;generation:number;migrationId:string|null}
 
+// The saved route identifies the handoff even after activation. Only expose a
+// batch while the writer is paused or the recipient is still taking over.
+export function publicRouteIdentity(route:RouteIdentity,gate:{phase:string;sync?:{batchId:string}}){
+  const {targetId,generation,migrationId}=route;
+  const pending=gate.phase==='standby'||gate.phase==='staging';
+  const batchId=gate.sync?.batchId??(pending?route.batchId:undefined);
+  return {targetId,generation,migrationId,phase:gate.phase==='standby'?'waiting':gate.phase,
+    ...(batchId?{batchId}:{})};
+}
+
 // These sockets have no user/device identity and never join business socket groups.
 // Once the required module opens the client must reconnect and present credentials.
 export function socketModule(path:string):MigrationModule|undefined{

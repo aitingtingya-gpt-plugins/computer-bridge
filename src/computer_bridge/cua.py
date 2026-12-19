@@ -1,317 +1,296 @@
-"""Device-local binding to an explicitly registered external Cua Driver."""
+"""DSH Computer Use connections, scoped to the authenticated caller and workspace."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
-import re
 import shutil
 import sys
-import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
-import httpx2
-
-from .common import Error, Json, save
+from .access import cleanup_sandbox, command_argv, reclaim_grants
+from .common import Error, Json, save, uid
+from .cua_components import PLATFORMS, VERSION, host_platform, valid_component
 
 HOST = Path(__file__).with_name("native") / "cua-runtime.mjs"
-REPOSITORY = "https://github.com/trycua/cua"
-_LIMIT = 8 * 1024 * 1024
+ACTIONS = {"cua_get_api_reference", "cua_run_code", "cua_reset"}
+IDLE_SECONDS = 30 * 60
 
 
-def _paths() -> list[Path]:
-    home = Path.home()
-    name = "cua-driver.exe" if os.name == "nt" else "cua-driver"
-    choices = [shutil.which(name), home / ".local/bin" / name]
-    if os.name == "nt":
-        choices.append(
-            Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local"))
-            / "Programs/Cua/cua-driver/bin"
-            / name
-        )
-    elif sys.platform == "darwin":
-        for root in (Path("/Applications"), home / "Applications"):
-            choices += [
-                root / "CuaDriver.app/Contents/MacOS/cua-driver",
-                root / "Cua Spaces.app/Contents/Resources/bin/cua-driver",
-            ]
-    paths = []
-    seen = set()
-    for value in choices:
-        if value and Path(value).is_file() and Path(value).resolve() not in seen:
-            paths.append(Path(value).absolute())
-            seen.add(Path(value).resolve())
-    return paths
+def digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-async def _version(path: Path) -> str:
-    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
-        raise Error("cua_path", "请选择目标电脑上可执行的 Cua Driver 绝对路径")
-    process = await asyncio.create_subprocess_exec(
-        str(path),
-        "--version",
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-    )
-    try:
-        data, _ = await asyncio.wait_for(process.communicate(), 8)
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
-    matched = re.search(
-        r"(?im)^cua-driver(?:-rs)?\s+v?([0-9][\w.+-]*)", data.decode(errors="replace")
-    )
-    if process.returncode or not matched:
-        raise Error("cua_path", "所选程序未返回 Cua Driver 版本")
-    return matched[1]
+class Connection:
+    """One isolated program environment, multiplexed so reset can interrupt a running call."""
 
-
-async def _official(action: str) -> None:
-    """Run the upstream standalone driver installer; never configure other agents."""
-    windows = os.name == "nt"
-    suffix = ".ps1" if windows else ".sh"
-    url = f"https://cua.ai/driver/{action}{suffix}"
-    async with httpx2.AsyncClient(follow_redirects=True, timeout=60) as client:
-        result = await client.get(url)
-        result.raise_for_status()
-        source = result.content
-    with tempfile.TemporaryDirectory(prefix="bridge-cua-") as folder:
-        script = Path(folder) / (action + suffix)
-        script.write_bytes(source)
-        if windows:
-            args = [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(script),
-            ]
-            if action == "install":
-                args.extend(["-NoConnect", "-NoTest", "-NoPathUpdate"])
-        else:
-            args = ["/bin/bash", str(script)]
-            if action == "install":
-                args.extend(["--no-connect", "--no-test", "--no-modify-path"])
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith("CUA_DRIVER_")
-        }
-        if windows and action == "uninstall":
-            env["CUA_DRIVER_RS_UNINSTALL_FORCE"] = "1"
-        process = await asyncio.create_subprocess_exec(
-            *args,
-            env=env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        data, _ = await process.communicate()
-        if process.returncode:
-            raise Error(
-                "cua_install",
-                "官方驱动操作失败：" + data.decode(errors="replace")[-1200:],
-            )
-
-
-class Cua:
-    def __init__(self, directory: Path, node: str | None):
-        self.file = directory / "cua-driver.json"
-        self.data: Json = (
-            json.loads(self.file.read_text("utf-8")) if self.file.exists() else {}
-        )
-        self.node = node or shutil.which("node")
+    def __init__(self, manager: Cua, key: str, scope: Json, cwd: Path, roots: list[Path], profile: Path):
+        self.manager, self.key, self.scope = manager, key, scope
+        self.cwd, self.roots, self.profile = cwd, roots, profile
+        self.directory = manager.base / "sessions" / uid("program")
         self.process: asyncio.subprocess.Process | None = None
-        self.lock = asyncio.Lock()
-        self.number = 0
+        self.reader: asyncio.Task[None] | None = None
+        self.pending: dict[str, asyncio.Future[Json]] = {}
+        self.tools: list[Json] = []
+        self.timer: asyncio.TimerHandle | None = None
+        self.closed = False
+        # Only one program may run at a time. API reads and reset bypass this queue.
+        self.program = asyncio.Lock()
 
-    def status(self) -> Json:
-        path = self.data.get("path", "")
-        return {
-            "registered": bool(path),
-            "path": path or self.data.get("owned", ""),
-            "version": self.data.get("version", ""),
-            "managed": bool(self.data.get("owned")),
-            "state": ("registered" if Path(path).is_file() else "missing")
-            if path
-            else "unregistered",
-            "repository": REPOSITORY,
-            "candidates": [],
-        }
-
-    async def _start(self) -> None:
-        path = self.data.get("path")
-        if not path or not Path(path).is_file():
-            raise Error("cua_unavailable", "此设备未注册可用的 Cua Driver")
-        if self.process and self.process.returncode is None:
-            return
+    async def start(self) -> None:
+        self.directory.mkdir(parents=True, mode=0o700)
+        self.profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name == "nt" and self.scope:
+            # The default Windows session opens the user profile, which contains
+            # TEMP. DSH cannot grant that tree without exposing other sessions'
+            # private temp files. Give just this desktop program a private cwd.
+            temp = Path(os.environ.get("TEMP") or os.environ.get("TMP") or Path(os.environ["SystemRoot"]) / "Temp")
+            if any(temp.resolve().is_relative_to(root.resolve()) for root in self.roots):
+                self.cwd = self.directory / "work"
+                self.cwd.mkdir()
+                self.roots = [self.cwd]
+        policy = command_argv([], self.roots, self.directory, self.manager.node, self.manager.grants)
+        path = self.directory / "profile.json"
+        save(path, {"helper": str(self.manager.helper), "cwd": str(self.cwd), "roots": list(map(str, self.roots)),
+                    "sandbox_prefix": policy, "storage": str(self.directory), "profile": str(self.profile)})
         self.process = await asyncio.create_subprocess_exec(
-            self.node or "node",
-            str(HOST),
-            path,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            limit=_LIMIT,
+            self.manager.node, str(HOST), str(path), cwd=self.cwd,
+            env={**os.environ, "PATH": str(Path(self.manager.node).parent) + os.pathsep + os.environ.get("PATH", "")},
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            limit=32 * 1024 * 1024,
         )
         assert self.process.stdout
-        try:
-            line = await asyncio.wait_for(self.process.stdout.readline(), 15)
-            if not line or not json.loads(line).get("ready"):
-                raise ValueError("no ready signal")
-        except asyncio.CancelledError:
-            await self._close()
-            raise
-        except (OSError, ValueError, TimeoutError):
-            await self._close()
-            raise Error(
-                "cua_unavailable", "无法连接已注册的 Cua Driver；请在设备上检查驱动状态"
-            )
+        line = await asyncio.wait_for(self.process.stdout.readline(), 18)
+        ready = json.loads(line) if line else {}
+        if ready.get("event") != "ready":
+            raise Error("cua_unavailable", ready.get("error", {}).get("message", "无法启动 DSH CUA 运行组件"))
+        self.tools = ready["tools"]
+        self.reader = asyncio.create_task(self._read())
+        self.touch()
 
-    async def _close(self) -> None:
-        p, self.process = self.process, None
+    def touch(self) -> None:
+        if self.timer:
+            self.timer.cancel()
+        if not self.closed and not self.pending:
+            self.timer = asyncio.get_running_loop().call_later(IDLE_SECONDS, self.manager.expire, self)
+
+    async def _read(self) -> None:
+        assert self.process and self.process.stdout
+        try:
+            async for line in self.process.stdout:
+                value = json.loads(line)
+                identity = value.get("id", "")
+                future = self.pending.get(identity)
+                if future is None or future.done():
+                    continue
+                if "error" in value:
+                    future.set_exception(Error(value["error"]["code"], value["error"]["message"]))
+                else:
+                    future.set_result(value["result"])
+        finally:
+            for future in self.pending.values():
+                if not future.done():
+                    future.set_exception(Error("cua_ended", "桌面会话已结束，未重做操作"))
+
+    async def send(self, message: Json) -> None:
+        self.manager.require_enabled()
+        if self.closed or not self.process or not self.process.stdin or self.process.returncode is not None:
+            raise Error("cua_ended", "桌面会话已结束")
+        self.process.stdin.write((json.dumps(message) + "\n").encode())
+        await self.process.stdin.drain()
+
+    async def rpc(self, action: str, payload: Json, request: str | None = None) -> Json:
+        identity = request or uid("cua")
+        future: asyncio.Future[Json] = asyncio.get_running_loop().create_future()
+        self.pending[identity] = future
+        self.touch()
+        try:
+            await self.send({"id": identity, "method": action, "args": payload})
+            return await future
+        finally:
+            self.pending.pop(identity, None)
+            self.touch()
+
+    async def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self.timer:
+            self.timer.cancel()
+        p = self.process
         if p:
             if p.stdin:
                 p.stdin.close()
             try:
-                await asyncio.wait_for(p.wait(), 5)
+                await asyncio.wait_for(p.wait(), 8)
             except TimeoutError:
                 p.kill()
                 await p.wait()
+        if self.reader:
+            await asyncio.gather(self.reader, return_exceptions=True)
+        await cleanup_sandbox(self.directory, self.manager.node)
+        await asyncio.to_thread(shutil.rmtree, self.directory, True)
 
-    async def close(self) -> None:
+
+class Cua:
+    def __init__(self, directory: Path, node: str | None, helper: str | None, full_access: Callable[[], bool]):
+        self.node = node or shutil.which("node") or "node"
+        self.helper = Path(helper) if helper else None
+        self.base = (directory / "cua-dsh").resolve()
+        self.grants = self.base / "grants"
+        self.file = self.base / "settings.json"
+        self.full_access = full_access
+        self.instances: dict[str, Connection] = {}
+        self.lock = asyncio.Lock()
+        data = json.loads(self.file.read_text(encoding="utf-8")) if self.file.exists() else {}
+        self.enabled = data.get("enabled", True)
+        if "allow_system_input" in data:
+            del data["allow_system_input"]
+            save(self.file, data)
+        self.supported = host_platform() in PLATFORMS
+
+    def require_full_access(self) -> None:
+        if not self.full_access():
+            raise Error("cua_access", "开启桌面操作需要完全访问权限")
+
+    def require_enabled(self) -> None:
+        self.require_full_access()
+        if not self.enabled:
+            raise Error("cua_disabled", "此电脑已关闭桌面操作")
+
+    def status(self) -> Json:
+        available = self.supported and self.helper and self.helper.is_file()
+        restricted = not self.full_access()
+        return {"backend": "dsh", "version": VERSION, "platform": host_platform(),
+                "enabled": self.enabled and not restricted, "preference_enabled": self.enabled,
+                "installed": bool(available),
+                "state": "restricted" if restricted else "disabled" if not self.enabled else "available" if available else "missing" if self.supported else "unsupported",
+                "running": sum(bool(item.scope) for item in self.instances.values())}
+
+    def expire(self, instance: Connection) -> None:
+        async def release() -> None:
+            async with self.lock:
+                if self.instances.get(instance.key) is instance and not instance.pending:
+                    await self._release([instance])
+        asyncio.create_task(release())
+
+    async def _release(self, items: list[Connection]) -> None:
+        for item in items:
+            self.instances.pop(item.key, None)
+        await asyncio.gather(*(item.close() for item in items))
+        if items:
+            keep = {frozenset(map(str, item.roots)) for item in self.instances.values()}
+            await reclaim_grants(self.grants, keep, set(), self.node)
+
+    async def close(self, match: Json | None = None) -> None:
         async with self.lock:
-            await self._close()
+            selected = [item for item in self.instances.values()
+                        if not match or all(item.scope.get(k) == v for k, v in match.items())]
+            await self._release(selected)
 
-    async def _rpc(self, op: str, **fields: Any) -> Json:
-        await self._start()
-        p = self.process
-        assert p and p.stdin and p.stdout
-        self.number += 1
+    async def _connection(self, key: str, scope: Json, cwd: Path, roots: list[Path], profile: Path) -> Connection:
+        instance = self.instances.get(key)
+        if instance and instance.reader and not instance.reader.done():
+            instance.touch()
+            return instance
+        if instance:
+            await self._release([instance])
+        spec = PLATFORMS.get(host_platform())
+        if not spec or not self.helper:
+            raise Error("cua_unavailable", "当前电脑没有支持的 DSH CUA 原生组件")
+        base = self.helper.parents[len(Path(spec["entry"]).parts) - 1]
+        if self.helper != base / spec["entry"] or not await asyncio.to_thread(valid_component, base, host_platform()):
+            raise Error("cua_checksum", "DSH CUA 组件不完整，请重新运行电脑端安装程序")
+        instance = Connection(self, key, scope, cwd, roots, profile)
         try:
-            p.stdin.write(
-                (
-                    json.dumps(
-                        {"id": self.number, "op": op, **fields}, ensure_ascii=True
-                    )
-                    + "\n"
-                ).encode()
-            )
-            await p.stdin.drain()
-            line = await asyncio.wait_for(p.stdout.readline(), 40)
-            if not line:
-                raise EOFError()
-            result = json.loads(line)
-            if result.get("id") != self.number:
-                raise ValueError("Unexpected response")
+            await instance.start()
         except BaseException:
-            await self._close()
+            await instance.close()
             raise
-        if "error" in result:
-            raise Error("cua_driver", str(result["error"]))
-        return dict(result["result"])
+        self.instances[key] = instance
+        return instance
 
-    @staticmethod
-    def _missing(access: Json | None) -> list[str]:
-        return [
-            label
-            for key, label in (
-                ("accessibility", "辅助功能"),
-                ("screen_recording", "屏幕录制"),
-            )
-            if (access or {}).get(key) is False
-        ]
-
-    async def invoke(self, action: str | None, payload: Json) -> Json:
+    async def connect(self, args: Json, cwd: Path, roots: list[Path] | None) -> Connection:
         async with self.lock:
-            response = await self._rpc("check" if action else "list")
-            missing = self._missing(response.get("permissions"))
-            if missing:
-                raise Error(
-                    "cua_permission",
-                    "请在目标电脑为 Cua Driver 开启：" + "、".join(missing),
-                )
-            if action is None:
-                return {"tools": response["tools"]}
-            return {
-                "_cua_result": await self._rpc("call", action=action, payload=payload)
-            }
+            self.require_enabled()
+            scope = args.get("_cua_scope")
+            if not scope:
+                raise Error("cua_scope", "请升级 Bridge 服务端以绑定桌面会话")
+            # Remembered application decisions belong to this account and host.
+            profile = self.base / "profiles" / digest([scope["account"], scope["epoch"], scope["caller"]])
+            owner = {**scope, "session": args["session"]}
+            return await self._connection(digest(owner), owner, cwd, roots or [cwd], profile)
+
+    async def invoke(self, connection: Connection, args: Json, catalogue: bool) -> Json:
+        if catalogue:
+            return {"tools": connection.tools}
+        action = args["action"]
+        if action not in ACTIONS:
+            raise Error("cua_action", "请使用 computer.module_tools 返回的桌面动作")
+        if action == "cua_run_code":
+            async with connection.program:
+                result = await connection.rpc(action, args["payload"], args["_cua_request"])
+        else:
+            result = await connection.rpc(action, args.get("payload", {}), args["_cua_request"])
+        return {"_cua_result": result}
 
     async def manage(self, args: Json) -> Json:
         async with self.lock:
             action = args.get("action", "status")
-            if action not in {
-                "status",
-                "detect",
-                "install",
-                "register",
-                "unregister",
-                "uninstall",
-            }:
-                raise Error("cua_action", "未知 CUA 管理操作")
-            if action == "install":
-                if _paths() or self.data.get("path"):
-                    raise Error(
-                        "cua_installed", "已找到 Cua Driver，请选择已有安装并注册"
-                    )
-                await _official("install")
-                paths = _paths()
-                if not paths:
-                    raise Error("cua_path", "官方安装已结束；请检测或选择驱动路径")
-                self.data["owned"] = str(paths[0])
-                self.data["version"] = await _version(paths[0])
-                save(self.file, self.data)
-            if action == "uninstall":
-                if not self.data.get("owned"):
-                    raise Error(
-                        "cua_external",
-                        "这份驱动不由 Bridge 安装。可解除注册，或由原安装方式卸载",
-                    )
-                await self._close()
-                await _official("uninstall")
-                self.data = {}
-                save(self.file, self.data)
-            if action == "unregister":
-                await self._close()
-                self.data.pop("path", None)
-                save(self.file, self.data)
-            if action == "register":
-                path = Path(str(args.get("path", ""))).expanduser()
-                version = await _version(path)
-                old = self.data.copy()
-                await self._close()
-                self.data.update(path=str(path), version=version)
-                try:
-                    await self._rpc("check")
-                    save(self.file, self.data)
-                except BaseException:
-                    await self._close()
-                    self.data = old
-                    raise
-            view = self.status()
-            if action == "detect":
-                candidates = []
-                for item in _paths():
-                    try:
-                        version = await _version(item)
-                    except (Error, OSError, TimeoutError):
-                        continue
-                    candidates.append({"path": str(item), "version": version})
-                view["candidates"] = candidates
-            if view["registered"]:
-                try:
-                    response = await self._rpc("check")
-                    missing = self._missing(response.get("permissions"))
-                    view.update(
-                        state="permission_required" if missing else "available",
-                        missing_permissions=missing,
-                    )
-                except (Error, OSError, TimeoutError, EOFError, ValueError) as exc:
-                    view.update(state="unavailable", error=str(exc))
-            return view
+            if action == "enable":
+                self.require_full_access()
+            elif action not in {"status", "disable"}:
+                self.require_enabled()
+            if action in {"enable", "disable"}:
+                self.enabled = action == "enable"
+                save(self.file, {"enabled": self.enabled})
+                await self._release(list(self.instances.values()))
+            elif action == "reveal" and sys.platform == "darwin" and self.helper:
+                process = await asyncio.create_subprocess_exec("/usr/bin/open", "-R", str(self.helper.parents[2]))
+                await process.wait()
+            elif action not in {"status", "permissions", "request_permission", "open_settings", "applications", "revoke", "retry_approval"}:
+                raise Error("cua_manage", "未知的桌面管理操作")
+            result = self.status()
+            if not result["installed"] or not result["enabled"]:
+                return result
+            if action in {"status", "permissions", "request_permission", "open_settings"}:
+                management = self.base / "management"
+                management.mkdir(exist_ok=True, parents=True)
+                instance = await self._connection("control", {}, management, [management], management)
+                params = {}
+                if action in {"request_permission", "open_settings"}:
+                    if args.get("permission") not in {"accessibility", "screenRecording"} or sys.platform != "darwin":
+                        raise Error("cua_permission", "该系统不支持此权限操作")
+                    params = {"permission": args["permission"]}
+                permissions = await instance.rpc("permissions" if action == "status" else action, params)
+                if action == "open_settings":
+                    permissions = await instance.rpc("permissions", {})
+                result["permissions"] = {k: v for k, v in permissions.items() if isinstance(v, bool) or k == "platform"}
+                if "helper" in permissions:
+                    result["helper_pid"] = permissions["helper"].get("pid")
+                result["application_name"] = permissions.get("launchApplication", {}).get("name")
+            if action in {"applications", "revoke", "retry_approval"}:
+                result["applications"] = await self._applications(args)
+            return result
+
+    async def _applications(self, args: Json) -> list[Json]:
+        applications: list[Json] = []
+        for profile in (self.base / "profiles").glob("*"):
+            if not profile.is_dir():
+                continue
+            active = [item for item in self.instances.values() if item.profile == profile]
+            control = active[0] if active else await self._connection("profile-" + profile.name, {}, profile, [profile], profile)
+            if args.get("profile") == profile.name and args["action"] in {"revoke", "retry_approval"}:
+                await control.rpc(args["action"], {"application": args["application"]})
+                await self._release(active)
+                control = await self._connection("profile-" + profile.name, {}, profile, [profile], profile)
+            state = await control.rpc("applications", {})
+            for section, allowed in (("allowedApps", True), ("blockedApps", False)):
+                applications.extend({"id": app["id"], "name": app["name"], "profile": profile.name,
+                                     "allowed": allowed} for app in state[section])
+            if not control.scope:
+                await self._release([control])
+        return applications

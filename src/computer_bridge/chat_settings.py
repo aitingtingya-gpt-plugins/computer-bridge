@@ -37,19 +37,69 @@ class DeviceSettings:
         return await self.client.action("device-access-save", device_id=view["device_id"],
             expected_revision=view["access"]["revision"], action=action, **values)
 
+    async def native_cua(self, device: str, request: Callable[..., Awaitable[Json]], state: Json) -> None:
+        title = "桌面操作 · DSH CUA · " + device
+        while True:
+            info = [{"available": "已开启", "disabled": "已关闭", "restricted": "开启桌面操作需要完全访问权限", "missing": "请重新安装电脑端运行组件",
+                     "unsupported": "当前系统暂不支持"}.get(state["state"], state["state"]),
+                    state["version"], state["platform"], f'{state["running"]} 个运行中的会话']
+            choices = [("status", "刷新状态", "")]
+            if state["state"] != "restricted" and state["installed"]:
+                choices.append(("disable", "关闭桌面操作", "结束桌面会话") if state["enabled"]
+                               else ("enable", "开启桌面操作", ""))
+            if state["state"] == "available":
+                choices.append(("applications", "已拒绝的应用", "管理原有拒绝记录"))
+                permissions = state.get("permissions", {})
+                if permissions.get("platform") == "darwin":
+                    for key, label in (("accessibility", "辅助功能"), ("screenRecording", "屏幕录制")):
+                        info.append(label + ("已授权" if permissions[key] else "未授权"))
+                        if not permissions[key]:
+                            choices.append((key, "申请" + label, "在目标电脑上授权"))
+                    choices.append(("reveal", "在 Finder 中显示", "手动拖入系统权限列表"))
+                if permissions.get("platform") == "windows":
+                    info.append("可截图" if permissions.get("captureAvailable") else "无法截图")
+                    if permissions.get("sessionLocked"):
+                        info.append("桌面已锁定")
+            action = await self.choose(title, choices + [("close", "返回", "")], description=" · ".join(info))
+            if action in (None, "close"):
+                return
+            if action == "applications":
+                apps = [app for app in (await request(action))["applications"] if not app["allowed"]]
+                if not apps:
+                    await self.dialogs.message(title, "没有已拒绝的应用。")
+                else:
+                    chosen = await self.choose("已拒绝的应用", [
+                        (str(i), app["name"], "解除拒绝")
+                        for i, app in enumerate(apps)])
+                    if chosen is not None:
+                        app = apps[int(chosen)]
+                        await request("retry_approval",
+                                      application=app["id"], profile=app["profile"])
+            elif action in {"accessibility", "screenRecording"}:
+                await request("request_permission", permission=action)
+            else:
+                await request(action)
+            state = await request("status")
+
     async def cua(self, device: str) -> None:
         async def request(action: str, **params: str) -> Json:
             return await self.client.action("cua", device_id=device, cua_action=action, **params)
 
         title = "CUA 驱动 · " + device
         state = await request("status")
+        if state.get("backend") == "dsh":
+            await self.native_cua(device, request, state)
+            return
         while True:
+            if state.get("state") == "restricted":
+                await self.dialogs.message(title, "开启桌面操作需要完全访问权限")
+                return
             path = str(state.get("path") or "")
             registered, managed = state.get("registered"), state.get("managed")
             registered_status = {
                 "available": "已注册 · 可用", "permission_required": "已注册 · 缺少系统权限",
                 "unavailable": "已注册 · 驱动不可用", "missing": "已注册 · 找不到驱动",
-            }.get(state.get("state"), "已注册" if registered else "已安装 · 待注册" if managed else "未注册")
+            }.get(state.get("state", ""), "已注册" if registered else "已安装 · 待注册" if managed else "未注册")
             if missing := state.get("missing_permissions"):
                 registered_status += " · 请开启：" + "、".join(missing)
             description = "\n".join(p for p in (registered_status, state.get("version", ""), path, state.get("error")) if p)

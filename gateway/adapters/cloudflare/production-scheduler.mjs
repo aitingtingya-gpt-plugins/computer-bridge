@@ -9,6 +9,7 @@ import {advanceReplicaSync} from '../../failover/resumable-sync.mjs';
 import {createHash,timingSafeEqual} from 'node:crypto';
 import {DAILY_SYNC_CRON,isDailyCron} from './scheduled-entry.mjs';
 import {createCloudSyncDependencies} from './cloud-sync-deps.mjs';
+import {deniedBudget} from '../../failover/transfer-budget.mjs';
 
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const json=(data,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'no-store'}});
@@ -24,7 +25,9 @@ function visible(job){
   if(!job)return {status:'idle'};
   const {id,copyProtocol,status,source,generation,head,targets,createdAt,updatedAt,error,stage,kind,at,manifest,writer,offer,paused,billingDay}=job;
   return {id,copyProtocol,status,kind,stage,source,generation,head,...(kind==='prewarm'?{...(canReverify(job)?{canReverify:true,verificationDeniedDay:retryDay(job)}:{canReverify:false}),pinId:job.pin?.id,result:job.result,expectedSource:job.expectedSource,expectedGeneration:job.expectedGeneration}:{}),createdAt,updatedAt,error,scheduledAt:at,trigger:job.trigger,lastDeclinedOffer:job.lastDeclinedOffer,candidates:job.candidates,writer,offer,paused,billingDay,manifest:proof(manifest),
-    targets:targets?.map(({id,cursor,pages,rows,status,error,from,manifest,version,interrupted,verifiedAt})=>({id,cursor,pages,rows,status,error,from,manifest:proof(manifest),version,interrupted,verifiedAt}))};
+    wakeAt:job.wakeAt,previousWriters:job.previousWriters,
+    targets:targets?.map(({id,cursor,pages,rows,status,error,from,manifest,version,interrupted,verifiedAt,budget,nextRetryAt,promotion})=>
+      ({id,cursor,pages,rows,status,error,from,manifest:proof(manifest),version,interrupted,verifiedAt,budget,nextRetryAt,promotion}))};
 }
 
 export default {
@@ -85,20 +88,26 @@ export class BridgeSyncClock{
     this.store=state.storage;
     this.copyProtocol='version-1';
     const ledger=Object.assign((scope,budget,cost,request)=>this.reserveBatch([{scope,budget,cost,request}]),
-      {batch:entries=>this.reserveBatch(entries)});
+      {batch:entries=>this.reserveBatch(entries),batchResult:entries=>this.reserveBatchResult(entries),
+        preview:entries=>this.reserveBatchResult(entries,{checkOnly:true})});
     this.deps=createCloudSyncDependencies(env,ledger);
     this.deps.sourceCaptureRows=async id=>(await prewarmCapacity(this.deps.nodes.find(n=>n.id===id),this.deps,this.store)).fundedCapture?.rows??0;
     if(this.deps.controller)this.gate=frontHandoffGate({s:this.store,d:this.deps,env});
     if(this.deps.controller)this.cloud=createCloudCutover({storage:this.store,deps:this.deps});
+    else this.deps.currentWriter=this.deps.authority.read;
     this.deps.recordIo=x=>this.store.put('io:'+x.batchId+':'+x.at+':'+x.id,x);
 
   }
 
-  reserveBatch(entries){
+  async reserveBatch(entries){
+    return (await this.reserveBatchResult(entries)).status==='granted';
+  }
+  reserveBatchResult(entries,{checkOnly=false}={}){
     return this.store.transaction(async tx=>{
       const balances=new Map(),operations=new Map();
       for(const {scope,budget,cost,request={}} of entries){
-        if(JSON.parse(scope)[0]!=='cloudflare:'+new Date().toISOString().slice(0,10))return false;
+        if(JSON.parse(scope)[0]!=='cloudflare:'+new Date().toISOString().slice(0,10))
+          return {status:'window_closed',reason:'window_closed'};
         const key='quota:'+scope;
         const op=request.reservationId&&key+':'+request.reservationId+(request.transferSide?':'+request.transferSide:'');
         if(op){
@@ -110,13 +119,14 @@ export class BridgeSyncClock{
         const prior=balances.get(key)??await tx.get(key);
         const left=Object.fromEntries(Object.entries(budget).map(([k,v])=>[k,Math.min(v,prior?.[k]??v)]));
         for(const [k,v] of Object.entries(cost)){
-          if(!Number.isFinite(left[k])||!Number.isFinite(v)||v<0||left[k]<v)return false;
+          if(!Number.isFinite(left[k])||!Number.isFinite(v)||v<0||left[k]<v)return deniedBudget(request,k,left[k],v);
           left[k]-=v;
         }
         balances.set(key,left);
       }
+      if(checkOnly)return {status:'available'};
       for(const [k,v] of [...balances,...operations])await tx.put(k,v);
-      return true;
+      return {status:'granted'};
     });
   }
 
@@ -130,7 +140,7 @@ export class BridgeSyncClock{
         try{await this.cloud.route();return json(await this.gate.update(action,id));}catch(e){return json({error:e.message},409);}
       }
       if(url.pathname==='/route')return json(await this.cloud.route());
-      if(url.pathname==='/controller/status')return json(await this.cloud.status());
+      if(url.pathname==='/controller/status')return json({...await this.cloud.status(),transferBudgetProtocol:1});
       if(url.pathname==='/controller/receipt'){
         const id=url.searchParams.get('migrationId');
         if(!id||id.length>128)return json({error:'migration_id_required'},400);
@@ -257,11 +267,15 @@ export class BridgeSyncClock{
       try{verdict=await this.cloud.inspect(job);}
       catch(e){
         const old=await this.store.get('controller:last-error'),failures=(old?.failures??0)+1;
-        await this.store.put('controller:last-error',{at:Date.now(),failures,error:String(e.message).slice(0,150)});
+        await this.store.put('controller:last-error',{at:Date.now(),failures,error:String(e.message).slice(0,150),
+          ...(/^[a-z_]{1,60}$/.test(e.code??'')?{code:e.code}:{})});
         await this.store.setAlarm(Date.now()+Math.min(this.cloud.inspectMs,1000*2**Math.min(10,failures)));return;
       }
       if(await this.store.get('controller:last-error'))await this.store.delete('controller:last-error');
       if(verdict.busy||!active(job)){await this.store.setAlarm(Date.now()+(verdict.delay??this.cloud.inspectMs));return;}
+      if(job.wakeAt>Date.now()&&verdict.status!=='complete'){
+        await this.store.setAlarm(Math.min(job.wakeAt,Date.now()+Math.max(1,verdict.delay??this.cloud.inspectMs)));return;
+      }
     }
     await this.advanceJob();
     if(this.cloud&&await this.store.getAlarm()===null)await this.store.setAlarm(Date.now()+100);
@@ -270,6 +284,7 @@ export class BridgeSyncClock{
   async advanceJob(){
     const job=await this.store.get('job');
     if(!active(job))return;
+    const previousWriter=job.writer;
     let delay=100;
     try{
       if(job.kind==='daily'&&(!job.windowKey||new Date().toISOString().slice(0,10)!==job.billingDay||this.deps.calendar.windowKey(Date.now())!==job.windowKey)){
@@ -280,6 +295,7 @@ export class BridgeSyncClock{
         else if(job.kind==='prewarm')await advancePrewarm(job,this.deps);
         else await advanceReplicaSync(job,this.deps);
         if(job.offer||job.stage==='awaiting_service_capacity')delay=2000;
+        if(job.wakeAt)delay=Math.max(1,job.wakeAt-Date.now());
       }
       delete job.error;job.failures=0;
     }catch(err){
@@ -300,7 +316,17 @@ export class BridgeSyncClock{
     await this.store.transaction(async tx=>{
       await tx.put('job',job);
       if(!active(job)||job.copyProtocol!=='version-1')await tx.put('history:'+job.id,job);
-      if(active(job))return tx.setAlarm(Date.now()+delay);
+      if(this.cloud&&job.kind==='daily'&&job.writer&&!previousWriter){
+        await tx.delete('controller:next-inspect');delay=50;
+      }
+      if(active(job)){
+        let wake=Date.now()+delay;
+        if(this.cloud&&job.writer){
+          const inspection=await tx.get('controller:next-inspect');
+          if(inspection)wake=Math.min(wake,Math.max(Date.now()+1,inspection));
+        }
+        return tx.setAlarm(wake);
+      }
       const next=await tx.get('queuedDaily');
       if(next){
         await tx.delete('queuedDaily');

@@ -5,7 +5,8 @@ const interrupted=()=>Object.assign(new Error('连接已失效；原请求可继
 const elapsed=()=>Object.assign(new Error('本次等待已结束；请使用原请求号继续恢复'),{code:'request_pending'});
 class SendRejected extends Error {}
 export const MAX_DEVICE_WIRE_BYTES=1024*1024;
-const MAX_REASSEMBLY_BYTES=8*1024*1024,MAX_FRAME_GROUPS=8,MAX_FRAMES=512;
+// Native CUA may return multiple ordered 2 MiB screenshots (base64 on the wire).
+const MAX_REASSEMBLY_BYTES=32*1024*1024,MAX_FRAME_GROUPS=8,MAX_FRAMES=512;
 interface FrameGroup {parts:string[];bytes:number;sequence:number;timer:ReturnType<typeof setTimeout>}
 interface Pending {
   socket:DeviceSocket;
