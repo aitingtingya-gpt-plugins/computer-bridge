@@ -1,6 +1,6 @@
 """Verify the exact public release assets before publication."""
 from pathlib import Path
-import argparse,hashlib,io,json,re,zipfile,os,runpy
+import argparse,hashlib,io,json,re,zipfile,os,runpy,stat
 from packaging.version import Version
 VERSION=runpy.run_path(str(Path(__file__).resolve().parents[1]/'src/computer_bridge/__init__.py'))['__version__']
 EXPECTED={
@@ -26,6 +26,20 @@ def check(name,data):
  if re.search(r'\.(?:test|spec)\.',parts[-1]):raise ValueError('Development tests in '+name)
  if parts[-1].startswith(('.env.','.dev.vars.')) and parts[-1]!='.env.example':raise ValueError('Local environment in '+name)
 
+def check_entries(archive):
+    names = set()
+    for item in archive.infolist():
+        name = item.filename
+        path = name.removesuffix('/')
+        if (not path or chr(92) in name or re.match(r'^[A-Za-z]:', path)
+                or any(part in ('', '.', '..') for part in path.split('/'))
+                or stat.S_ISLNK(item.external_attr >> 16)):
+            raise ValueError('Unsafe archive entry: ' + name)
+        if path in names:
+            raise ValueError('Duplicate archive entry: ' + name)
+        names.add(path)
+
+
 def verify_helpers(archive,asset):
  if asset not in (f'computer-bridge-client-{VERSION}.zip',f'computer-bridge-{VERSION}-install.zip'):
   return 0
@@ -38,7 +52,7 @@ def verify_helpers(archive,asset):
   prefix=f'computer-bridge-{VERSION}/{system}/' if asset.endswith('-install.zip') else ''
   base=prefix+'src/computer_bridge/native/'
   if archive.read(base+'DSH_CUA_PLATFORMS.json')!=package_list:raise ValueError('Unexpected native CUA inventory')
-  for name in ('runner.mjs','files-runtime.mjs','command-runtime.mjs','subprocess-runner.mjs',
+  for name in ('runner.mjs','files-runtime.mjs','command-runtime.mjs','subprocess-runner.mjs','media-runtime.mjs',
                'cua-runtime.mjs','cua-bridge.mjs','cua-process.mjs','terminal-runtime.mjs'):
    if archive.read(base+name)!=(native/name).read_bytes():raise ValueError('Incorrect runtime: '+name)
   expected[base+'cua-resources/'+key+'.zip']=spec['files']
@@ -47,6 +61,7 @@ def verify_helpers(archive,asset):
  count=0
  for name,files in expected.items():
   with zipfile.ZipFile(io.BytesIO(archive.read(name))) as nested:
+   check_entries(nested)
    if sorted(nested.namelist())!=sorted(files):raise ValueError('Incorrect native files: '+name)
    for path,digest in files.items():
     data=nested.read(path)
@@ -73,7 +88,9 @@ def verify_source_layout(archive, asset):
             raise ValueError(f'Incorrect source: {target}')
 
     for platform in (('windows/', 'macos/') if install else ('',)):
-        for filename in ('chat.py', 'chat_search.py', 'chat_commands.py', 'chat_transcript.py', 'cua_components.py'):
+        for filename in ('chat.py', 'chat_search.py', 'chat_commands.py', 'chat_transcript.py', 'cua_components.py',
+                         'desktop_view/__init__.py', 'desktop_view/__main__.py',
+                         'desktop_view/macos.py', 'desktop_view/windows.py'):
             path = 'src/computer_bridge/' + filename
             identical(platform + path, path)
     if not install:
@@ -83,7 +100,9 @@ def verify_source_layout(archive, asset):
         'cluster.example.json', 'adapters/node/provider.mjs', 'adapters/cloudflare/provider.mjs',
         'adapters/cloudflare/credentials.mjs', 'failover/daily-transfer.mjs', 'failover/quota-gap.mjs',
         'failover/transfer-budget.mjs', 'src/chat_ui.ts', 'src/chat_search_ui.ts',
-        'src/chat_module/service.ts',
+        'src/chat_module/service.ts', 'src/human_desktop.ts', 'src/desktop_view.mjs',
+        'src/desktop_css.ts', 'adapters/cloudflare/backup-store.mjs',
+        'failover/daily-preflight.mjs', 'failover/pool-backup.mjs',
     ):
         identical('server/' + path, 'gateway/' + path)
     for source in (ROOT / 'gateway/adapters').rglob('*'):
@@ -94,7 +113,7 @@ def verify_source_layout(archive, asset):
     if json.loads(archive.read(prefix + 'server/package.json'))['version'] != VERSION:
         raise ValueError('Unexpected server package version')
     for name in ('源码安装说明.md', '简易安装说明.md', 'docs/更新与模块协议.md'):
-        if VERSION not in (ROOT / name).read_text(encoding='utf-8').splitlines()[0]:
+        if (ROOT / name).read_text(encoding='utf-8').splitlines()[0].split()[:4] != ['#','Computer','Bridge',VERSION]:
             raise ValueError(f'Outdated installation or upgrade guide: {name}')
     entries = ('gateway/src/chat_ui.ts', 'src/computer_bridge/chat_commands.py')
     if any('/search' not in (ROOT / path).read_text(encoding='utf-8') for path in entries):
@@ -107,7 +126,9 @@ def verify(folder):
  if actual!=EXPECTED:raise ValueError('Unexpected release assets: '+str(sorted(actual^EXPECTED)))
  sums={}
  for line in (folder/'SHA256SUMS').read_text().splitlines():
-  digest,name=line.split('  ',1);sums[name]=digest
+  digest,name=line.split('  ',1)
+  if name in sums:raise ValueError('Duplicate checksum: '+name)
+  sums[name]=digest
  if set(sums)!=EXPECTED-{'SHA256SUMS'}:raise ValueError('Incomplete SHA256SUMS')
  for name,digest in sums.items():
   if hashlib.sha256((folder/name).read_bytes()).hexdigest()!=digest:raise ValueError('Checksum mismatch: '+name)
@@ -117,6 +138,7 @@ def verify(folder):
   p=folder/name;data=p.read_bytes();check(name,data)
   if name.endswith(('.zip','.whl')):
    with zipfile.ZipFile(p) as z:
+    check_entries(z)
     verify_source_layout(z, name)
     helpers+=verify_helpers(z,name)
     if z.testzip() is not None:raise ValueError('Archive CRC mismatch: '+name)
@@ -127,7 +149,9 @@ def verify(folder):
  if manifest['version']!=VERSION or not re.fullmatch('[a-f0-9]{40}',manifest.get('source_commit','')):raise ValueError('Invalid source identity')
  expected_commit=os.environ.get('GITHUB_SHA') or os.environ.get('COMPUTER_BRIDGE_SOURCE_REVISION')
  if expected_commit and manifest['source_commit']!=expected_commit:raise ValueError('Source commit does not match expected build revision')
+ if len(manifest['artifacts'])!=len(EXPECTED)-3:raise ValueError('Incorrect manifest length')
  for item in manifest['artifacts']:
+  if item['file'] not in EXPECTED:raise ValueError('Unexpected artifact')
   p=folder/item['file']
   if item['version']!=VERSION or item['size']!=p.stat().st_size or item['sha256']!=hashlib.sha256(p.read_bytes()).hexdigest():raise ValueError('Manifest mismatch: '+item['file'])
  if {i['file'] for i in manifest['artifacts']}!=EXPECTED-{'SHA256SUMS','release-manifest.json',f'computer-bridge-{VERSION}-install.zip'}:raise ValueError('Incomplete component manifest')

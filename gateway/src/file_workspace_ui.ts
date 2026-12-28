@@ -1,14 +1,17 @@
 import {escape,type Data} from './types';
 import {remoteCss} from './remote_css';
+import {desktopCss} from './desktop_css';
 import {icon} from './file_icons';
 const tool=(id:string,label:string,glyph:string,extra='')=>`<button type="button" class="fm-tool" id="${id}" aria-label="${label}" title="${label}" ${extra}>${icon(glyph)}</button>`;
 export function fileWorkspace(devices:Data[],current:string,nonce:string){
  const options=devices.map(d=>`<option data-system="${escape(d.system||'')}" data-files="${d.filesystem===true}" data-terminal="${d.terminal===true}" data-revision="${Number(d.revision)}" value="${escape(d.id)}" ${d.id===current?'selected':''}>${escape(d.name)}${d.online?'':' · 离线'}</option>`).join('');
  const toggle=tool('fm-toolbar-toggle','收起顶部工具栏','toolbarToggle','aria-controls="fm-toolbar-controls" aria-expanded="true"');
+ const desktop=(id:string)=>tool(id,'查看桌面','viewDesktop','aria-haspopup="dialog" aria-controls="fm-desktop"');
  const split=(pane:string,label:string,id:string)=>`<div class="fm-split" id="fm-split-${pane}" role="separator" aria-orientation="vertical" aria-label="${label}" aria-controls="${id}" aria-valuemin="0" aria-valuenow="0" aria-valuemax="100" tabindex="0"></div>`;
  return `<section id="files" data-device="${escape(current)}" data-nonce="${escape(nonce)}">
  <div class="fm-shell"><div class="fm-tools">${toggle}<div id="fm-toolbar-controls">
- <label class="fm-machine">${icon('device')}<select id="file-device" aria-label="选择电脑" ${!devices.length?'disabled':''}>${options||'<option>没有可用电脑</option>'}</select></label>
+ <div class="fm-device-tools"><label class="fm-machine">${icon('device')}<select id="file-device" aria-label="选择电脑" ${!devices.length?'disabled':''}>${options||'<option>没有可用电脑</option>'}</select></label>
+ ${devices.length?desktop('fm-view-desktop'):''}</div>
  ${!devices.length?'</div></div><div class="fm-empty">'+icon('device')+'<h2>暂无可访问的电脑</h2><p>获授权的电脑会在这里出现。</p></div></div>':`
  <div class="fm-actions">${tool('previous','后退','back','disabled')}${tool('next','前进','forward','disabled')}${tool('up','上级目录','up','disabled')}</div>
  <form id="pathform"><div id="crumbs"></div><input id="path" hidden aria-label="电脑上的绝对路径" autocomplete="off" spellcheck="false">${tool('editpath','输入路径','edit')}</form>
@@ -16,7 +19,7 @@ export function fileWorkspace(devices:Data[],current:string,nonce:string){
  <div id="fm-phone-nav" aria-label="目录导航"><div id="fm-phone-nav-controls">
  ${tool('fm-phone-up','上级目录','up','disabled')}
  <button type="button" id="fm-phone-path" aria-label="切换电脑或目录" aria-haspopup="dialog" aria-controls="fm-phone-sheet">${icon('device')}<span id="fm-phone-device-label">${escape(devices.find(d=>d.id===current)?.name||'电脑')}</span><span class="fm-phone-path-divider" aria-hidden="true">/</span><span id="fm-phone-where">目录</span>${icon('forward')}</button>
- ${tool('fm-phone-places','常用位置','location','aria-haspopup="dialog" aria-controls="fm-phone-sheet"')}
+ ${desktop('fm-phone-desktop')}${tool('fm-phone-places','常用位置','location','aria-haspopup="dialog" aria-controls="fm-phone-sheet"')}
  ${tool('fm-phone-transfers','文件传输','transfer','hidden aria-haspopup="dialog" aria-controls="fm-transfer-dialog"')}
  ${tool('fm-phone-more','更多目录操作','more','aria-haspopup="dialog" aria-controls="fm-phone-sheet"')}</div></div>
  <div class="file-panes"><aside id="fm-places" class="places"><div class="fm-places-heading" id="fm-places-heading"><h2>常用位置</h2>${tool('fm-places-toggle','收起左侧位置栏','placesToggle','aria-controls="fm-places" aria-expanded="true"')}</div><div id="shortcuts"></div><h2>磁盘与目录</h2><div id="roots"></div></aside>${split('places','调整位置栏宽度','fm-places')}
@@ -26,9 +29,13 @@ export function fileWorkspace(devices:Data[],current:string,nonce:string){
  <aside id="preview"><div class="fm-preview-title"><button type="button" class="fm-tool" id="back" aria-label="返回列表" title="返回列表">${icon('close')}${icon('back')}</button><h2 id="file-pane-name">文件内容</h2>${tool('term-right','文件内容终端','terminal','hidden aria-expanded="false"')}${tool('preview-download','下载当前文件','downloads','disabled')}${tool('fm-preview-transfers','文件传输','transfer','hidden aria-haspopup="dialog" aria-controls="fm-transfer-dialog"')}${tool('preview-more','更多文件操作','more','aria-haspopup="dialog" aria-controls="fm-phone-sheet"')}</div><div id="detail"></div></aside></div></div>
  <div id="status" role="status" aria-live="polite"></div><section id="transfers" aria-live="polite"></section>
  <dialog id="file-dialog"><form method="dialog"><h2></h2><p></p><label id="dialog-name-label">名称<input id="dialog-name" autocomplete="off" maxlength="255"></label><div class="fm-dialog-actions"><button type="submit" value="cancel" formnovalidate>取消</button><button type="button" id="permanent">永久删除…</button><button id="dialog-ok" value="ok" type="submit">确定</button></div></form></dialog>
- <dialog id="fm-phone-sheet" aria-labelledby="fm-phone-sheet-title"><header><h2 id="fm-phone-sheet-title"></h2>${tool('fm-phone-sheet-close','关闭菜单','close')}</header><div id="fm-phone-sheet-body"></div></dialog>`}
+ <dialog id="fm-phone-sheet" aria-labelledby="fm-phone-sheet-title"><header><h2 id="fm-phone-sheet-title"></h2>${tool('fm-phone-sheet-close','关闭菜单','close')}</header><div id="fm-phone-sheet-body"></div></dialog>
+ <dialog id="fm-desktop" aria-labelledby="fm-desktop-title">
+  <header>${icon('viewDesktop')}<div><h2 id="fm-desktop-title">查看桌面</h2><p id="fm-desktop-device"></p></div>${tool('fm-desktop-close','关闭查看桌面','close','autofocus')}</header>
+  <div id="fm-desktop-content"></div><footer id="fm-desktop-actions" hidden></footer>
+ </dialog>`}
  </section><style>${styles}
-${remoteCss}</style>`;
+${remoteCss}${desktopCss}</style>`;
 }
 const styles=`
 #files{--f-ink:#203139;--f-note:#657780;--f-line:#dde6e6;--f-soft:#eef5f3;--f-active:#dceee9;--f-accent:#226f62;color:var(--f-ink);min-width:0;width:100%;display:flex;flex-direction:column}#files :where(h1,h2,h3,p){margin:0}#files [hidden]{display:none!important}#files button:not(:disabled),#files select{cursor:pointer}

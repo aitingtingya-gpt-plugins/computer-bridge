@@ -83,7 +83,7 @@ export class FailoverPilotHub extends DurableObject<PilotEnv>{
           return mutable<boolean|number>(async()=>typeof key==='string'?await s.delete(key):await s.delete(key),
             keys.map(k=>[k,existing?.get(k)]));
         },
-        requestAlarm:time=>mutable(async()=>{const t=await s.getAlarm();if(t===null||time<t)await s.setAlarm(time);}),
+        requestAlarm:time=>mutable(async()=>{const t=await s.getAlarm();if(t!==null&&t<=time)return false;await s.setAlarm(time);return true;}),
         list:<T>(options:ListOptions)=>{
           const {endBefore,...rest}=options;
           return s.list<T>({...rest,...(endBefore?{end:endBefore}:{})});
@@ -93,7 +93,7 @@ export class FailoverPilotHub extends DurableObject<PilotEnv>{
     };
     const makeStore=(control=false):Store=>({...store(ctx.storage,control),
       transaction:async<T>(body:(tx:KeyStore)=>Promise<T>)=>this.observe(ctx.storage.transaction(tx=>body(store(tx,control)))),
-      setAlarm:(time:number)=>ctx.storage.transaction(tx=>store(tx,control).requestAlarm!(time))
+      setAlarm:(time:number)=>ctx.storage.transaction(async tx=>{await store(tx,control).requestAlarm!(time);})
     });
     this.controlKeys=scope=>store(scope,true);
     const physicalControl=makeStore(true);
@@ -125,6 +125,32 @@ export class FailoverPilotHub extends DurableObject<PilotEnv>{
     if(business)this.journal=withAtomicBridgeJournal(storage);
     if(business)this.business=businessReplica(cow?.captureStore??this.logicalControl,{
       ...(generation?{paged:{raw:physicalControl,generation},cow:cow!}:{}),
+      space:()=>({bytes:ctx.storage.sql.databaseSize,limit:1_000_000_000,instance:ctx.id.toString(),
+        sharedInstance:env.HUB.idFromName('shared').toString()}),
+      // Control calls for this Durable Object share the same serialized lane.
+      // The original shared object must retain its source fence even between
+      // requests: a missing gate there means first installation.
+      release:async(tx,e)=>{
+        const gate=await tx.get<Gate>(gateKey);
+        if(!env.BRIDGE_NODE_ID||e.node!==env.BRIDGE_NODE_ID||gate?.sync||
+          (e.role==='frozen'?(!gate?.permanent||gate.epoch!==e.epoch):gate?.route!==undefined))
+          throw Error('unconfirmed epoch retirement');
+        if(adoptExisting&&(e.epoch!==0||e.image!==null||e.role!=='frozen'||!await tx.get(SOURCE_WRITER_FENCE_KEY)))
+          throw Error('legacy epoch lacks permanent fence');
+        return true;
+      },
+      afterRelease:async()=>{
+        if(this.gate.phase!=='frozen')return ctx.storage.deleteAll();
+        const fence=await ctx.storage.get(SOURCE_WRITER_FENCE_KEY);
+        const gate:Gate={phase:'frozen',epoch:this.gate.epoch,permanent:true,alarm:null,next:0,plan:[]};
+        // SQLite-backed objects batch consecutive writes without an intervening
+        // await. Keep both permanent fences in the same write as retirement.
+        // The old OAuth KV reader lives in its own namespace.
+        const keep:Record<string,unknown>={[gateKey]:gate};
+        if(fence)keep[SOURCE_WRITER_FENCE_KEY]=fence;
+        await Promise.all([ctx.storage.deleteAll(),ctx.storage.put(keep)]);
+        this.gate=gate;
+      },
       role:async tx=>{
         const persisted=await tx.get<Gate>(gateKey);
         if(!persisted||persisted.phase==='standby')return 'standby';
@@ -366,6 +392,10 @@ export class FailoverPilotHub extends DurableObject<PilotEnv>{
         return json({error:'original_writer_required'},409);
       try{return json(await reconcileRegistrations(this.oauthStorage,this.legacyOAuth,await request.json()));}
       catch{return json({error:'registrations_not_reconciled'},409);}
+    }
+    if(action==='business-storage-release'){
+      const body=await request.clone().json<{expected?:{epoch:number}}>().catch(()=>null);
+      if(body?.expected?.epoch!==epoch)return json({error:'wrong_epoch'},409);
     }
     if(action.startsWith('business-')){
       if(!this.business)return json({error:'business_replication_disabled'},404);

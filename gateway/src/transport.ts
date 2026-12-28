@@ -13,6 +13,7 @@ interface Pending {
   device:string;
   accepted:boolean;
   receipt_id?:string;
+  progress?:(stage:string)=>void;
   accept:()=>void;
   resolve:(value:any)=>void;
   reject:(error:Error)=>void;
@@ -120,6 +121,11 @@ export class DeviceTransport {
     if(value.type==='frame_ack') {
       this.acks.get(a.connection_id+':'+value.id+':'+value.sequence)?.resolve();return;
     }
+    if(value.type==='desktop_progress') {
+      const p=this.pending.get(value.id);
+      if(p?.socket===ws&&['switch','capture','restore','transfer'].includes(value.stage))p.progress?.(value.stage);
+      return;
+    }
     if(value.type==='request_received') {
       const p=this.pending.get(value.id);
       if(p?.socket===ws && p.receipt_id===value.request_id) {
@@ -162,7 +168,7 @@ export class DeviceTransport {
   }
   private dropFrame(key:string):void{const group=this.frames.get(key);if(group)clearTimeout(group.timer);this.frames.delete(key);}
   async rpc(device:string,method:string,params:Data,confirmed:boolean,signal:AbortSignal,receipt?:Data,
-    deadline=Date.now()+30_000,beforeSend?:()=>Promise<void>):Promise<any> {
+    deadline=Date.now()+30_000,beforeSend?:()=>Promise<void>,progress?:(stage:string)=>void):Promise<any> {
     this.active++;
     try {
     while(true) {
@@ -173,7 +179,7 @@ export class DeviceTransport {
         const remaining=Math.max(0,deadline-Date.now());
         // Poll the original execution within the caller's remaining network budget.
         const args=method==='bridge.recover'?{...params,seconds:Math.min(params.seconds || 0,Math.max(0,(remaining-100)/1000))}:params;
-        return await this.once(ws,device,method,args,confirmed,signal,deadline,receipt,beforeSend);
+        return await this.once(ws,device,method,args,confirmed,signal,deadline,receipt,beforeSend,progress);
       } catch(error) {
         if(signal.aborted || (error as Data).code!=='connection_interrupted' ||
           (!receipt && method!=='bridge.recover' && method!=='bridge.ping')) throw error;
@@ -195,10 +201,10 @@ export class DeviceTransport {
     }
   }
   private async once(ws:DeviceSocket,device:string,method:string,params:Data,confirmed:boolean,signal:AbortSignal,
-    deadline:number,receipt?:Data,beforeSend?:()=>Promise<void>):Promise<any> {
+    deadline:number,receipt?:Data,beforeSend?:()=>Promise<void>,progress?:(stage:string)=>void):Promise<any> {
     const id=opaque(),a=ws.deserializeAttachment() as Data;
     let delivery:ReturnType<typeof setTimeout>|undefined;
-    const promise=new Promise((resolve,reject)=>this.pending.set(id,{socket:ws,device,accepted:false,receipt_id:receipt?.id,
+    const promise=new Promise((resolve,reject)=>this.pending.set(id,{socket:ws,device,accepted:false,receipt_id:receipt?.id,progress,
       accept:()=>{if(delivery)clearTimeout(delivery);},resolve,reject}));
     const abort=()=>this.pending.get(id)?.reject(signal.reason);
     const timer=setTimeout(()=>this.pending.get(id)?.reject(elapsed()),Math.max(0,deadline-Date.now()));

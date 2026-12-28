@@ -152,13 +152,14 @@ export class Accounts {
     return this.checkByScope(identity,device,'chat');
   }
 
-  async checkByScope(identity: Actor, device: string, scope: DeviceScope|'any'): Promise<boolean> {
+  async checkByScope(identity: Actor, device: string, scope: DeviceScope|'any'|'remote'): Promise<boolean> {
     await this.ensure();
     return this.storage.transaction(async tx => {
       const current = await tx.get<Account>(accountKey(identity.id));
       if (!current?.enabled || current.epoch !== identity.epoch) return false;
       if (current.role === 'admin') return true;
       const scopeState=scopesOf(await tx.get<Grant>(grantKey(current.id,device)));
+      if(scope==='remote')return scopeState.filesystem||scopeState.terminal;
       return scope==='any'?Object.values(scopeState).some(Boolean):scopeState[scope];
     });
   }
@@ -176,7 +177,7 @@ export class Accounts {
 
   assertTerminalAccess(identity:Actor,device:string):Promise<void> { return this.assertAccess(identity,device,'terminal'); }
 
-  async assertAccess(identity: Actor, device: string, scope:DeviceScope|'any'='chat'): Promise<void> {
+  async assertAccess(identity: Actor, device: string, scope:DeviceScope|'any'|'remote'='chat'): Promise<void> {
     if (!await this.checkByScope(identity,device,scope)) throw failure('device_forbidden', '无权访问这台电脑');
   }
 

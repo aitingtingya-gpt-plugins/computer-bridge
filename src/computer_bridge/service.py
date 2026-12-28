@@ -16,6 +16,7 @@ from .access import Access, check_write, reclaim_grants, validate_access
 from .adapters import Registry
 from .common import Error, Json, save, uid
 from .cua import Cua
+from .desktop_view import DesktopView
 from .files import LocalFiles
 from .guidance import instructions
 from .human_files import HumanFiles
@@ -51,6 +52,7 @@ class Computer:
         self.updates = UpdateControl(self.directory)
         self.draining = False
         self.human_file_inflight = 0
+        self.desktop_view = DesktopView()
         self.operation_contexts: dict[str, Json] = {}
         self.access = Access(
             self.settings.get("access", {"full_access": True, "workspaces": [], "revision": 0})
@@ -97,6 +99,7 @@ class Computer:
             "request_protocol": 1,
             "protocol": {"min": 1, "max": 1},
             "capabilities": ["request_recovery", "module_registry", "cua_dsh_v1", "cua_access_v1", "human_terminal_v1", "transport_v2", "command_approval_v1", "tool_permissions_v1", "resumable_file_transfer_v1", "chat_auto_transfer_v1"]
+            + (["human_desktop_v1"] if platform.system() in {"Darwin", "Windows"} else [])
             + (["updates_v1"] if self.updates.supported() else []),
             "module_versions": self.modules.status(),
             "install_id": os.environ.get("COMPUTER_BRIDGE_INSTALL_ID"),
@@ -445,6 +448,7 @@ class Computer:
 
     async def close(self) -> None:
         self.tool_approvals.close()
+        await self.desktop_view.close()
         await asyncio.to_thread(self.human_files.close)
         await self.cua.close()
         await self.requests.close()

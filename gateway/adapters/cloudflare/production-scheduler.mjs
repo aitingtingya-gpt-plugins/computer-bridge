@@ -1,15 +1,17 @@
+import {cloudBackupStore} from './backup-store.mjs';
 import {canReverify,startReverification,retryDay,parkVerification} from '../../failover/published-prewarm.mjs';
 import {prewarmCapacity} from './prewarm-capacity.mjs';
 import {settlePackedPrefix} from './packed-settlement.mjs';
 import {frontHandoffGate} from './front-handoff-gate.mjs';
 import {createCloudCutover} from './cloud-cutover.mjs';
+import {preparing} from '../../failover/daily-transfer.mjs';
 import {advanceDaily,closeDailyWindow} from '../../failover/fixed-daily-sync.mjs';
 import {advancePrewarm} from '../../failover/verified-prewarm.mjs';
 import {advanceReplicaSync} from '../../failover/resumable-sync.mjs';
 import {createHash,timingSafeEqual} from 'node:crypto';
 import {DAILY_SYNC_CRON,isDailyCron} from './scheduled-entry.mjs';
 import {createCloudSyncDependencies} from './cloud-sync-deps.mjs';
-import {deniedBudget} from '../../failover/transfer-budget.mjs';
+import {deniedBudget,remainingBudget} from '../../failover/transfer-budget.mjs';
 
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const json=(data,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'no-store'}});
@@ -24,10 +26,11 @@ const proof=m=>m&&({rows:m.rows,digest:m.digest,alarm:m.alarm,verifiedAt:m.verif
 function visible(job){
   if(!job)return {status:'idle'};
   const {id,copyProtocol,status,source,generation,head,targets,createdAt,updatedAt,error,stage,kind,at,manifest,writer,offer,paused,billingDay}=job;
-  return {id,copyProtocol,status,kind,stage,source,generation,head,...(kind==='prewarm'?{...(canReverify(job)?{canReverify:true,verificationDeniedDay:retryDay(job)}:{canReverify:false}),pinId:job.pin?.id,result:job.result,expectedSource:job.expectedSource,expectedGeneration:job.expectedGeneration}:{}),createdAt,updatedAt,error,scheduledAt:at,trigger:job.trigger,lastDeclinedOffer:job.lastDeclinedOffer,candidates:job.candidates,writer,offer,paused,billingDay,manifest:proof(manifest),
-    wakeAt:job.wakeAt,previousWriters:job.previousWriters,
-    targets:targets?.map(({id,cursor,pages,rows,status,error,from,manifest,version,interrupted,verifiedAt,budget,nextRetryAt,promotion})=>
-      ({id,cursor,pages,rows,status,error,from,manifest:proof(manifest),version,interrupted,verifiedAt,budget,nextRetryAt,promotion}))};
+  return {id,copyProtocol,status,kind,stage,source,generation,head,backup:job.backup,backupRevision:job.backupRevision,...(kind==='prewarm'?{...(canReverify(job)?{canReverify:true,verificationDeniedDay:retryDay(job)}:{canReverify:false}),pinId:job.pin?.id,result:job.result,expectedSource:job.expectedSource,expectedGeneration:job.expectedGeneration}:{}),createdAt,updatedAt,error,scheduledAt:at,trigger:job.trigger,lastDeclinedOffer:job.lastDeclinedOffer,candidates:job.candidates,writer,offer,paused,billingDay,manifest:proof(manifest),
+    wakeAt:job.wakeAt,previousWriters:job.previousWriters,preflight:job.preflight,retry:job.retry,reason:job.reason,
+    pausedAt:job.pausedAt,confirmedAt:job.confirmedAt,selection:job.selection,
+    targets:targets?.map(({id,cursor,pages,rows,status,error,from,manifest,version,interrupted,verifiedAt,budget,nextRetryAt,promotion,space,stagedCursor,cleanup,sealedPlan})=>
+      ({id,cursor,pages,rows,status,error,from,manifest:proof(manifest),version,interrupted,verifiedAt,budget,nextRetryAt,promotion,space,stagedCursor,cleanup,sealedPlan}))};
 }
 
 export default {
@@ -47,7 +50,7 @@ export default {
     if(path==='/controller/front-handoff'&&['GET','POST'].includes(req.method))
       return stub(env).fetch('https://clock'+path,{method:req.method,...(req.method==='POST'?{body:await req.text()}:{})});
     if(['/controller/status','/controller/history','/controller/receipt'].includes(path)&&req.method==='GET'||path==='/controller/switch'&&req.method==='POST'||
-       path==='/controller/tick'&&req.method==='POST')
+       ['/controller/tick','/controller/adopt-backup'].includes(path)&&req.method==='POST')
       return stub(env).fetch('https://clock'+path+new URL(req.url).search,{method:req.method,...(req.method==='POST'?{body:await req.text()}:{})});
     if(path==='/prewarm/settlement'&&['GET','POST'].includes(req.method)){
       // Every legacy singleton treats /status as read-only, including POST.
@@ -91,6 +94,7 @@ export class BridgeSyncClock{
       {batch:entries=>this.reserveBatch(entries),batchResult:entries=>this.reserveBatchResult(entries),
         preview:entries=>this.reserveBatchResult(entries,{checkOnly:true})});
     this.deps=createCloudSyncDependencies(env,ledger);
+    this.deps.backups=cloudBackupStore(this.store,this.deps);
     this.deps.sourceCaptureRows=async id=>(await prewarmCapacity(this.deps.nodes.find(n=>n.id===id),this.deps,this.store)).fundedCapture?.rows??0;
     if(this.deps.controller)this.gate=frontHandoffGate({s:this.store,d:this.deps,env});
     if(this.deps.controller)this.cloud=createCloudCutover({storage:this.store,deps:this.deps});
@@ -104,7 +108,7 @@ export class BridgeSyncClock{
   }
   reserveBatchResult(entries,{checkOnly=false}={}){
     return this.store.transaction(async tx=>{
-      const balances=new Map(),operations=new Map();
+      const balances=new Map(),operations=new Map(),bases=new Map();
       for(const {scope,budget,cost,request={}} of entries){
         if(JSON.parse(scope)[0]!=='cloudflare:'+new Date().toISOString().slice(0,10))
           return {status:'window_closed',reason:'window_closed'};
@@ -112,12 +116,16 @@ export class BridgeSyncClock{
         const op=request.reservationId&&key+':'+request.reservationId+(request.transferSide?':'+request.transferSide:'');
         if(op){
           const sig=JSON.stringify([cost,request.operation,request.units,request.nodeId,request.transferSide]);
-          const prior=await tx.get(op);
+          const prior=operations.get(op)??await tx.get(op);
           if(prior!==undefined){if(prior!==sig)throw Error('changed quota reservation');continue;}
           operations.set(op,sig);
         }
         const prior=balances.get(key)??await tx.get(key);
-        const left=Object.fromEntries(Object.entries(budget).map(([k,v])=>[k,Math.min(v,prior?.[k]??v)]));
+        const basisKey='quota-basis:'+scope;
+        const basis=request.quotaBasis&&(bases.get(basisKey)??await tx.get(basisKey));
+        const left=remainingBudget({budget,request},prior,basis);
+        if(request.quotaBasis&&JSON.stringify(basis)!==JSON.stringify(request.quotaBasis.ceiling))
+          bases.set(basisKey,request.quotaBasis.ceiling);
         for(const [k,v] of Object.entries(cost)){
           if(!Number.isFinite(left[k])||!Number.isFinite(v)||v<0||left[k]<v)return deniedBudget(request,k,left[k],v);
           left[k]-=v;
@@ -125,7 +133,7 @@ export class BridgeSyncClock{
         balances.set(key,left);
       }
       if(checkOnly)return {status:'available'};
-      for(const [k,v] of [...balances,...operations])await tx.put(k,v);
+      for(const [k,v] of [...balances,...operations,...bases])await tx.put(k,v);
       return {status:'granted'};
     });
   }
@@ -140,7 +148,16 @@ export class BridgeSyncClock{
         try{await this.cloud.route();return json(await this.gate.update(action,id));}catch(e){return json({error:e.message},409);}
       }
       if(url.pathname==='/route')return json(await this.cloud.route());
-      if(url.pathname==='/controller/status')return json({...await this.cloud.status(),transferBudgetProtocol:1});
+      if(url.pathname==='/controller/status'){
+        const state=await this.cloud.status();
+        if(url.searchParams.get('inventory')==='1')state.backup=await this.deps.backups.describe({
+          id:state.route?.targetId,generation:state.route?.generation,migrating:!!state.intent||state.route?.phase!=='active'});
+        return json({...state,transferBudgetProtocol:1});
+      }
+      if(url.pathname==='/controller/adopt-backup'&&req.method==='POST'){
+        try{return json(await this.deps.backups.adopt((await req.json()).batchId));}
+        catch(e){return json({error:e.message},409);}
+      }
       if(url.pathname==='/controller/receipt'){
         const id=url.searchParams.get('migrationId');
         if(!id||id.length>128)return json({error:'migration_id_required'},400);
@@ -148,7 +165,12 @@ export class BridgeSyncClock{
         return receipt?json(receipt):json({error:'no_activation_receipt'},404);
       }
       if(url.pathname==='/controller/history'){
-        const after=url.searchParams.get('after'),prefix='controller:check:';
+        const date=url.searchParams.get('day');
+        if(date){
+          if(!/^\d{4}-\d\d-\d\d$/.test(date))return json({error:'invalid_day'},400);
+          return json({day:await this.store.get('controller:day:'+date)??null});
+        }
+        const after=url.searchParams.get('after'),prefix=url.searchParams.get('decisions')==='1'?'controller:decision:':'controller:check:';
         if(after&&!after.startsWith(prefix))return json({error:'invalid_cursor'},400);
         const rows=await this.store.list({prefix,...(after?{startAfter:after}:{}),limit:50});
         return json({checks:[...rows.values()],next:rows.size===50?[...rows.keys()].at(-1):null});
@@ -182,7 +204,7 @@ export class BridgeSyncClock{
         return {node:p.id,phase:v?.phase??null,observedEpoch:v?.epoch??null,requestedEpoch:epoch,
           ready:!!v&&v.phase===(main?'active':'standby')&&(v.epoch===epoch||!main&&v.epoch===-1)&&!v.syncPaused&&!v.freezeRequested&&(main||!v.migrationId&&!v.targetId)};
       }));
-      return json({ready:roles.every(v=>v.ready),route:r,roles});
+      return json({ready:roles[0].ready&&roles.slice(1).some(v=>v.ready),route:r,roles});
     }
     if(url.pathname==='/prewarm/budget'){
       const pools=await Promise.all(this.deps.nodes.map(n=>prewarmCapacity(n,this.deps,this.store)));
@@ -228,9 +250,10 @@ export class BridgeSyncClock{
       if(prior){value=kind==='prewarm'&&(prior.expectedSource!==expectedSource||prior.expectedGeneration!==expectedGeneration||
         prior.recovery?.previous!==recovery?.previous)?{status:'conflict',activeId:id}:prior;return;}
       if(recovery){
-        const prev=await tx.get('history:'+recovery.previous),targets=this.deps.nodes.filter(n=>n.id!==expectedSource);
+        const prev=await tx.get('history:'+recovery.previous);
+        const targets=this.deps.nodes.filter(n=>n.id!==expectedSource&&recovery.uploads?.[n.id]);
         if(kind!=='prewarm'||prev?.kind!=='prewarm'||prev.status!=='partial'||prev.source!==expectedSource||prev.generation!==expectedGeneration||
-          !targets.every(n=>{const rec=prev.result?.targets?.find(t=>t.id===n.id),u=recovery.uploads?.[n.id];return u&&rec?.state==='quota'&&
+          targets.length!==1||Object.keys(recovery.uploads).length!==1||!targets.every(n=>{const rec=prev.result?.targets?.find(t=>t.id===n.id),u=recovery.uploads?.[n.id];return u&&rec?.state==='quota'&&
             rec.retainedUpload?.id===u.id&&rec.retainedUpload.through===u.through&&u.after===rec.cursor;})){
           value={status:'conflict',activeId:'previous_result_differs'};return;
         }
@@ -263,12 +286,21 @@ export class BridgeSyncClock{
       if(job?.kind==='daily'&&active(job)&&!await this.gate.ready(this.store)){
         await this.store.setAlarm(Date.now()+this.cloud.inspectMs);return;
       }
+      // A past date with no paused source, offer or in-flight migration can
+      // finish without a new usage query. Do not strand tomorrow behind it.
+      if(job?.kind==='daily'&&active(job)&&!job.paused&&!job.offer&&!job.resumeIntent&&
+          (job.writer||!job.source||preparing(job))&&(!job.windowKey||this.deps.calendar.windowKey(Date.now())!==job.windowKey)&&
+          !await this.store.get('controller:intent')){
+        await this.advanceJob();
+        if(await this.store.getAlarm()===null)await this.store.setAlarm(Date.now()+100);
+        return;
+      }
       let verdict;
       try{verdict=await this.cloud.inspect(job);}
       catch(e){
         const old=await this.store.get('controller:last-error'),failures=(old?.failures??0)+1;
         await this.store.put('controller:last-error',{at:Date.now(),failures,error:String(e.message).slice(0,150),
-          ...(/^[a-z_]{1,60}$/.test(e.code??'')?{code:e.code}:{})});
+          ...(/^[a-z_]{1,60}$/.test(e.code??'')?{code:e.code}:{})}).catch(()=>console.warn('inspection_error',e.name));
         await this.store.setAlarm(Date.now()+Math.min(this.cloud.inspectMs,1000*2**Math.min(10,failures)));return;
       }
       if(await this.store.get('controller:last-error'))await this.store.delete('controller:last-error');
@@ -279,6 +311,20 @@ export class BridgeSyncClock{
     }
     await this.advanceJob();
     if(this.cloud&&await this.store.getAlarm()===null)await this.store.setAlarm(Date.now()+100);
+    if(!this.cloud&&!active(await this.store.get('job'))&&(await this.deps.backups.snapshot()).queue?.length){
+      let delay=60000;
+      try{
+        const owner=await this.deps.authority.read();
+        if(owner?.id&&!owner.migrating){
+          const r=await this.deps.backups.maintain(owner);
+          if(r?.pending)delay=500;
+          else if(r?.done)return;
+        }
+      }finally{
+        if((await this.deps.backups.snapshot()).queue?.length&&await this.store.getAlarm()===null)
+          await this.store.setAlarm(Date.now()+delay);
+      }
+    }
   }
 
   async advanceJob(){
@@ -297,7 +343,7 @@ export class BridgeSyncClock{
         if(job.offer||job.stage==='awaiting_service_capacity')delay=2000;
         if(job.wakeAt)delay=Math.max(1,job.wakeAt-Date.now());
       }
-      delete job.error;job.failures=0;
+      if(job.status!=='partial')delete job.error;job.failures=0;
     }catch(err){
       // Limit operator receipts to operation/status, never include source data or URL query parameters.
       job.error=String(err?.message??'sync_error').slice(0,160);
@@ -321,7 +367,7 @@ export class BridgeSyncClock{
       }
       if(active(job)){
         let wake=Date.now()+delay;
-        if(this.cloud&&job.writer){
+        if(this.cloud&&(job.writer||preparing(job))){
           const inspection=await tx.get('controller:next-inspect');
           if(inspection)wake=Math.min(wake,Math.max(Date.now()+1,inspection));
         }

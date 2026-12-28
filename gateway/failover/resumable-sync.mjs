@@ -1,3 +1,4 @@
+import {stageVersionSlice} from './version-delta.mjs';
 import {createHash} from 'node:crypto';
 import {runScheduledReplication} from './scheduled-sync.mjs';
 import {transferPagedSnapshot,pinnedSnapshotReadUnits} from './transfer-paged-snapshot.mjs';
@@ -25,9 +26,19 @@ export async function advanceReplicaSync(j,deps){
     };
     if(j.stage==='initialize'){
       const b=await bounds();j.head=b.head;j.retainedAfter=b.retainedAfter;j.targets=[];
-      for(const peer of replicas){
+      let recipients=replicas;
+      if(deps.backups){
+        const target=await deps.backups.choose(j,source,replicas,deps.reserveTransferResult);
+        if(!target)return;
+        recipients=[target];
+        const v=await source.getVersion();
+        if(v.cursor<j.head)throw Error('manual copy head changed');
+        j.head=v.cursor;j.manifest={alarm:v.alarm};
+      }
+      for(const peer of recipients){
         await requireCharge(peer,'cursor',1);j.targets.push({id:peer.id,cursor:await peer.getCursor()});
       }
+      if(j.targets.some(t=>t.cursor>j.head))throw Error('standby ahead of origin');
       if(j.targets.some(t=>t.cursor===null||t.cursor<b.retainedAfter)){
         const id='p-'+keyFor(pinLimits.lineage,source.id,j.pinWindow??j.windowKey,'current');
         await requireCharge(source,'capture_snapshot',pinLimits.maxRows,{reservationId:'cow-capture:'+id});
@@ -36,21 +47,36 @@ export async function advanceReplicaSync(j,deps){
         if(p.id!==id||!Number.isSafeInteger(p.through)||p.through<0)throw Error('invalid pinned source');
         j.pin={id,head:p.through,alarm:p.alarm,expiresAt:p.expiresAt};
         if(j.head<p.through)j.head=p.through;
+        if(deps.backups)j.manifest={alarm:p.alarm};
       }
       j.stage='copy';return;
     }
     const t=(j.pin&&j.targets.find(t=>t.cursor===null||t.cursor<j.retainedAfter&&t.cursor<j.pin.head))??j.targets.find(t=>t.cursor===null||t.cursor<j.head);
     if(!t){
-      if(j.pin){await requireCharge(source,'renew_snapshot',2);await source.snapshotPin.close(j.pin.id);delete j.pin;}
+      if(j.pin){
+        if(!j.pin.closed){
+          await requireCharge(source,'renew_snapshot',2);await source.snapshotPin.close(j.pin.id);
+          j.pin.closed=true;return;
+        }
+        if(!((await source.snapshotPin.prune(j.pin.id)).done))return;
+        delete j.pin;
+      }
+      if(deps.backups){
+        const peer=replicas.find(p=>p.id===j.targets[0].id);
+        await peer.sealAlarm({through:j.head,alarm:j.manifest.alarm});
+        await deps.backups.publish(j,peer);
+        j.targets[0].status='verified';
+      }
       j.stage='verified';j.status='complete';return;
     }
     const target=replicas.find(p=>p.id===t.id);
     if(!target)throw Error('replica not configured');
     await requireCharge(target,'cursor',1);
     t.cursor=await target.getCursor();
-    if(t.cursor!==null&&t.cursor>=j.head)return;
+    if(t.cursor!==null&&t.cursor>j.head)throw Error('manual job superseded');
+    if(t.cursor===j.head)return;
     if(!t.reserved){
-      if(!await reserveTransfer({windowKey:j.windowKey,head:j.head,from:source.id,to:target.id,sourcePool:source.pool,targetPool:target.pool,cursor:t.cursor}))
+      if(!await reserveTransfer({windowKey:j.windowKey,head:j.head,from:source.id,to:target.id,sourcePool:source.pool,targetPool:target.pool,cursor:t.cursor,reservationId:'manual-transfer:'+j.id+':'+target.id+':'+j.head}))
         throw Error('insufficient transfer quota');
       t.reserved=true;
     }
@@ -61,7 +87,11 @@ export async function advanceReplicaSync(j,deps){
         const ack=await source.snapshotPin.pin({id:p.id,through:p.head,maxRows:pinLimits.maxRows,maxBytes:pinLimits.maxBytes,expiresAt:Date.now()+pinLimits.ttlMs});
         p.expiresAt=ack.expiresAt;
       }
-      const id='r-'+keyFor(pinLimits.lineage,target.id,p.head);
+      const id='r-'+keyFor(pinLimits.lineage,target.id,p.head,j.id);
+      if(deps.backups&&!t.checkpoint){
+        const {fork}=await target.inventory();
+        if(fork&&fork.through<=j.head)await target.cancelFork(fork.id);
+      }
       const wrap=(name,op,units)=>async v=>{await requireCharge(target,op,typeof units==='function'?units(v):units);return target.pagedSnapshot[name](v);};
       const res=await transferPagedSnapshot({
         source:{readSnapshotPage:async x=>{
@@ -85,6 +115,13 @@ export async function advanceReplicaSync(j,deps){
       // A long-running initial seed may fall outside retention. Never apply a gap.
       if(j.pin){await source.snapshotPin.close(j.pin.id);delete j.pin;}
       j.stage='initialize';j.pinWindow=j.windowKey+':reset:'+b.head;return;
+    }
+    if(deps.backups){
+      const s=await stageVersionSlice(source,target,{key:keyFor(j.id,j.generation,j.head,t.id),
+        after:t.cursor,through:j.head,alarm:j.manifest.alarm});
+      t.stagedCursor=s.cursor;
+      if(s.published)t.cursor=s.cursor;
+      return;
     }
     const through=Math.min(j.head,t.cursor+8);
     const r=await runScheduledReplication({calendar:{windowKey:()=>j.windowKey},now:j.at,quota,

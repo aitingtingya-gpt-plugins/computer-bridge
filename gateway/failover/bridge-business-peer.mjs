@@ -1,3 +1,13 @@
+export function peerHttpError(response,message,code){
+  const error=Object.assign(Error(message),{status:response.status,code});
+  const wait=response.headers.get('Retry-After');
+  if(wait){
+    const ms=/^\d+$/.test(wait)?Number(wait)*1000:Date.parse(wait)-Date.now();
+    if(Number.isFinite(ms)&&ms>0)error.retryAfterMs=ms;
+  }
+  return error;
+}
+
 // Fetch-only transport; snapshots cross one page at a time.
 export function bridgeBusinessPeer({origin,token,stageToken=token,epoch,id,pool,prefix='/__bridge_failover/',fetcher=fetch,deadlineMs=10000}){
   const url=new URL(origin);
@@ -23,15 +33,14 @@ export function bridgeBusinessPeer({origin,token,stageToken=token,epoch,id,pool,
     });
     if(response.ok)return response.json();
     const payload=await response.json().catch(()=>null);
-    const error=new Error('business peer '+action+' failed: HTTP '+response.status);
-    error.status=response.status;
-    error.code=payload?.error;
-    throw error;
+    throw peerHttpError(response,'business peer '+action+' failed: HTTP '+response.status,payload?.error);
   }
 
   const send=(action,value={})=>request('business-'+action,value);
   return {
-    id,pool,
+    id,pool,epoch,
+    inventory:()=>send('storage-inventory'),pruneRetired:x=>send('storage-prune',x),releaseReplica:x=>send('storage-release',x),
+    retireParked:x=>send('retire-parked',x),forkDelta:x=>send('fork',x),cancelFork:id=>send('fork-cancel',{id}),
     syncStatus:()=>request(node?'stage-status':'status',undefined,stageToken),
     syncPause:batchId=>request(node?'stage-sync-pause':'sync-pause',{batchId},stageToken),
     syncResume:batchId=>request(node?'stage-sync-resume':'sync-resume',{batchId},stageToken),

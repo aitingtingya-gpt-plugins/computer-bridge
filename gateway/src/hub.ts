@@ -2,6 +2,7 @@ import {controlMigrationModule,migrationRequirements,type MigrationModule} from 
 import {createSourceWriterFence} from './source-writer-fence';
 import {HumanTerminals} from './human_terminals';
 import {humanFileAction} from './human_files';
+import {humanDesktop} from './human_desktop';
 import {desktopAccess,desktopHelp,managementRequest,requireDesktopEnabled} from './cua';
 import {CommandApprovals,type ApprovalOrigin} from './approvals';
 import {ServerModules} from "./modules";
@@ -15,7 +16,7 @@ import {Guidance} from './guidance';
 import {definitionList} from './definitions';
 import {DeviceTransport,MAX_DEVICE_WIRE_BYTES} from './transport';
 import {ConnectionLatency} from './latency';
-import {RequestRecords} from './requests';
+import {RequestRecords,canonical} from './requests';
 import type {DeviceSocket, HubContext, KeyStore, ServiceEnv} from "./runtime";
 import {ChatService} from './chat';
 import {authorizeIdentity,principalScope,type ChatIdentity} from './chat_identity';
@@ -301,7 +302,11 @@ export class ComputerHubCore {
   private refreshWorkbenchUnread(account?:string):void {
     for(const socket of this.ctx.getWebSockets('chat-list-live')){
       const state=socket.deserializeAttachment() as Data;
-      if(state.workbench&&(!account||state.account===account))socket.close(4001,'Chat device access changed');
+      if(state.workbench&&(!account||state.account===account)){
+        // Close handshakes can be delayed. Notify the active view immediately.
+        try{socket.send(JSON.stringify({type:'workbench.access.changed'}));}catch{/* already disconnected */}
+        socket.close(4001,'Chat device access changed');
+      }
     }
   }
 
@@ -344,7 +349,7 @@ export class ComputerHubCore {
   async fetch(request: Request): Promise<Response> {
     const url=new URL(request.url);
     // Only finite file responses hold the source; MCP SSE and live sockets reconnect.
-    const fileOutput=url.pathname.startsWith('/download/')||
+    const fileOutput=url.pathname.startsWith('/download/')||url.pathname==='/internal/human-desktop'||
       /^\/internal\/chat-(?:native-|credential-)?download$/.test(url.pathname)||
       /^\/device\/(?:update|bootstrap)-asset\//.test(url.pathname);
     const serve=()=>fileOutput?this.trackFileResponse(()=>this.fetchBusiness(request,url)):this.fetchBusiness(request,url);
@@ -656,6 +661,20 @@ export class ComputerHubCore {
           revision:await this.ctx.storage.get<number>('fs-epoch:'+actor.id+':'+d.id)??0})));
       return json({computers});
     }
+    if(action==='human-desktop'){
+      const device=await this.refs.raw(value.device);
+      const authorize=async()=>{
+        if(this.draining||this.migrationClosing||await this.migrationSourceUnavailable())
+          throw Object.assign(new Error('服务器正在切换，请稍后重新查看'),{code:'migration_pending'});
+        await this.requireMigrationModule('remote');
+        if(!(value.session_expires>Date.now()))
+          throw Object.assign(new Error('登录已过期，请重新登录'),{code:'account_unavailable'});
+        await this.accounts.assertAccess(actor,device,'remote');
+      };
+      await authorize();
+      const info=await this.ctx.storage.get<Data>('device:'+device);
+      return humanDesktop(this.transport,device,info,value,authorize);
+    }
     if(action==='human-files'){
       if(this.draining)return json({error:'服务正在切换，请稍后继续操作'},503);
       const device=await this.refs.raw(value.device);
@@ -876,6 +895,8 @@ export class ComputerHubCore {
     return {computers:await Promise.all([...records.keys()].map(key=>key.slice(7)).filter(id=>!allowed || allowed.has(id)).map(id=>this.connectionStatus(id)))};
   }
 
+  // Freshness belongs to the live connection. Persist only meaningful state transitions.
+  private powerChecks=new Map<string,string>();
   private powerView(record:Data):Data {
     const setting=record.lock_mode || {enabled:true,revision:0};
     const status=record.lock_mode_status;
@@ -885,7 +906,7 @@ export class ComputerHubCore {
     return {enabled:setting.enabled,state,applied:state==='applied',
       request_state:status?.request_state || 'unknown',interrupted:status?.interrupted || false,
       last_sleep_at:status?.last_sleep_at || null,last_resume_at:status?.last_resume_at || null,
-      checked_at:status?.checked_at || null,
+      checked_at:(online&&this.powerChecks.get(record.id))||status?.checked_at||null,
       ...(matches && status.error?{error:status.error}:{}),
       ...(status?.limitation?{limitation:status.limitation}:{})};
   }
@@ -913,14 +934,20 @@ export class ComputerHubCore {
   }
 
   private async powerStatus(raw:string,status:Data):Promise<void> {
-    await this.ctx.storage.transaction(async tx=>{
+    const accepted=await this.ctx.storage.transaction(async tx=>{
       const current=await tx.get<Data>('device:'+raw);
       const previous=current?.lock_mode_status;
-      if(current && (previous?.revision ?? -1)<=status.revision &&
-        (!previous || Object.keys(previous).length!==Object.keys(status).length ||
-          Object.keys(status).some(key=>previous[key]!==status[key])))
+      if(!current||!Number.isSafeInteger(status.revision)||status.revision<(previous?.revision??-1))return false;
+      const keys=new Set([...Object.keys(previous??{}),...Object.keys(status)]);
+      keys.delete('checked_at');
+      if(!previous||[...keys].some(k=>previous[k]!==status[k]))
         await tx.put('device:'+raw,{...current,lock_mode_status:status});
+      return true;
     });
+    if(accepted){
+      if(status.checked_at)this.powerChecks.set(raw,status.checked_at);
+      else this.powerChecks.delete(raw);
+    }
   }
 
   private async syncPower(raw:string,signal:AbortSignal):Promise<void> {
@@ -1764,10 +1791,16 @@ export class ComputerHubCore {
       const {lock_mode:status,...info}=value.info;
       const record=await this.ctx.storage.transaction(async tx=>{
         const current=await tx.get<Data>('device:'+device);
-        if(current) await tx.put('device:'+device,{...current,...info,id:device,key_hash:current.key_hash,
-          cua_enabled:info.cua_enabled??null,access:current.access,access_applied:info.access_revision,last_seen:Date.now(),lock_mode_status:status});
+        if(!current)return;
+        const next={...current,...info,id:device,key_hash:current.key_hash,cua_enabled:info.cua_enabled??null,
+          access:current.access,access_applied:info.access_revision,lock_mode_status:status};
+        const comparable=(row:Data)=>JSON.stringify(canonical({...row,last_seen:undefined,
+          lock_mode_status:row.lock_mode_status&&{...row.lock_mode_status,checked_at:undefined}}));
+        if(comparable(current)!==comparable(next))await tx.put('device:'+device,{...next,last_seen:Date.now()});
         return current;
       });
+      if(status?.checked_at)this.powerChecks.set(device,status.checked_at);
+      else this.powerChecks.delete(device);
       this.transport.ready(ws,info);
       if(!remote){const state=ws.deserializeAttachment() as Data;ws.serializeAttachment({...state,deferredHello:true});return;}
       await this.finishDeviceHello(ws,info,status,record);
@@ -1803,12 +1836,19 @@ export class ComputerHubCore {
       if(record?.access && (record.access.revision!==info.access_revision ||
         record.access.workspaces?.length || record.access_error)) {
         void this.trackMigrationBusiness(this.rpc(device,'computer.configure',{access:record.access},false,new AbortController().signal)
-          .then(async reply=>{const latest=await this.ctx.storage.get<Data>('device:'+device);
-            if(latest && latest.access.revision===reply.revision) await this.ctx.storage.put('device:'+device,{...latest,
-              access:{...reply.access,...(latest.access.tool_permissions?{tool_permissions:latest.access.tool_permissions}:{})},
-              access_applied:reply.revision,access_error:''});})
-          .catch(async error=>{const latest=await this.ctx.storage.get<Data>('device:'+device);
-            if(latest) await this.ctx.storage.put('device:'+device,{...latest,access_error:error.message});}));
+          .then(reply=>this.ctx.storage.transaction(async tx=>{
+            const latest=await tx.get<Data>('device:'+device);
+            if(!latest||latest.access.revision!==reply.revision)return;
+            const access={...reply.access,...(latest.access.tool_permissions?{tool_permissions:latest.access.tool_permissions}:{})};
+            if(latest.access_applied===reply.revision&&!latest.access_error&&
+              JSON.stringify(canonical(latest.access))===JSON.stringify(canonical(access)))return;
+            await tx.put('device:'+device,{...latest,access,access_applied:reply.revision,access_error:''});
+          }))
+          .catch(error=>this.ctx.storage.transaction(async tx=>{
+            const latest=await tx.get<Data>('device:'+device);
+            if(latest?.access?.revision===record.access.revision&&latest?.access_error!==error.message)
+              await tx.put('device:'+device,{...latest,access_error:error.message});
+          })));
       }
   }
 
@@ -1817,7 +1857,10 @@ export class ComputerHubCore {
     const state=ws.deserializeAttachment() as Data;
     if(state?.kind==='terminal'){if(permitBusiness)this.terminals.detached(ws);return;}
     if(state?.kind==='chat')return;
-    if(permitBusiness&&state?.device_id&&!this.transport.socket(state.device_id))this.terminals.disconnected(state.device_id);
+    if(state?.device_id&&!this.transport.socket(state.device_id)){
+      this.powerChecks.delete(state.device_id);
+      if(permitBusiness)this.terminals.disconnected(state.device_id);
+    }
     this.latency.clear(ws);
     this.transport.close(ws);
   }

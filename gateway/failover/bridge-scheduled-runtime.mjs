@@ -1,3 +1,4 @@
+import {advanceReplicaSync} from './resumable-sync.mjs';
 import {runRelayedScheduledReplication} from './relayed-scheduled-sync.mjs';
 
 const methods=['getBounds','getCursor','readSnapshot','readDelta','replaceSnapshot','applyDelta'];
@@ -6,7 +7,7 @@ const methods=['getBounds','getCursor','readSnapshot','readDelta','replaceSnapsh
  * may hold immutable account credentials in closures; the core never sees them.
  * Optional progress is durable across instances and uses the same lease. */
 export function createBridgeScheduledRuntime({calendar,trigger,authority,withReplicationLease,peers,quota,reserveTransfer,
-  publish=()=>{},clock=Date.now,batchSize=128,pagedSnapshot,progress}){
+  publish=()=>{},clock=Date.now,batchSize=128,pagedSnapshot,progress,backups,reserveTransferResult,pinLimits}){
   if(typeof calendar?.windowKey!=='function'||typeof trigger?.permits!=='function'||
      typeof authority?.read!=='function'||typeof withReplicationLease!=='function'||
      typeof peers!=='function'||typeof quota?.reserve!=='function'||typeof reserveTransfer!=='function'||
@@ -43,6 +44,21 @@ export function createBridgeScheduledRuntime({calendar,trigger,authority,withRep
          prior.generation===current.generation&&prior.topology===topology){
         await check();
         return prior.result;
+      }
+      if(backups){
+        const inherited=prior?.generation===current.generation&&prior.source===current.id&&prior.topology===topology;
+        const job=inherited&&prior.job||{id:windowKey,windowKey:quotaWindowKey,at:now,kind:manual?'manual':'scheduled',stage:'initialize',status:'syncing'};
+        const base={windowKey,generation:current.generation,source:current.id,topology};
+        const limits=pinLimits??{lineage:topology,maxRows:4096,maxBytes:67108864,ttlMs:120000};
+        do{
+          await check();
+          if(job.wakeAt>clock())break;
+          await advanceReplicaSync(job,{authority,peers:()=>present,quota,reserveTransfer,reserveTransferResult,backups,pinLimits:limits});
+          await progress.write({...base,job});
+        }while(job.status==='syncing'&&!job.wakeAt);
+        const result={windowKey,status:job.wakeAt?'retrying':job.status,head:job.head,replicas:job.targets??[],backup:job.backup,wakeAt:job.wakeAt};
+        const receipt={...base,result,...(job.wakeAt?{job}:{})};
+        await progress.write(receipt);await publish(receipt);return result;
       }
       const guarded=async (fn,self,params)=>{await check();return fn.apply(self,params);};
       const guardOps=container=>Object.freeze(Object.fromEntries(Object.entries(container??{}).filter(

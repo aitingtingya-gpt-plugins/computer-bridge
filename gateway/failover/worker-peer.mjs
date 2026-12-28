@@ -98,7 +98,10 @@ export function workerPeer({origin,token,originToken,epoch,fetcher=fetch,deadlin
     status:()=>request('status',{method:'GET'}),
     businessReplica(id,pool){
       const send=(action,value={})=>request('business-'+action,{body:JSON.stringify(value)});
-      return {id,pool,syncStatus:()=>request('status',{method:'GET'}),syncPause:batchId=>request('sync-pause',{body:JSON.stringify({batchId})}),
+      return {id,pool,epoch,
+        inventory:()=>send('storage-inventory'),pruneRetired:x=>send('storage-prune',x),releaseReplica:x=>send('storage-release',x),
+        retireParked:x=>send('retire-parked',x),forkDelta:x=>send('fork',x),cancelFork:id=>send('fork-cancel',{id}),
+        syncStatus:()=>request('status',{method:'GET'}),syncPause:batchId=>request('sync-pause',{body:JSON.stringify({batchId})}),
         syncResume:batchId=>request('sync-resume',{body:JSON.stringify({batchId})}),getVersion:()=>send('version'),sealAlarm:x=>send('seal-alarm',x),getBounds:()=>send('bounds'),getCursor:()=>send('cursor').then(x=>x.cursor),
         readSnapshot:x=>send('snapshot',x),readDelta:x=>send('delta',x),
         readSnapshotPage:x=>send('snapshot-page',x),readManifestSlice:x=>send('manifest-slice',x),

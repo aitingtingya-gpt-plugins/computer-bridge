@@ -1,4 +1,4 @@
-# DeepSeek Harness in Computer Bridge 0.2.8-beta
+# DeepSeek Harness in Computer Bridge 0.2.8
 
 The Bridge client uses selected files from DeepSeek Harness `0.3.0-rc.2`.
 The four manifests in `src/computer_bridge/native/` pin the same upstream

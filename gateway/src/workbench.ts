@@ -62,7 +62,7 @@ window.bridgeWorkbenchActive=!embedded||!window.frameElement?.hidden;
 const section=p=>({'/manage':'devices','/chat':'chat','/manage/files':'files','/manage/profile':'settings','/manage/accounts':'settings','/manage/settings':'settings'})[p];
 const own=section(location.pathname);
 const address=()=>location.pathname+location.search+location.hash;
-function unreadFeed(nav,connection){
+function unreadFeed(nav,connection,accessChanged){
  const link=nav.querySelector('[data-area=chat]'),badge=link.querySelector('.wb-chat-unread'),listeners=new Set();
  let socket=null,timer=null,backoff=0,closed=false,rows=new Map(),ready=false,pending=null;
  let revision=0;
@@ -106,6 +106,7 @@ function unreadFeed(nav,connection){
   active.onmessage=event=>{
    if(socket!==active)return;
    const value=JSON.parse(event.data);
+   if(value.type==='workbench.access.changed'){accessChanged();return;}
    if(value.type==='bridge.failover.progress'&&value.progress?.stage){
     if(value.progress.stage==='sync'){
       connection('sync');
@@ -133,8 +134,8 @@ function unreadFeed(nav,connection){
   };
   active.onclose=event=>{
    if(socket!==active)return;socket=null;pending=null;
-   if(event.code===1008){stop();return;}
-   if(event.code===4001){revision++;ready=false;rows=new Map([...rows.keys()].map(chat_id=>[chat_id,{chat_id,removed:true}]));render();for(const fn of listeners)fn(null,[],true);}
+   if(event.code===1008){accessChanged();stop();return;}
+   if(event.code===4001){accessChanged();revision++;ready=false;rows=new Map([...rows.keys()].map(chat_id=>[chat_id,{chat_id,removed:true}]));render();for(const fn of listeners)fn(null,[],true);}
    else connection(event.code===1012?'switching':'retry');
    if(!closed&&!document.hidden)timer=setTimeout(connect,event.code===4001?0:Math.min(1000*2**backoff++,15000));
   };
@@ -181,7 +182,9 @@ function start(){
  }
  try{if(localStorage.getItem(switchKey))connection('switching');}catch{}
  navigator.serviceWorker?.register('/workbench-reconnect.js').catch(()=>{});
- const unread=unreadFeed(nav,connection);
+ const unread=unreadFeed(nav,connection,()=>{
+  for(const v of views.values())if(v.win)v.win.dispatchEvent(new v.win.Event('workbench:access-changed'));
+ });
  function inform(v,active){if(!v?.win||v.win.bridgeWorkbenchActive===active)return;v.win.bridgeWorkbenchActive=active;v.win.dispatchEvent(new v.win.Event(active?'workbench:activate':'workbench:deactivate'));}
  function updateNav(){for(const a of nav.querySelectorAll('a')){if(a.dataset.area===current.key)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');}document.title=nav.querySelector('[aria-current]')?.dataset.pageTitle+' · Computer Bridge';}
  function clear(){unread.stop();for(const v of views.values())v.win?.dispatchEvent(new v.win.Event('workbench:clear'));try{localStorage.setItem('bridge:logout',scope+':'+Date.now());}catch{}}

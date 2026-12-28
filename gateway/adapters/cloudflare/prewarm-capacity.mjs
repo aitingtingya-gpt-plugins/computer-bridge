@@ -1,3 +1,4 @@
+import {remainingBudget} from '../../failover/transfer-budget.mjs';
 // Select an actual COW journal cap (first-write before-images), not a smaller
 // reservation for an unchanged pin. Always leave room for opening, reading a
 // page, renewing, closing and pruning one bounded page at the quoted rates.
@@ -5,8 +6,8 @@ export async function prewarmCapacity(node,d,s){
  const quote=(operation,units)=>d.policy.quote({pool:node.accountId,nodeId:node.id,operation,units});
  const full=await quote('capture_snapshot',d.pinLimits.maxRows);
  if(!full)return {node:node.id,available:false};
- const balance=await s.get('quota:'+full.scope)??full.budget;
- const headroom=Object.fromEntries(Object.entries(full.budget).map(([k,v])=>[k,Math.min(v,balance[k]??v)]));
+ const [balance,basis]=await Promise.all([s.get('quota:'+full.scope),s.get('quota-basis:'+full.scope)]);
+ const headroom=remainingBudget(full,balance,basis);
  const ops=await Promise.all([quote('pin_snapshot',2),quote('renew_snapshot',2),quote('read_snapshot_page',d.pinLimits.readUnits),quote('write_snapshot_page',66)]);
  const out={node:node.id,available:true,headroom,captureCost:full.cost,fundedCapture:null};
  if(ops.some(q=>q?.scope!==full.scope))return out;

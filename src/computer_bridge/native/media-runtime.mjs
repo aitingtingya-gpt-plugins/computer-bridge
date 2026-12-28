@@ -6702,7 +6702,7 @@ async function execute(request) {
       maxBodyChars: 1e5,
       timeoutMs: 3e4,
       maxRedirects: 5,
-      userAgent: "computer-bridge/0.2.8-beta"
+      userAgent: "computer-bridge/0.2.8"
     });
     let media = "text/plain", rawComplete = false;
     const originalRead = Reflect.get(provider, "readCapped").bind(provider);

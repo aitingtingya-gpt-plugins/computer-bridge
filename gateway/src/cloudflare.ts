@@ -9,7 +9,8 @@ function keyStore(storage:DurableObjectStorage|DurableObjectTransaction):KeyStor
   return {get:storage.get.bind(storage),put:storage.put.bind(storage),delete:storage.delete.bind(storage),
     requestAlarm:async time=>{
       const current=await storage.getAlarm();
-      if(current===null||time<current)await storage.setAlarm(time);
+      if(current!==null&&current<=time)return false;
+      await storage.setAlarm(time);return true;
     },
     list:<T>(options:ListOptions)=>{
       const {endBefore,...rest}=options;
@@ -23,7 +24,7 @@ function durableStore(storage:DurableObjectStorage){
     native.set(keys,s);
     return keys;
   };
-  const store:Store={...wrap(storage),setAlarm:time=>storage.transaction(tx=>wrap(tx).requestAlarm!(time)),
+  const store:Store={...wrap(storage),setAlarm:time=>storage.transaction(async tx=>{await wrap(tx).requestAlarm!(time);}),
     transaction:body=>storage.transaction(tx=>body(wrap(tx)))};
   return {store,readNativeAlarm:(tx:KeyStore)=>native.get(tx)!.getAlarm()};
 }

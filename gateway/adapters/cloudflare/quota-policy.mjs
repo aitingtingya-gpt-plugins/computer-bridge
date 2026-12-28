@@ -1,4 +1,4 @@
-import {cloudflareUsage} from './analytics.mjs';
+import {cloudflareUsage,cloudflareStorage} from './analytics.mjs';
 import {cloudflareSyncPolicy, cloudflareDailyEvent, cloudflareQuotaVerdict} from './billing-window.mjs';
 import {configNodes, quotaStatus} from '../../failover/rotation.mjs';
 import {budgetedPagedSnapshot,pinnedSnapshotReadUnits} from '../../failover/transfer-paged-snapshot.mjs';
@@ -10,6 +10,15 @@ export const replicationOperations = Object.freeze(['bounds', 'cursor', 'read_de
 const day = at => new Date(at).toISOString().slice(0, 10);
 const positive = n => Number.isFinite(n) && n > 0;
 const nonnegative = n => Number.isFinite(n) && n >= 0;
+
+/** Compute each spending cap independently of the actual cutover test. */
+export function replicationAllowance(dimension,used,lag){
+  const {limit,threshold=.9,migrateIn,migrateOut}=dimension;
+  const reserve=Math.max(migrateIn,migrateOut),line=threshold*limit;
+  const ceiling=Math.max(0,Math.min(line,limit-reserve));
+  return {reserve,line,ceiling,legacy:Math.max(0,line-reserve),
+    available:Math.max(0,Math.floor(ceiling-used-lag))};
+}
 
 /** Account-wide measured usage plus an explicit deployment cost model. Limits,
  * burn allowances and per-operation costs are deployment facts, never inferred
@@ -49,6 +58,7 @@ export function createCloudflareQuotaPolicy(settings, {usageTokenFor, ledger, fe
     if (n.dimensions.some(d => d.key === 'do_writes') && !positive(q.operationCosts.apply_delta.perUnit?.do_writes))
       throw Error('apply_delta must price each mutation in do_writes');
     for (const side of ['source', 'target']) vector(q.transferCosts?.[side], n.dimensions, 'transfer.' + side);
+    if(q.transferCosts.delta)for(const side of ['source','target'])vector(q.transferCosts.delta[side],n.dimensions,'delta.'+side);
     // Sharing an account also means sharing its cost/usage model and ledger.
     const signature = JSON.stringify(q);
     if (pools.has(n.pool) && pools.get(n.pool).signature !== signature) throw Error('shared account quota models differ');
@@ -88,21 +98,34 @@ export function createCloudflareQuotaPolicy(settings, {usageTokenFor, ledger, fe
     const budget = {},lag={};
     for (const d of entry.dimensions) {
       if (!nonnegative(sample.used[d.key])) return {status:'unknown',reason:'invalid_usage',dimension:d.key};
-      // Keep sync inside the configured account threshold, including analytics
-      // lag and the larger of inbound/outbound migration reserve.
+      // Both limits apply to total spend. The portion above the switch
+      // threshold already covers part (or all) of the migration reserve.
       lag[d.key]=d.burnPerMs*(at-sample.at+reserveWindowMs);
-      budget[d.key] = Math.max(0, Math.floor(details.threshold[d.key] - sample.used[d.key] -
-        details.reserved[d.key] - lag[d.key]));
+      budget[d.key]=replicationAllowance(d,sample.used[d.key],lag[d.key]).available;
     }
     details.lag=lag;
     return {budget};
   };
-  const getCost = ({pool, operation, units, transferSide}) => {
+  const getCost = ({pool, operation, units, transferSide, transferKind, purpose}) => {
     const q = pools.get(pool)?.node.quota; if (!q) return null;
-    if (operation === 'transfer') return q.transferCosts[transferSide] ?? null;
-    if (!Number.isSafeInteger(units) || units < 1 || !replicationOperations.includes(operation)) return null;
-    const model = q.operationCosts[operation], keys = new Set([...Object.keys(model.base ?? {}), ...Object.keys(model.perUnit ?? {})]);
+    if (operation === 'transfer') {
+      if(transferKind==='verify'){
+        // No pages, no local fork. Price status/version reads and sealing the alarm.
+        const operation=transferSide==='source'?'bounds':'cursor';
+        const cost=getCost({pool,operation,units:1});
+        return Object.fromEntries(Object.entries(cost).map(([k,v])=>[k,4*v]));
+      }
+      // Delta and full are complete transfer envelopes, not per-mutation
+      // tariffs. Delta includes the destination's local copy of the base.
+      return (transferKind==='delta'?q.transferCosts.delta?.[transferSide]:null)??q.transferCosts[transferSide]??null;
+    }
+    const reclaim=operation==='reclaim_replica'||purpose==='reclaim_replica';
+    if (!Number.isSafeInteger(units) || units < 1 || !(reclaim?units<=64:replicationOperations.includes(operation))) return null;
+    const model = q.operationCosts[reclaim?'write_snapshot_page':operation], keys = new Set([...Object.keys(model.base ?? {}), ...Object.keys(model.perUnit ?? {})]);
     const cost=Object.fromEntries([...keys].map(k=>[k,(model.base?.[k]??0)+units*(model.perUnit?.[k]??0)]));
+    // A sweep deletes at most 'units' physical rows and updates a cursor.
+    // Do not charge the cost of encoding and inserting a replacement page.
+    if(reclaim&&pools.get(pool).dimensions.some(d=>d.key==='do_writes'))cost.do_writes=units+2;
     // A new COW before-image and pin counters can both write per unique key.
     if(operation==='capture_snapshot'&&pools.get(pool).dimensions.some(d=>d.key==='do_writes'))
       cost.do_writes=Math.max(cost.do_writes??0,2*units+1);
@@ -113,11 +136,16 @@ export function createCloudflareQuotaPolicy(settings, {usageTokenFor, ledger, fe
   const quoteResult = async request => {
     const cycle = day(clock()), cost = getCost(request);
     if(!cost)return {status:'error',reason:'configuration'};
-    const pool=pools.get(request.pool),details={required:cost,reserved:{},threshold:{}};
+    const pool=pools.get(request.pool),details={required:cost,reserved:{},threshold:{},ceiling:{}},legacy={};
     for(const d of pool.dimensions){
-      details.reserved[d.key]=Math.max(d.migrateOut,d.migrateIn);
-      details.threshold[d.key]=(d.threshold??.9)*d.limit;
+      const cap=replicationAllowance(d,0,0);
+      details.reserved[d.key]=cap.reserve;
+      details.threshold[d.key]=cap.line;
+      details.ceiling[d.key]=cap.ceiling;
+      legacy[d.key]=cap.legacy;
     }
+    request={...request,quotaBasis:{ceiling:details.ceiling,legacy}};
+    if(request.transferKind)details.transferKind=request.transferKind;
     const result=await getBudget(request.pool,pool,details).catch(quoteFailure);
     if(cycle!==day(clock()))return {status:'window_closed',reason:'window_closed',details};
     if(!result.budget)return {...result,details};
@@ -137,6 +165,13 @@ export function createCloudflareQuotaPolicy(settings, {usageTokenFor, ledger, fe
   };
   return {
     quote,quoteResult,reserveTransferResult,
+    storage:async id=>{
+      const node=originals.get(id);
+      if(!node.quota.dimensions.some(d=>d.key==='do_writes')&&!cfg.storage)return {};
+      try{return await cloudflareStorage({account:node.accountId,token:await usageTokenFor(id)},
+        {...cfg.storage,fetcher,at:clock()});}
+      catch(e){return {reason:['credentials','configuration'].includes(e.quotaReason)?e.quotaReason:'storage_unknown',retryAfterMs:e.retryAfterMs};}
+    },
     calendar, dailyEvent: now => cloudflareDailyEvent(now, cfg.calendar),
     quotaVerdict: (node, sample) => cloudflareQuotaVerdict(node, sample,
       quotaStatus(node.dimensions, sample, clock(), {maxAgeMs: 60000, reserveWindowMs})),

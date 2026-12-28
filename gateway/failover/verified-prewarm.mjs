@@ -1,5 +1,4 @@
-// Manual baseline: pin the serving image once, fan each page out to standby
-// generations, then read each published image back through its own COW reader.
+// A pinned manual baseline is published to one independently verified standby.
 // This job never pauses, promotes, or writes to the serving business namespace.
 import {createHash} from 'node:crypto';
 import {bridgeRecordOwner} from './bridge-snapshot-partition.mjs';
@@ -50,7 +49,19 @@ export async function advancePrewarm(j,d){
  const day=()=>new Date(now()).toISOString().slice(0,10);
  const billing=()=>{if(day()!==j.billingDay)throw fault('billing_window_ended');};
  billing();
- const {source,replicas}=await d.peers({id:j.expectedSource,generation:j.expectedGeneration});
+ const {source,replicas:available}=await d.peers({id:j.expectedSource,generation:j.expectedGeneration});
+ let replicas=available;
+ if(d.backups){
+   if(!j.source){
+     const writer=await source.syncStatus();
+     if(writer.phase!=='active'||writer.epoch!==j.expectedGeneration||writer.syncPaused||writer.freezeRequested)
+       throw fault('peer_role_does_not_match');
+     j.generation=j.expectedGeneration;
+     const selected=await d.backups.choose(j,source,available.filter(p=>!j.recovery||j.recovery.uploads?.[p.id]),d.reserveTransferResult);
+     if(!selected)return;
+     replicas=[selected];
+   }else replicas=available.filter(p=>j.targets.some(t=>t.id===p.id));
+ }
  const peer=id=>replicas.find(x=>x.id===id);
  const io=async(p,op,units,fn)=>{
    billing();if(version)return fn();
@@ -263,6 +274,10 @@ export async function advancePrewarm(j,d){
    }
    // A rejected copy has no authority to grant. Recording partial failure must
    // not require another paid probe against the very pool that rejected it.
+   if(d.backups&&j.targets.length===1&&j.targets[0].status===(version?'published':'verified')){
+     await authority();
+     await d.backups.publish(j,peer(j.targets[0].id));
+   }
    if(version){
      j.stage='finished';j.status=j.targets.length&&j.targets.every(t=>t.status==='published')?'complete':'partial';
      j.result={protocol:'version-1',source:j.source,generation:j.generation,pin:j.pin.id,through:j.head,alarm:j.pin.alarm,

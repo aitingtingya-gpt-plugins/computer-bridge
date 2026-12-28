@@ -51,7 +51,10 @@ export function withAtomicBridgeJournal(storage:Store):{store:Store;bounds:()=>P
       },
       ...(tx.requestAlarm?{requestAlarm:async (at:number)=>{
         if(!Number.isSafeInteger(at)||at<0)throw Error('invalid alarm timestamp');
-        await tx.requestAlarm!(at);mutations.push({op:'wake',at});
+        // Only the underlying store knows whether an identical alarm was already consumed.
+        const changed=await tx.requestAlarm!(at);
+        if(changed!==false)mutations.push({op:'wake',at});
+        return changed;
       }}:{})
     };
   }

@@ -128,6 +128,7 @@ class UpdateControl:
                         + computer.terminals.busy()
                         + computer.human_files.jobs.busy()
                         + computer.human_file_inflight
+                        + computer.desktop_view.busy
                     )
                     if (not busy and not computer.access_lock.locked()
                             and not computer.transfers.pending() and not computer.human_files.transfers.pending()):

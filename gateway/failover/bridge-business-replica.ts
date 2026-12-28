@@ -14,6 +14,9 @@ type Options={
   role:(tx:KeyStore)=>ReplicaRole|Promise<ReplicaRole>;
   readNativeAlarm?:(tx:KeyStore)=>number|null|Promise<number|null>;
   isControlKey?:(key:string)=>boolean;
+  space?:()=>{bytes:number;free?:number;limit?:number;instance?:string};
+  release?:(tx:KeyStore,expected:{role:string;epoch:number;image:string|null;cursor:number;node:string})=>Promise<boolean>;
+  afterRelease?:()=>Promise<void>;
   paged?:{raw:Store;generation:ReturnType<typeof generationStore>};
   cow?:ReturnType<typeof cowReplicaSnapshot>;
 };
@@ -143,6 +146,10 @@ export function businessReplica(storage:Store, options:Options){
   const receiver=options.paged?pagedSnapshotReceiver(options.paged.raw,options.paged.generation,{
     standby:async tx=>await options.role(tx)==='standby'&&
       !(await options.cow?.active(options.paged!.generation.at(tx,await options.paged!.generation.read(tx)))),
+    canSweep:async tx=>{
+      if(await options.role(tx)==='blocked')return false;
+      return !await options.cow?.active(options.paged!.generation.at(tx,await options.paged!.generation.read(tx)));
+    },
     cursor:async tx=>await tx.get<number>(JOURNAL_HEAD)??null,
     allowKey:business,purgeLegacyKey:key=>key.startsWith(JOURNAL_ROOT)||business(key),
     seed:async(tx,through,alarm)=>{
@@ -180,9 +187,7 @@ export function businessReplica(storage:Store, options:Options){
     if(!business(m.key)||m.op==='put'&&m.value===undefined||!(m.op==='put'||m.op==='delete'))
       throw Error('invalid business record mutation');
   };
-  const applyDelta=({after,batch}:{after:number;batch:Batch})=>storage.transaction(async tx=>{
-    const current=await read(tx);
-    if(current.role!=='standby'||current.cursor===null||after!==current.cursor)return false;
+  const applyBatch=async(tx:KeyStore,after:number,batch:Batch)=>{
     if(!isCursor(batch?.through)||batch.through<=after||!Array.isArray(batch.changes)||
       batch.changes.length!==batch.through-after||batch.changes.length>1000)
       throw Error('invalid batch sequence');
@@ -197,7 +202,48 @@ export function businessReplica(storage:Store, options:Options){
       }
       await tx.put(journalCommitKey(item.cursor),item);
     }
-    await trim(tx,batch.through);await tx.put(JOURNAL_HEAD,batch.through);return true;
+    await trim(tx,batch.through);await tx.put(JOURNAL_HEAD,batch.through);
+  };
+  const applyDelta=({after,batch}:{after:number;batch:Batch})=>storage.transaction(async tx=>{
+    const current=await read(tx);
+    if(current.role!=='standby'||current.cursor===null||after!==current.cursor)return false;
+    await applyBatch(tx,after,batch);return true;
+  });
+  const inventory=async(tx:KeyStore)=>{
+    const images=await receiver!.inventory(tx);
+    const current=options.paged!.generation.at(tx,images.image);
+    const role=await options.role(current);
+    const cursor=await current.get<number>(JOURNAL_HEAD)??null;
+    const pinned=await options.cow?.active(current)??false;
+    const alarm=role==='standby'?await current.get<number>(replicaAlarm)??null:
+      await options.readNativeAlarm?.(current)??null;
+    return {role,cursor,alarm,pinned,...images,...options.space?.()};
+  };
+  async function release(x:any){
+    if(!receiver||!options.paged||!options.release)throw Error('release unsupported');
+    // Compare against the exact *physical* image as well as its watermark.
+    // A late cleanup from a previous batch cannot consume a replacement.
+    const {expected:e,writer:w,backup:b}=x;
+    if(!e||!w||!b||!isCursor(e.epoch)||!isCursor(e.cursor)||!isCursor(b.cursor)||!isCursor(b.epoch)||
+       !isCursor(w.generation)||!e.node||!b.node||!w.id||w.id===b.node||b.cursor<e.cursor||
+       e.node===w.id&&e.epoch===w.generation||e.node===b.node&&e.epoch===b.epoch||
+       e.epoch>w.generation+1||e.role==='frozen'&&e.epoch>=w.generation)throw Error('invalid retirement evidence');
+    const cleared=await options.paged.raw.transaction(async tx=>{
+      const live=await inventory(tx);
+      if(live.role!=='standby'&&live.role!=='frozen'||live.upload||live.fork||live.pinned||live.parked)
+        throw Error('replica still referenced');
+      if(live.cursor===null&&live.image===null)return false;
+      if(live.role!==e.role||live.cursor!==e.cursor||live.image!==e.image)throw Error('retired version differs');
+      return options.release!(tx,e);
+    });
+    if(cleared)await options.afterRelease?.();
+    return {released:true,cleared};
+  }
+  const forkDelta=async(x:any)=>receiver!.fork(x.plan,x.delta,async(tx,after,batch:Batch)=>{
+    await applyBatch(tx,after,batch);
+    if(batch.through===x.plan.through){
+      if(x.plan.alarm===null)await tx.delete(replicaAlarm);else await tx.put(replicaAlarm,x.plan.alarm);
+    }
   });
   const replaceSnapshot=async({after,snapshot:value}:{after:number|null;snapshot:Snapshot})=>{
     if(!isCursor(value?.cursor)||!(value.alarm===null||isCursor(value.alarm))||!Array.isArray(value.rows))
@@ -235,6 +281,12 @@ export function businessReplica(storage:Store, options:Options){
         if(bodyLength(raw)>maxRequestBytes)return respond({error:'replica_request_too_large'},413);
         const x=JSON.parse(raw);
         switch(action){
+          case 'storage-inventory':if(receiver)return respond(await options.paged!.raw.transaction(inventory));break;
+          case 'storage-prune':if(receiver&&Object.hasOwn(x,'image'))return respond(await receiver.prune(x.id,{image:x.image}));break;
+          case 'storage-release':return respond(await release(x));
+          case 'retire-parked':if(receiver)return respond(await receiver.retireParked(x));break;
+          case 'fork':if(receiver)return respond(await forkDelta(x));break;
+          case 'fork-cancel':if(receiver)return respond(await receiver.cancelFork(x.id));break;
           case 'version':return respond(await version());
           case 'seal-alarm':return respond(await sealAlarm(x));
           case 'bounds':return respond(await storage.transaction(bounds));
@@ -258,6 +310,7 @@ export function businessReplica(storage:Store, options:Options){
           case 'replace':return respond({committed:await replaceSnapshot(x)});
           default:return respond({error:'unknown_business_replica_action'},404);
         }
+        return respond({error:'paged_snapshot_disabled'},404);
       }catch{return respond({error:'business_replication_rejected'},409);}
     },
   };

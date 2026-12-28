@@ -20,6 +20,14 @@ export async function filesPage(request:Request,env:ApplicationEnv,actor:Data|nu
     headers.delete('cookie');headers.delete('authorization');
     return env.service(new Request(request,{headers}));
   }
+  if(path==='/manage/files/desktop'&&request.method==='POST'){
+    const v=await request.json<Data>();
+    if(typeof v?.device!=='string'||!v.device||!['list','capture'].includes(v.action)||
+      v.action==='capture'&&![v.screen,v.desktop].every(s=>typeof s==='string'&&s.length>0&&s.length<=256))
+      return json({error:'请选择有效的电脑和桌面'},400);
+    return control(env,'human-desktop',{device:v.device,action:v.action,session_expires:actor.expires_at,
+      ...(v.action==='capture'?{screen:v.screen,desktop:v.desktop}:{})},actor);
+  }
   if(path==='/manage/files/action'&&request.method==='POST'){
     const v=await request.json<Data>();
     return control(env,'human-files',{device:v.device,action:v.action,path:v.path,offset:v.offset,version:v.version,length:v.length,

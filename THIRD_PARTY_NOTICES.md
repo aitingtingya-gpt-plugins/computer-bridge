@@ -1,5 +1,12 @@
 # Third-party notices
 
+Desktop viewing on macOS uses [PyObjC](https://github.com/ronaldoussoren/pyobjc)
+(MIT), installed by pip with its license. The native desktop integration was
+implemented in Python with reference to the [Hammerspoon Spaces API](https://github.com/Hammerspoon/hammerspoon/tree/master/extensions/spaces),
+[VirtualDesktop](https://github.com/MScholtes/VirtualDesktop) and
+[VirtualDesktopAccessor](https://github.com/Ciantic/VirtualDesktopAccessor).
+These projects are not bundled or required at run time.
+
 Computer Bridge uses selected source files from DeepSeek Harness under the MIT
 license. The upstream copyright, license and exact source hashes are preserved
 in `src/computer_bridge/native/third_party/dsh/LICENSE` and

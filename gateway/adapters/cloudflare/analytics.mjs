@@ -126,3 +126,16 @@ export async function cloudflareUsage({account,token,queries=[],dimensions=[]}, 
   }
   return {at,pool:account,used};
 }
+
+// Namespace peaks are conservative during the hour after a reclamation. In
+// particular, do not count the same account allowance once per deployed Hub.
+export async function cloudflareStorage({account,token},{fetcher=fetch,at=Date.now(),limit=5_000_000_000,reserve=128_000_000}={}){
+  const query='query($account:string!, $start:Time!, $end:Time!) {viewer{accounts(filter:{accountTag:$account}){durableObjectsSqlStorageGroups(limit:1000,filter:{datetime_geq:$start,datetime_lt:$end}){dimensions{namespaceId} max{storedBytes}}}}}';
+  const variables={account,start:new Date(at-3600000).toISOString(),end:new Date(at).toISOString()};
+  const result=await readAccount({account,token,query,variables,fetcher,timeoutMs:12000});
+  const rows=result.durableObjectsSqlStorageGroups;
+  if(!Array.isArray(rows)||!rows.length||rows.length>=1000||rows.some(r=>!Number.isSafeInteger(r?.max?.storedBytes)||r.max.storedBytes<0))
+    return {reason:'storage_unknown'};
+  const used=rows.reduce((n,r)=>n+r.max.storedBytes,0);
+  return {at,limit,used,reserve,free:Math.max(0,limit-used-reserve)};
+}

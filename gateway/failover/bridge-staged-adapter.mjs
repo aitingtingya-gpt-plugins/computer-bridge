@@ -1,4 +1,4 @@
-import {applyVersionSlice} from './version-delta.mjs';
+import {applyVersionSlice,stageVersionSlice} from './version-delta.mjs';
 import {createHash} from 'node:crypto';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {transferPagedSnapshot} from './transfer-paged-snapshot.mjs';
@@ -168,10 +168,19 @@ export function catchUpSealedReplica({source,target,quota,clock=Date.now}){
       if(bounds.head!==head)throw Error('frozen source version changed');
       if(cursor!==null&&cursor>=bounds.retainedAfter){
         let after=cursor;
+        if(target.forkDelta){
+          const plan={key:sha(json([migrationId,target.id,head])),through:head,after,alarm:seal.alarm};
+          while(!(await stageVersionSlice(source,target,plan)).published){}
+          return head;
+        }
         while(after<head)after=await applyVersionSlice(source,target,after,head);
         return after;
       }
       const id='pk1.'+sha(json([migrationId,target.id,head]));
+      if(target.inventory){
+        const {fork}=await target.inventory();
+        if(fork&&fork.through<=head)await target.cancelFork(fork.id);
+      }
       const result=await transferPagedSnapshot({id,through:head,after:cursor,restartStale:true,versionOnly:true,pinAlarm:seal.alarm,
         source:{readSnapshotPage:x=>source.readSnapshotPage({...x,bounded:true,rowLimit:128})},target:target.pagedSnapshot});
       return result.cursor;
@@ -181,13 +190,9 @@ export function catchUpSealedReplica({source,target,quota,clock=Date.now}){
       if(!seal||seal.migrationId!==migrationId||seal.digest!==watermark||seal.head!==head||seal.sourceId!==source.id)throw Error('verified frozen archive required');
       return seedFromSeal({seal,target,after:cursor,charge});
     };
-    if(cursor===null){
-      if(seal&&target.pagedSnapshot?.status){
-        await charge(target,'snapshot_status',1);
-        if(await target.pagedSnapshot.status())return seed();
-      }
-      return undefined;
-    }
+    // An empty target must inherit the sealed journal position too. Copying
+    // only the module rows would restart its journal at zero.
+    if(cursor===null)return seal&&target.pagedSnapshot?seed():undefined;
     if(!Number.isSafeInteger(cursor)||cursor<0||head!=null&&cursor>head)throw Error('standby cursor outside frozen range');
     if(cursor===head)return cursor;
     if(!await quota.reserve({windowKey:migrationId,nodeId:source.id,pool:source.pool,operation:'bounds',units:1}))return seed();

@@ -1,7 +1,7 @@
 import {spawn} from 'node:child_process';
 import {lstat,mkdir,readFile,writeFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
-import {bridgeBusinessPeer} from './bridge-business-peer.mjs';
+import {bridgeBusinessPeer,peerHttpError} from './bridge-business-peer.mjs';
 /** Managed Node Bridge equivalent of the staged Worker peer. Control bearer
  * credentials are confined to the configured internal origin, not ingress. */
 const actionNames=new Set(['standby','start','freeze','begin','batch','verify','open','status','hub','oauth']);
@@ -22,11 +22,7 @@ export function createNodeStagePeer({origin,epoch,token,businessToken=token,dead
       signal:AbortSignal.timeout(deadlineMs)
     });
     const evidence=await response.json().catch(()=>({}));
-    if(!response.ok){
-      const error=Error('Node Bridge '+action+' rejected (HTTP '+response.status+')');
-      error.status=response.status;error.code=evidence?.error;
-      throw error;
-    }
+    if(!response.ok)throw peerHttpError(response,'Node Bridge '+action+' rejected (HTTP '+response.status+')',evidence?.error);
     return evidence;
   };
   const pages=type=>async function*(){

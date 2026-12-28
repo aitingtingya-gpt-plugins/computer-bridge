@@ -72,6 +72,8 @@ export async function loadProviderManifest(filename){
       return {...control,sourceId:spec.sourceId,publicOrigin:spec.publicOrigin,calendar,
         dailyOwner:'node',dailyEvent:scheduled,ensureReplicaGeneration:(id,g)=>byId.get(id).deploy(g),
         listen:spec.listen,tls,intervalMs:spec.intervalMs,statePath:resolve(directory,spec.statePath),
+        pinLimits:{...spec.snapshot,lineage:spec.publicOrigin},
+        storageCapacity:async id=>byId.get(id).storage?.()??{},
         nodes:nodes.map(n=>({...n,businessReplica:g=>replica(n.id,g)})),capacityEvidence,serviceCapacity:async id=>(await capacityEvidence(id)).eligible,
         authorize:({url})=>/^\/(?:internal(?:[/-]|$)|__bridge_)/.test(url.pathname)?null:{scope:'migration'},
         route:({provider,generation})=>peer(provider,generation).route,

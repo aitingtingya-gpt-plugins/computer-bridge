@@ -5,7 +5,7 @@ import {pathToFileURL} from "node:url";
 import {installModules,type GatewayModule} from "../modules";
 import {VERSION} from '../releases';
 import {createServer} from "node:http";
-import {mkdirSync} from "node:fs";
+import {mkdirSync,statfsSync} from "node:fs";
 import {resolve} from "node:path";
 import {timingSafeEqual} from "node:crypto";
 import {Readable} from "node:stream";
@@ -81,6 +81,19 @@ const business=replicaRole?businessReplica(replicationStorage, {
   ...(generation?{paged:{raw:rawStorage,generation},cow:cow!}:{}),
   role:tx=>nodeStage?nodeStage.roleIn(tx):replicaRole==='active'?'active':'standby',
   readNativeAlarm:async tx=>nodeStage?.sealedAlarm()!==undefined?nodeStage.sealedAlarm()!:await tx.get<number>('runtime:alarm')??null,
+  space:()=>{
+    const disk=statfsSync(data);
+    const size=db.sql.prepare('SELECT page_count*page_size AS bytes FROM pragma_page_count,pragma_page_size').get();
+    return {bytes:Number(size!.bytes),free:disk.bavail*disk.bsize};
+  },
+  release:async(tx,e)=>{
+    const gate=await tx.get<{route?:unknown;sync?:unknown}>('runtime:node-staged-gateway');
+    if(!nodeStage||e.epoch!==stageEpoch||e.node!==process.env.BRIDGE_NODE_ID||gate?.sync||
+        e.role==='standby'&&gate?.route)throw Error('node epoch still needed');
+    db.sql.prepare("DELETE FROM kv WHERE namespace='hub' AND key NOT IN ('runtime:node-staged-gateway','runtime:source-writer-fence')").run();
+    return true;
+  },
+  afterRelease:()=>db.run(()=>db.sql.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE)')),
   isControlKey:isNodeStageKey
 }):undefined;
 const managed=Boolean(business||nodeStage);

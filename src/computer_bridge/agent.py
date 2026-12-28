@@ -13,7 +13,7 @@ from pathlib import Path
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
-from .common import Json, save, uid
+from .common import Error, Json, save, uid
 from .network import failure_kind, proxy_for
 from .network_events import NetworkEvents
 from .release_retention import retry_deferred
@@ -83,6 +83,19 @@ class Connection:
                 answer = {"result": self.computer.updates.cancel(value["params"]["id"])}
             elif value["method"] == "bridge.update.status":
                 answer = {"result": {"jobs": self.computer.updates.states()}}
+            elif value["method"] == "bridge.human_desktop":
+                # An interactive, one-shot web request. Never enter the tool
+                # dispatcher, durable request records or replay mechanism.
+                if self.computer.draining:
+                    raise Error("update_busy", "电脑正在切换版本，请稍后重试")
+
+                async def progress(stage: str) -> None:
+                    try:
+                        await self.sender.control({"type": "desktop_progress", "id": value["id"], "stage": stage})
+                    except (WebSocketException, OSError):
+                        pass  # The child must still finish restoring the original desktop.
+
+                answer = {"result": await self.computer.desktop_view.run(value["params"], progress)}
             else:
                 with transfer_auto_grant(value["params"].get("_auto_tool_grant")):
                     if value["method"] == "bridge.recover":

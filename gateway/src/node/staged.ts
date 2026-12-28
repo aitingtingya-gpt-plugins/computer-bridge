@@ -82,7 +82,7 @@ export async function openNodeStages(raw:Store,role:Role,epoch:number,verifySign
           [name,name.startsWith('reference-index:')?await tx.get(name):undefined]));
         await assertWrite(tx,entries);return tx.delete(key);
       },
-      requestAlarm:tx.requestAlarm?async time=>{await assertWrite(tx,[]);await tx.requestAlarm!(time);}:undefined,
+      requestAlarm:tx.requestAlarm?async time=>{await assertWrite(tx,[]);return tx.requestAlarm!(time);}:undefined,
     });
     return {
       get:base.get.bind(base),list:base.list.bind(base),
@@ -90,7 +90,7 @@ export async function openNodeStages(raw:Store,role:Role,epoch:number,verifySign
         typeof key==='string'?scoped(tx).put(key,value):scoped(tx).put(key)),
       delete:key=>base.transaction(tx=>scoped(tx).delete(key)),
       transaction:body=>base.transaction(tx=>body(scoped(tx))),
-      setAlarm:time=>base.transaction(tx=>scoped(tx).requestAlarm!(time)),
+      setAlarm:time=>base.transaction(async tx=>{await scoped(tx).requestAlarm!(time);}),
     };
   }
   async function command(request:Request,core:ComputerHubCore){
@@ -128,7 +128,7 @@ export async function openNodeStages(raw:Store,role:Role,epoch:number,verifySign
         return Response.json({batchId,paused:false,drained:true});
       }
       if(!g.sync){
-        if(g.lastSync===batchId||await raw.get('__bridge_stage:sync-ended:'+batchId))return conflict();
+        if(g.lastSync===batchId||await raw.get('__bridge_stage:sync-ended:'+batchId))return Response.json({error:'sync_already_resumed'},{status:409});
         gate=await raw.transaction(async tx=>{const next={...g,sync:{batchId,drained:false,alarm:await tx.get<number>('runtime:alarm')??null}};
           await tx.put(stageKey,next);await tx.delete('runtime:alarm');return next;});
         streams.changed(syncNotice);core.broadcastAvailability(syncNotice);

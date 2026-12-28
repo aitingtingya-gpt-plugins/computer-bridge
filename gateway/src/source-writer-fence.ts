@@ -36,7 +36,7 @@ export function createSourceWriterFence(raw:Store,business:Store=raw){
     },
     ...(tx.requestAlarm?{requestAlarm:async(time:number)=>{
       await assertOpen(tx);
-      await tx.requestAlarm!(time);
+      return tx.requestAlarm!(time);
     }}:{}),
   });
   const store:Store={

@@ -1,11 +1,12 @@
-import {applyVersionSlice} from './version-delta.mjs';
-import {fundTransfer,followWriter,readyForRetry,selectDonor,served,temporarilyUnavailable,waitForBudget,waitForSource,waiting} from './daily-transfer.mjs';
+import {applyVersionSlice,stageVersionSlice} from './version-delta.mjs';
+import {fundSealed,initializeBatch,preflight} from './daily-preflight.mjs';
+import {deferRecipient,preparing,retryDelay,fundTransfer,followWriter,readyForRetry,selectDonor,served,temporarilyUnavailable,waitForBudget,waitForSource,waiting} from './daily-transfer.mjs';
 import {createHash} from 'node:crypto';
 import {transferPagedSnapshot,pinnedSnapshotReadUnits} from './transfer-paged-snapshot.mjs';
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const byVersion=j=>j.copyProtocol==='version-1';
 const validCursor=x=>Number.isSafeInteger(x)&&x>=0;
-const terminal=t=>['verified','quota','failed','needs_supplement','promoted'].includes(t.status);
+const terminal=t=>['not_selected','verified','quota','failed','needs_supplement','promoted'].includes(t.status);
 const initial=()=>({after:null,digest:'0'.repeat(64),rows:0,modules:{}});
 const candidateOffer=(j,t)=>({batchId:j.id,migrationId:'batch-'+hash(JSON.stringify([j.id,j.generation,t.id])).slice(0,32),sourceId:j.source,
   expectedGeneration:j.generation,targetId:t.id,generation:j.generation+1,through:j.head,
@@ -70,6 +71,41 @@ async function publishedVersion(j,t,p,at){
   if(v.cursor!==j.head||v.alarm!==j.manifest.alarm)throw Error('standby version changed');
   t.version=v;t.cursor=v.cursor;t.status='verified';t.verifiedAt=at;
 }
+async function confirmCopy(j,d,t,peer){
+  if(!d.backups||j.backupRevision===undefined)return;
+  await d.backups.publish(j,peer);
+  for(const other of j.targets)if(other!==t&&!terminal(other)){
+    if(other.nextRetryAt)other.deferredUntil=other.nextRetryAt;
+    delete other.nextRetryAt;
+    other.status='not_selected';
+  }
+}
+async function completed(j,d){
+  if(j.backupUnavailable||!j.writer)return false;
+  if(d.backups&&j.backupRevision!==undefined){
+    if(!j.backup||j.backup.batchId!==j.id||j.backup.cursor!==j.head||j.backup.alarm!==j.manifest.alarm)return false;
+    const a=await d.authority.read();
+    if(a.id!==j.writer.id||a.generation!==j.writer.generation||a.migrating)return false;
+    await d.backups.confirm(j.backup,a);
+    if(d.publicIdentity){
+      const r=await d.publicIdentity();
+      if(r.targetId!==a.id||r.generation!==a.generation||r.phase!=='active'||r.batchId||
+         (a.migrationId??null)!==(r.migrationId??null))throw Object.assign(Error('service route not confirmed'),{retryable:true});
+    }
+    j.confirmedAt=(d.clock??Date.now)();
+  }
+  return completeBatch(j);
+}
+const completeBatch=j=>j.backup?j.backup.cursor===j.head&&j.targets.some(t=>t.status==='verified'&&
+    (t.id===j.backup.node||j.backup.role==='frozen'&&t.id===j.writer?.id)&&t.cursor===j.head)
+    :j.targets.every(t=>t.status==='verified');
+function acceptHandoff(j,active,at){
+  // The original epoch stays frozen as the independent backup. The public
+  // service pause, however, ends when this offer's writer is confirmed.
+  j.writer={id:active.id,generation:active.generation,migrationId:active.migrationId,at};
+  j.paused=false;
+  delete j.offer;
+}
 async function resumeSource(j,d,source){
   if(!completeManifest(j))throw Error('original source manifest is incomplete');
   const a=await d.authority.read();
@@ -86,6 +122,20 @@ async function resumeSource(j,d,source){
 // Durable slices. The source and recipients are bound to the original epoch even
 // after cutover. The selected writer is excluded from all later replica I/O.
 export async function advanceDaily(j,d){
+  const now=d.clock??Date.now;
+  try{
+    await advance(j,d);
+    if(!j.wakeAt)delete j.retry;
+  }catch(e){
+    if(!byVersion(j)||!d.backups||!temporarilyUnavailable(e))throw e;
+    const attempt=(j.retry?.attempt??0)+1;
+    const at=now();
+    j.retry={attempt,at,stage:j.stage,reason:String(e.code??e.message).slice(0,140)};
+    j.wakeAt=Math.min(d.calendar.windowEnd?.(at)??Infinity,at+retryDelay(attempt,e.retryAfterMs));
+    j.status='retrying';
+  }
+}
+async function advance(j,d){
   const clock=d.clock??Date.now;
   const open=()=>d.calendar.windowKey(clock())===j.windowKey&&(d.calendar.billingWindow?.(clock())??d.calendar.windowKey(clock()))===j.billingDay;
   const check=()=>{if(!open())throw fault('window_closed');};
@@ -96,21 +146,35 @@ export async function advanceDaily(j,d){
   }
   check();
   if(j.wakeAt>clock())return;
-  if(j.wakeAt!==undefined){delete j.wakeAt;j.stage='copy';}
-  if(!j.source){
-    check();
-    const active=await d.authority.read();
-    if(!active?.id||active.migrating)throw Error('writer is switching');
-    const peers=await d.peers(active);
-    j.source=active.id;j.generation=active.generation;
-    j.targets=peers.replicas.map(({id})=>({id,status:'pending'}));j.stage='pause';return;
+  if(j.wakeAt!==undefined){
+    delete j.wakeAt;
+    if(['waiting_source','waiting_quota','waiting_retry'].includes(j.stage))j.stage='copy';
+  }
+  if(!j.source)return initializeBatch(j,d,await d.authority.read());
+  if(preparing(j)){
+    const a=await (d.currentWriter??d.authority.read)();
+    if(a?.id!==j.source||a?.generation!==j.generation||a.migrating)return initializeBatch(j,d,a);
   }
   const {source,replicas}=await d.peers({id:j.source,generation:j.generation});
   const peerOf=id=>id===source.id?source:replicas.find(p=>p.id===id);
   const io=budgetedReadWrite(j,d,j.windowKey,j.billingDay,open);
+  if(preparing(j))return preflight(j,d,source,replicas,check);
   if(j.stage==='pause'){
-    check();checkPaused(await source.syncPause(j.id),j.id,true);
-    j.paused=true;j.stage='lock';return;
+    if(j.preflight){
+      const a=await d.authority.read();
+      if(a.id!==j.source||a.generation!==j.generation||a.migrating)return initializeBatch(j,d,a);
+    }
+    check();
+    try{checkPaused(await source.syncPause(j.id),j.id,true);}
+    catch(e){
+      // A restored controller may lack the prior receipt. A durable fence
+      // on the source still forbids re-opening a batch it already released.
+      if(e.status!==409||e.code!=='sync_already_resumed')throw e;
+      j.paused=false;j.status='superseded';j.reason=e.code;j.stage='already_resumed';
+      for(const t of j.targets)if(!terminal(t))t.status='not_selected';
+      return;
+    }
+    j.paused=true;j.pausedAt=clock();j.stage='lock';return;
   }
   if(j.stage==='lock'){
     const b=await io(source,'bounds',1,()=>source.getBounds());
@@ -119,16 +183,36 @@ export async function advanceDaily(j,d){
   }
   const page=async(p,after,rowLimit)=>io(p,'read_snapshot_page',pinnedSnapshotReadUnits,()=>p.readSnapshotPage({through:j.head,after,bounded:true,rowLimit}));
   if(j.stage==='manifest'){
-    if(byVersion(j)){await fixedVersion(j,source,clock());j.stage='copy';return;}
+    if(byVersion(j)){
+      await fixedVersion(j,source,clock());
+      for(const t of j.targets)if(t.status==='cleanup')t.status='pending';
+      j.stage='copy';return;
+    }
     j.manifest??=initial();
     if(await verifySlice(io,source,j,j.manifest)){j.manifest.verifiedAt=clock();j.stage='copy';}return;
+  }
+  if(d.backups&&j.backupRevision!==undefined&&!j.backup&&!j.writer&&!j.offer){
+    const verified=j.targets.find(t=>checkedTarget(j,t));
+    if(verified){
+      try{await confirmCopy(j,d,verified,peerOf(verified.id));}
+      catch(e){
+        if(temporarilyUnavailable(e))throw e;
+        verified.status='failed';verified.error=String(e.message).slice(0,140);
+      }
+      return;
+    }
   }
   // Never run more copy operations while the sole controller may be activating
   // this offer. Reconcile the same offer on a lost activation response.
   if(j.offer&&!j.writer){
     const active=await d.authority.read();
     if(active.id===j.offer.targetId&&!active.migrating&&active.generation===j.offer.generation&&active.migrationId===j.offer.migrationId){
-      j.writer={id:active.id,generation:active.generation,migrationId:active.migrationId,at:clock()};delete j.offer;
+      if(d.backups&&j.backup){
+        const replacement=await d.backups.handoff(j,active,source);
+        if(replacement)j.backup=replacement;
+        else{delete j.backup;j.backupUnavailable=true;}
+      }
+      acceptHandoff(j,active,clock());
     }else return;
   }
   if((j.handoffSource||j.resumeIntent)&&!j.writer){
@@ -149,12 +233,12 @@ export async function advanceDaily(j,d){
     const options=j.targets.filter(t=>checkedTarget(j,t));
     const remaining=j.targets.filter(t=>!terminal(t));
     // The original source becomes idle when only deferred recipients remain.
-    // The verified standby can relay the sealed version after service resumes.
+    // A single-copy batch has no relay phase.
     const deferred=remaining.every(t=>waiting(t)||t.status==='transfer'&&!t.reserved&&t.budget?.recoveredAt);
     const order=d.nodes?.map(n=>n.id)??[j.source,...j.targets.map(t=>t.id)];
     for(const id of order){
       if(id===j.source){
-        if(completeManifest(j)&&(deferred||j.donor)&&await usable(id)){
+        if(completeManifest(j)&&(d.backups?remaining.length===0:deferred||j.donor)&&await usable(id)){
           await resumeSource(j,d,source);return;
         }
       }else{
@@ -164,7 +248,7 @@ export async function advanceDaily(j,d){
         }
       }
     }
-    if(options.length&&remaining.length&&await usable(j.source)){
+    if(!d.backups&&options.length&&remaining.length&&await usable(j.source)){
       // If the verified copy can fund the remaining transfers, hand it the
       // donor role before reopening the original writer. No live-head reads.
       for(const candidate of options){
@@ -179,12 +263,13 @@ export async function advanceDaily(j,d){
       }
     }
   }
-  // Inspect all recipient cursors before starting a bulk copy: an already
-  // current idle node can return to service while the two lagging peers copy.
+  // Once a single-copy transfer has started, finish it before admitting any other target.
   const pending=j.targets.filter(x=>!terminal(x));
   const retry=pending.find(x=>readyForRetry(x,clock()));
   const running=pending.find(x=>x.status==='transfer'&&x.reserved);
-  const t=pending.find(x=>x.status==='pending')??pending.find(x=>x.status==='verifying')??
+  const single=d.backups&&j.backupRevision!==undefined;
+  const t=single?(pending.find(x=>x.status==='verifying')??running??pending.find(x=>x.status==='transfer')??
+    pending.find(x=>x.status==='pending')??retry):pending.find(x=>x.status==='pending')??pending.find(x=>x.status==='verifying')??
     (retry?.status==='waiting_quota'&&running&&d.reserveTransferResult?retry:running)??
     pending.find(x=>x.status==='transfer')??retry;
   if(!t){
@@ -193,21 +278,31 @@ export async function advanceDaily(j,d){
       if(!await d.serviceCapacity(j.source)){j.stage='awaiting_service_capacity';return;}
       await resumeSource(j,d,source);if(!j.writer)return;
     }
-    j.status=j.targets.every(t=>t.status==='verified')?'complete':'partial';j.stage='finished';return;
+    j.status=await completed(j,d)?'complete':'partial';j.stage='finished';return;
   }
   const p=peerOf(t.id);
   if(served(j,t.id))throw Error('serving node cannot receive a daily copy');
   // Losing a target's budget/retained range is terminal for that recipient in
   // this batch, while its peers keep their original head and receipts.
   try{
+    if(t.status==='waiting_retry'){
+      t.status=t.interrupted.operation;delete t.nextRetryAt;
+      if(t.reserved&&await p.getCursor()===j.head){t.status='verifying';t.cursor=j.head;}
+    }
+    if(single&&j.preflight&&!t.sealedPlan&&t.status!=='verifying'){
+      await fundSealed(j,d,t,source,p,check);
+      if(t.sealedPlan&&t.status==='transfer')t.copyKey=hash(JSON.stringify([j.id,j.generation,j.head,t.id]));
+      return;
+    }
     if(t.status==='pending'){
+      if(single&&p.pool===source.pool){t.status='failed';t.error='shared_source_pool';return;}
       if(d.ensureReplicaGeneration)await d.ensureReplicaGeneration(t.id,j.generation+1);
       t.cursor=await io(p,'cursor',1,()=>p.getCursor());
       if(t.cursor!==null&&(!validCursor(t.cursor)||t.cursor>j.head))throw Error('target cursor outside batch');
       t.status=t.cursor===j.head?'verifying':'transfer';return;
     }
     if(t.status==='verifying'){
-      if(byVersion(j)){await publishedVersion(j,t,p,clock());return;}
+      if(byVersion(j)){await publishedVersion(j,t,p,clock());delete t.interrupted;return;}
       t.manifest??=initial();
       if(await verifySlice(io,p,j,t.manifest)){
         if(t.manifest.rows===j.manifest.rows&&t.manifest.digest===j.manifest.digest&&t.manifest.alarm!==j.manifest.alarm&&!t.reseed){
@@ -230,6 +325,17 @@ export async function advanceDaily(j,d){
     if(t.status==='waiting_source'){t.status='transfer';delete t.nextRetryAt;}
     if(t.reserved&&t.from&&t.from!==donor.id)delete t.reserved;
     if(!t.reserved){
+      if(single){
+        t.space=await d.backups.admit(donor,p);
+        if(!t.space.eligible){
+          if(t.space.reason==='storage_unknown'){
+            t.storageRetries=(t.storageRetries??0)+1;
+            t.nextRetryAt=clock()+Math.max([30000,60000,120000,300000][Math.min(3,t.storageRetries-1)],t.space.retryAfterMs??0);
+            t.status='waiting_quota';return;
+          }
+          t.error=t.space.reason;t.status='failed';return;
+        }
+      }
       check();await fundTransfer(j,d,t,donor,p,{checkOnly:!!running});return;
     }
     const readDonor=async read=>{
@@ -241,12 +347,23 @@ export async function advanceDaily(j,d){
     };
     if(byVersion(j)&&!t.reseed&&t.cursor!==null&&t.cursor>=(j.donor?.retainedAfter??j.retainedAfter)){
       const journal={readDelta:range=>readDonor(()=>donor.readDelta(range))};
-      t.cursor=await applyVersionSlice(journal,p,t.cursor,j.head,check);
+      if(single){
+        const progress=await stageVersionSlice(journal,p,{key:t.copyKey??hash(JSON.stringify([j.id,j.generation,j.head,t.id])),
+          after:t.cursor,through:j.head,alarm:j.manifest.alarm},check);
+        t.stagedCursor=progress.cursor;
+        delete t.interrupted;
+        if(!progress.published)return;
+        t.cursor=progress.cursor;
+      }else t.cursor=await applyVersionSlice(journal,p,t.cursor,j.head,check);
       delete t.interrupted;
       if(t.cursor===j.head)t.status='verifying';
       return;
     }
     if(t.reseed||t.cursor===null||t.cursor<(j.donor?.retainedAfter??j.retainedAfter)){
+      if(single&&t.packed===undefined){
+        const {fork}=await p.inventory();
+        if(fork&&fork.through<=j.head)await p.cancelFork(fork.id);
+      }
       if(t.packed===undefined){
         const caps=p.syncStatus?await io(p,'bounds',1,()=>p.syncStatus()):{};
         t.packed=caps.packedSnapshotVersion===1;
@@ -257,7 +374,7 @@ export async function advanceDaily(j,d){
         target[key]=v=>io(p,op,units??(t.packed?3:JSON.parse(v.body).length+2),()=>p.pagedSnapshot[key](v));
       }
       let ack;try{ack=await transferPagedSnapshot({source:{readSnapshotPage:({after})=>readDonor(()=>page(donor,after,t.pageRows??32))},target,
-        id:(t.packed?'pk1.':'d-')+hash(JSON.stringify([j.id,j.generation,j.head,t.id])),through:j.head,after:t.cursor,
+        id:(t.packed?'pk1.':'d-')+(t.copyKey??hash(JSON.stringify([j.id,j.generation,j.head,t.id]))),through:j.head,after:t.cursor,
         restartStale:true,pageLimit:byVersion(j)?6:1,versionOnly:byVersion(j),checkpoint:t.checkpoint,pinAlarm:j.manifest.alarm});
       }catch(e){
         if(e.code==='window_closed'||e.code==='source_unavailable'||!byVersion(j)||await p.getCursor()!==j.head)throw e;
@@ -303,10 +420,9 @@ export async function advanceDaily(j,d){
     if(e.code==='source_unavailable')return waitForSource(j,t,clock());
     // The peer's committed version or page index survives a lost reply. The
     // next slice reads it before sending another page, even after a restart.
-    if(byVersion(j)&&t.status==='transfer'&&t.reserved&&
-       temporarilyUnavailable(e)&&
-       (t.interrupted?.attempts??0)<2){
-      t.interrupted={attempts:(t.interrupted?.attempts??0)+1,at:clock(),through:j.head,cursor:t.cursor,pages:t.pages??0};
+    if(byVersion(j)&&temporarilyUnavailable(e)){
+      deferRecipient(t,clock(),e,t.status);
+      t.interrupted.through=j.head;
       return;
     }
     t.status=e.code==='quota'?'quota':'failed';t.error=String(e.message).slice(0,140);
@@ -319,14 +435,27 @@ export async function advanceDaily(j,d){
 export async function closeDailyWindow(j,d){
   const clock=d.clock??Date.now;
   delete j.wakeAt;
-  for(const t of j.targets??[])if(waiting(t)){
-    t.error=t.status==='waiting_quota'?'quota_unknown_at_cutoff':'no_source_at_cutoff';
+  if(preparing(j)){
+    for(const t of j.targets??[])if(!terminal(t)){
+      t.error=t.interrupted?.reason??(t.status==='waiting_quota'?'quota_unknown_at_cutoff':'window_closed');
+      t.status='needs_supplement';delete t.nextRetryAt;
+    }
+    j.paused=false;j.reason=j.retry?.reason??'window_closed';j.status='partial';j.stage='window_closed';return;
+  }
+  for(const t of j.targets??[])if(waiting(t)&&!t.reserved){
+    t.error=t.interrupted?.reason??(t.status==='waiting_quota'?'quota_unknown_at_cutoff':'no_source_at_cutoff');
     t.status='needs_supplement';delete t.nextRetryAt;
   }
   if(j.offer&&!j.writer){
     const a=await d.authority.read();
     if(a.id!==j.offer.targetId||a.migrationId!==j.offer.migrationId||a.generation!==j.offer.generation||a.migrating)return;
-    j.writer={id:a.id,generation:a.generation,migrationId:a.migrationId,at:clock()};delete j.offer;
+    if(d.backups&&j.backup){
+      const {source}=await d.peers({id:j.source,generation:j.generation});
+      const replacement=await d.backups.handoff(j,a,source);
+      if(replacement)j.backup=replacement;
+      else{delete j.backup;j.backupUnavailable=true;}
+    }
+    acceptHandoff(j,a,clock());
   }
   if(!j.writer&&j.source){
     const a=await d.authority.read();
@@ -352,6 +481,27 @@ export async function closeDailyWindow(j,d){
         if(await verifySlice(io,source,j,j.manifest))j.manifest.verifiedAt=clock();
         return;
       }
+      if(d.backups&&byVersion(j)&&!j.backup){
+        // No new data after cutoff. Resolve a committed final page or a lost
+        // publication reply before the original source becomes writable.
+        const t=j.targets.find(x=>x.reserved&&!x.closeChecked);
+        if(t){
+          const p=peers.replicas.find(x=>x.id===t.id);
+          try{
+            const info=await p.inventory();
+            if(info.cursor===j.head&&!info.upload&&!info.fork){
+              await publishedVersion(j,t,p,clock());await confirmCopy(j,d,t,p);
+              delete t.error;delete t.nextRetryAt;
+            }else{
+              t.status='needs_supplement';t.error='below_fixed_head_at_cutoff';
+              t.pages=info.upload?.pages??t.pages;t.stagedCursor=info.fork?.cursor??t.stagedCursor;
+            }
+          }catch(e){
+            t.status='needs_supplement';t.error=String(e.message).slice(0,140);
+          }
+          t.closeChecked=clock();return;
+        }
+      }
       const order=d.nodes?.map(n=>n.id)??[j.source,...j.targets.map(t=>t.id)];
       for(const id of order){
         if(id===j.source){
@@ -364,7 +514,7 @@ export async function closeDailyWindow(j,d){
       j.stage='awaiting_service_capacity';
       // A recipient may have reached H just before cutoff without recording
       // its final receipt. Check only its own committed data; never copy here.
-      const waiting=j.targets.filter(t=>!['verified','failed','needs_supplement'].includes(t.status));
+      const waiting=j.targets.filter(t=>!terminal(t));
       const start=waiting.findIndex(t=>t.id===j.lastCloseCheck)+1;
       for(let n=0;n<waiting.length;n++){
         const t=waiting[(start+n)%waiting.length];
@@ -378,7 +528,7 @@ export async function closeDailyWindow(j,d){
             if(cursor!==j.head){t.status='needs_supplement';t.error='below_fixed_head_at_cutoff';return;}
             t.closeAtHead=true;t.cursor=cursor;t.status='verifying';
           }
-          if(byVersion(j)){await publishedVersion(j,t,peer,clock());return;}
+          if(byVersion(j)){await publishedVersion(j,t,peer,clock());await confirmCopy(j,d,t,peer);return;}
           t.manifest??=initial();
           if(await verifySlice(read,peer,j,t.manifest)){
             if(t.manifest.rows!==j.manifest.rows||t.manifest.digest!==j.manifest.digest||t.manifest.alarm!==j.manifest.alarm){
@@ -398,6 +548,10 @@ export async function closeDailyWindow(j,d){
   for(const t of j.targets??[])if(!terminal(t)){
     t.status='needs_supplement';t.error='window_closed';
   }
-  j.status=j.head==null?'outside_window':j.targets.every(t=>t.status==='verified')?'complete':'partial';
+  if(d.backups&&j.backupRevision!==undefined&&!j.backup&&j.head!=null&&j.writer?.id===j.source){
+    const t=j.targets.find(t=>checkedTarget(j,t));
+    if(t)await confirmCopy(j,d,t,(await d.peers({id:j.source,generation:j.generation})).replicas.find(p=>p.id===t.id));
+  }
+  j.status=j.head==null?'outside_window':await completed(j,d)?'complete':'partial';
   j.stage='window_closed';
 }

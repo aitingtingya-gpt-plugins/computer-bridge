@@ -5,6 +5,8 @@ const control='__bridge_snapshot_pages:';
 const pointer=control+'current';
 const dataRoot=control+'data:';
 const descriptorKey=control+'upload';
+const forkKey=control+'fork';
+const parkedPrefix=control+'parked:';
 const idPattern=/^[a-z0-9_-]{1,96}$/i;
 const validId=(value:unknown):value is string=>typeof value==='string'&&(idPattern.test(value)||packedId(value));
 const hashPattern=/^[a-f0-9]{64}$/;
@@ -68,7 +70,7 @@ export function generationStore(raw:Store,{rootKey=()=>false,beforeWrite,inspect
         const old=inspectDeletes()?await Promise.all(names.map(k=>logical.get(k))):[];
         beforeWrite(names.map((k,i)=>[k,old[i]]));return logical.delete(key);
       },
-      ...(logical.requestAlarm?{requestAlarm:async(at:number)=>{beforeWrite([]);await logical.requestAlarm!(at);}}:{}),
+      ...(logical.requestAlarm?{requestAlarm:async(at:number)=>{beforeWrite([]);return logical.requestAlarm!(at);}}:{}),
     };
     original.set(view,tx);snapshotScans.set(view,<T>(opts:ListOptions)=>boundedSnapshotList<T>(logical,opts));
     return view;
@@ -159,6 +161,7 @@ export function generationStore(raw:Store,{rootKey=()=>false,beforeWrite,inspect
 
 type ReceiverOptions={
   standby(tx:KeyStore):Promise<boolean>|boolean;
+  canSweep?(tx:KeyStore):Promise<boolean>;
   cursor(tx:KeyStore):Promise<number|null>;
   seed(tx:KeyStore,through:number,alarm:number|null):Promise<void>;
   allowKey(key:string):boolean;
@@ -183,7 +186,7 @@ export function pagedSnapshotReceiver(raw:Store,generation:ReturnType<typeof gen
           throw Error('resumed snapshot plan differs');
         return current;
       }
-      if(current)throw Error('another paged snapshot is pending');
+      if(current||await tx.get(forkKey))throw Error('another paged snapshot is pending');
       if(await tx.get(used(plan.id)))throw Error('snapshot generation identifier was already used');
       const pending:Descriptor={...plan,base,next:0,last:null,rows:0,digest:initialDigest};
       await tx.put({[descriptorKey]:pending,[used(plan.id)]:true});
@@ -256,16 +259,18 @@ export function pagedSnapshotReceiver(raw:Store,generation:ReturnType<typeof gen
       return {aborted:true};
     });
   }
-  async function prune(id:string|null){
+  async function prune(id:string|null,verified?:{image:string|null}){
     if(id!==null&&!validId(id))throw Error('invalid retired snapshot identifier');
     return raw.transaction(async tx=>{
       const current=await generation.read(tx),pending=await tx.get<Descriptor>(descriptorKey);
-      if(!await options.standby(tx)||id===current||id===pending?.id)
+      const allowed=verified?verified.image===current&&await options.canSweep?.(tx):await options.standby(tx);
+      if(!allowed||id===current||id===pending?.id||id===(await tx.get<{id:string}>(forkKey))?.id||
+         (id!==null&&await tx.get(parkedPrefix+id)))
         throw Error('cannot prune a current or staging generation');
       const key=retired(id),state=await tx.get<Retired>(key);
       if(!state)return {done:true,deleted:0};
       const prefix=state.phase==='receipts'?control+'ack:'+id+':':id===null?'':physical(id);
-      const limit=64;
+      const limit=packedId(id)?8:32;
       const skipV1=control+'\uffff';
       const legacyLower=id===null&&(state.cursor===null||ordered(state.cursor,control));
       const page=await tx.list({prefix,startAfter:state.cursor??undefined,limit,
@@ -306,7 +311,106 @@ export function pagedSnapshotReceiver(raw:Store,generation:ReturnType<typeof gen
       return {parked:true,id:expected.id,rows:expected.rows,digest:expected.digest};
     });
   }
-  return {begin,append,publish,abort,prune,park,status:()=>raw.get<Descriptor>(descriptorKey).then(value=>value??null)};
+  // A fork is a private physical generation. Nothing can read it via the
+  // public pointer until the whole frozen journal tail has been applied.
+  type Fork={id:string;base:string|null;after:number;through:number;alarm:number|null;last?:string;ready:boolean;cursor:number};
+  async function fork(plan:Manifest,body?:{after:number;batch:unknown},
+      apply?:(tx:KeyStore,after:number,batch:any)=>Promise<void>){
+    if(!validId(plan.id)||!isCursor(plan.after)||!isCursor(plan.through)||plan.through<=plan.after||
+       !(plan.alarm===null||isCursor(plan.alarm)))throw Error('invalid fork plan');
+    return raw.transaction(async tx=>{
+      const base=await generation.read(tx);
+      if(!await options.standby(tx))throw Error('fork target no longer standby');
+      if(base===plan.id&&await options.cursor(generation.at(tx,base))===plan.through)
+        return {ready:true,cursor:plan.through,published:true};
+      await check(tx,plan.after,base);
+      if(await tx.get(descriptorKey))throw Error('upload in progress');
+      let f=await tx.get<Fork>(forkKey);
+      if(!f){
+        if(body||await tx.get(used(plan.id))||packedId(base)!==packedId(plan.id))
+          throw Error('fork identity conflict');
+        f={id:plan.id,base,after:plan.after!,through:plan.through,alarm:plan.alarm,ready:false,cursor:plan.after!};
+        await tx.put(used(f.id),true);
+      }
+      if(f.id!==plan.id||f.base!==base||f.through!==plan.through||f.after!==plan.after||f.alarm!==plan.alarm)
+        throw Error('different fork in progress');
+      if(!f.ready){
+        // Copy already encoded physical blocks locally. Generation zero also
+        // contains control keys, which are excluded even for a legacy seed.
+        const prefix=base===null?'':physical(base);
+        const limit=packedId(base)?8:32;
+        let startAfter=f.last;
+        if(!prefix&&(!startAfter||ordered(startAfter,control))){
+          const block=await tx.list({prefix,startAfter,limit,endBefore:control});
+          for(const [key,value] of block)if(options.purgeLegacyKey?.(key)??options.allowKey(key))
+            await tx.put(physical(f.id)+key,value);
+          f.last=block.size===limit?[...block.keys()].at(-1):control+'\uffff';
+        }else{
+          const block=await tx.list({prefix,startAfter,limit});
+          for(const [key,value] of block)if(prefix||(options.purgeLegacyKey?.(key)??options.allowKey(key)))
+            await tx.put(physical(f.id)+key.slice(prefix.length),value);
+          if(block.size===limit)f.last=[...block.keys()].at(-1);else f.ready=true;
+        }
+        await tx.put(forkKey,f);
+      }
+      if(body&&apply&&body.after===f.cursor){
+        const staged=generation.at(tx,f.id);
+        if(!f.ready||await options.cursor(staged)!==f.cursor)throw Error('fork not ready');
+        await apply(staged,f.cursor,body.batch);
+        const through=await options.cursor(staged);
+        if(!isCursor(through)||through>f.through)throw Error('fork crossed fixed head');
+        f.cursor=through;
+        if(through===f.through){
+          await tx.put({[pointer]:f.id,[retired(base)]:{cursor:null,phase:'data'} satisfies Retired});
+          await tx.delete([forkKey,control+'published']);
+          return {ready:true,cursor:through,published:true};
+        }
+        await tx.put(forkKey,f);
+      }
+      return {ready:f.ready,cursor:f.cursor,published:false};
+    });
+  }
+  async function cancelFork(id:string){
+    return raw.transaction(async tx=>{
+      const f=await tx.get<Fork>(forkKey);
+      if(!f)return {aborted:false};
+      if(f.id!==id||!await options.standby(tx)||await generation.read(tx)!==f.base)
+        throw Error('stale fork cancellation');
+      await tx.put(retired(id),{cursor:null,phase:'data'} satisfies Retired);
+      await tx.delete(forkKey);
+      return {aborted:true};
+    });
+  }
+  // A parked prefix was intentionally retained for resumption. It is retired
+  // only after a specific newer recovery point has actually been published.
+  async function retireParked(x:{id:string;image:string|null;through:number;confirmed:number}){
+    if(!validId(x.id)||!isCursor(x.through)||!isCursor(x.confirmed)||x.confirmed<x.through)
+      throw Error('unconfirmed parked image');
+    return raw.transaction(async tx=>{
+      const key=parkedPrefix+x.id;
+      const parked=await tx.get<Descriptor>(key),base=await generation.read(tx);
+      if(!parked)return {retired:!!await tx.get(retired(x.id))};
+      if(base!==x.image||base===x.id||parked.through!==x.through||parked.id!==x.id||
+         !await options.canSweep?.(tx)||await tx.get(descriptorKey)||await tx.get(forkKey))
+        throw Error('parked image is still referenced');
+      await tx.put(retired(x.id),{cursor:null,phase:'data'} satisfies Retired);
+      await tx.delete(key);
+      return {retired:true};
+    });
+  }
+  async function inventory(tx:KeyStore){
+    const image=await generation.read(tx),pending=await tx.get<Descriptor>(descriptorKey),fork=await tx.get<Fork>(forkKey);
+    const prefix=control+'retired:';
+    const keys=await tx.list({prefix,limit:32});
+    const retiredImages=[...keys.keys()].map(k=>k===retired(null)?null:k.slice((prefix+'gen:').length));
+    const parked=(await tx.list<Descriptor>({prefix:parkedPrefix,limit:1})).values().next().value;
+    return {image,retiredImages,moreRetired:keys.size===32,
+      parked:!!parked,parkedImage:parked?{id:parked.id,through:parked.through}:null,
+      upload:pending?{id:pending.id,through:pending.through,pages:pending.next}:null,
+      fork:fork?{id:fork.id,through:fork.through,cursor:fork.cursor}:null};
+  }
+  return {begin,append,publish,abort,prune,park,retireParked,inventory,fork,cancelFork,
+    status:()=>raw.get<Descriptor>(descriptorKey).then(value=>value??null)};
 }
 
 export const snapshotPageLimits={bytes:maxBytes,rows:maxRows};

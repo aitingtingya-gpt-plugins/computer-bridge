@@ -3,6 +3,7 @@ import type {Store,ServiceEnv} from './runtime';
 import type {Data} from './types';
 import {Releases,VERSION,compatibility,type Artifact} from './releases';
 import {ServerModules} from './modules';
+import {canonical} from './requests';
 
 const finished=new Set(['completed','failed','cancelled','rolled_back']);
 type DeviceCall=(device:string,method:string,args:Data)=>Promise<Data>;
@@ -105,28 +106,33 @@ export class Updates {
     await this.start(job);
     return job;
   }
+  private async saveReply(job:Data,patch:Data):Promise<void> {
+    const key='update-job:'+job.id;
+    await this.store.transaction(async tx=>{
+      const current=await tx.get<Data>(key);
+      if(!current||finished.has(current.state))return;
+      const next={...current,...patch};
+      if(JSON.stringify(canonical(current))!==JSON.stringify(canonical(next)))await tx.put(key,next);
+    });
+  }
   private async start(job:Data):Promise<void> {
     try {
       if(job.target==='server') {
         const response=await this.env.updateServer!({action:'start',job});
-        await this.store.put('update-job:'+job.id,{...job,...response});
+        await this.saveReply(job,response);
       } else {
         const artifact=job.artifact?{...job.artifact,download_url:this.env.PUBLIC_URL+'/device/update-asset/'+job.id}:undefined;
         if(artifact)delete artifact.url;
         const response=await this.rpc(job.target,'bridge.update',{...job,artifact});
-        await this.store.put('update-job:'+job.id,{...job,state:response.state,message:response.message || job.message});
+        await this.saveReply(job,{state:response.state,message:response.message || job.message});
       }
     } catch(error) {
       // A lost acknowledgement is not an installation failure. The same job is sent after reconnect.
       const code=(error as Data).code;
       const transient=!code || (error as Error).name==='TimeoutError' ||
         ['connection_interrupted','computer_offline','rpc_timeout','request_pending'].includes(code);
-      await this.store.transaction(async tx=>{
-        const current=await tx.get<Data>('update-job:'+job.id) || job;
-        if(finished.has(current.state)) return;
-        await tx.put('update-job:'+job.id,{...current,...(transient?{}:{state:'failed'}),
-          message:(transient?'等待设备或更新执行器回执：':'更新未启动：')+(error as Error).message});
-      });
+      await this.saveReply(job,{...(transient?{}:{state:'failed'}),
+        message:(transient?'等待设备或更新执行器回执：':'更新未启动：')+(error as Error).message});
     }
   }
   async bootstrap(device:string):Promise<Data>{
@@ -150,11 +156,14 @@ export class Updates {
     if(job && !finished.has(job.state)) await this.start(job);
   }
   async report(device:string,states:Data[]):Promise<void> {
-    for(const state of states) {
-      const job=await this.store.get<Data>('update-job:'+state.id);
-      if(!job || job.target!==device) continue;
-      await this.store.put('update-job:'+job.id,{...job,state:state.state,message:state.message,changed_at:Date.now()});
-    }
+    if(!states.length)return;
+    await this.store.transaction(async tx=>{
+      for(const state of states){
+        const job=await tx.get<Data>('update-job:'+state.id);
+        if(!job||job.target!==device||job.state===state.state&&job.message===state.message)continue;
+        await tx.put('update-job:'+job.id,{...job,state:state.state,message:state.message,changed_at:Date.now()});
+      }
+    });
   }
   async refreshServer():Promise<void> {
     const active=await this.store.get<string>('update-active:server');
@@ -164,9 +173,9 @@ export class Updates {
         const status=await this.env.updateServer({action:'status',id:job.id});
         if(status.state==='completed' && job.module)
           await new ServerModules(this.store).enabled(job.module,job.enabled);
-        await this.store.put('update-job:'+job.id,{...job,...status});
+        await this.saveReply(job,status);
       } catch(error) {
-        await this.store.put('update-job:'+job.id,{...job,message:'等待更新执行器恢复：'+(error as Error).message});
+        await this.saveReply(job,{message:'等待更新执行器恢复：'+(error as Error).message});
       }
     }
   }

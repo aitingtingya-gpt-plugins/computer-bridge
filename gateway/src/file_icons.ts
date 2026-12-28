@@ -1,6 +1,7 @@
 /** Local line icons used by the workbench; no icon fonts or network dependencies. */
 export const shapes:Record<string,string>={
   device:'<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>',
+  viewDesktop:'<rect x="2" y="3" width="20" height="15" rx="2"/><path d="M8 21h8m-4-3v3M6 9V7h3m9 2V7h-3M6 12v2h3m9-2v2h-3"/>',
   terminal:'<rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h4"/>',
   home:'<path d="m3 10 9-7 9 7v10H3z M9 20v-7h6v7"/>',
   desktop:'<rect x="2" y="4" width="20" height="14" rx="2"/><path d="M7 21h10m-5-3v3"/>',

@@ -27,7 +27,7 @@ export function frontHandoffGate({s,d,env}){
         const warm=await tx.get('history:'+cfg.initialPrewarmId)??job,baseline=warm?.result,src=baseline?.sourceManifest;
         if(warm?.kind!=='prewarm'||warm.id!==cfg.initialPrewarmId||warm.status!=='complete'||baseline.source!==cfg.sourceId||
           baseline.generation!==cfg.initialGeneration||!publishedCopies(baseline,d.nodes.filter(n=>n.id!==cfg.sourceId).map(n=>n.id))&&(!src||src.modules?.unmapped!==0||!src.oauth||
-          !d.nodes.filter(n=>n.id!==cfg.sourceId).every(n=>baseline.targets.some(t=>t.id===n.id&&t.state==='verified'&&
+          baseline.targets?.length!==1||!d.nodes.filter(n=>n.id!==cfg.sourceId).some(n=>baseline.targets.some(t=>t.id===n.id&&t.state==='verified'&&
             t.cursor===baseline.through&&t.manifest?.digest===src.digest&&t.manifest.bytes===src.bytes&&t.manifest.rows===src.rows))))
           throw Error('initial standby content evidence missing in original controller');
       }

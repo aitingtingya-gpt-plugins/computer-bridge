@@ -1,16 +1,18 @@
 // The clock's existing SQLite DO owns both the batch and the only authority that
 // may publish a writer. No filesystem, DNS/domain mutation or local daemon.
+import {backupKey,publishBackup,verifiedReference} from '../../failover/pool-backup.mjs';
+import {recordInspection} from './backup-store.mjs';
 import {armKey} from './front-handoff-gate.mjs';
 import {openCutoverArchive} from './cutover-archive.mjs';
 import {createCutoverCoordinator} from '../../failover/cutover-coordinator.mjs';
 import {declineDailyOffer} from '../../failover/fixed-daily-sync.mjs';
-import {followWriter} from '../../failover/daily-transfer.mjs';
+import {followWriter,preparing} from '../../failover/daily-transfer.mjs';
 import {createLiveQuotaCutover} from '../../failover/quota-cutover.mjs';
 import {createPagedCutoverAdapter,isCutoverSlice} from '../../failover/paged-cutover.mjs';
 const recordKey='controller:migration', intentKey='controller:intent', routeKey='controller:route', lastKey='controller:last';
 const same=(r,id,generation,migrationId)=>r?.targetId===id&&r.generation===generation&&r.migrationId===migrationId;
 const busy=j=>j&&['queued','syncing','retrying'].includes(j.status);
-const background=j=>busy(j)&&j.kind==='daily'&&!!j.writer;
+const background=j=>busy(j)&&j.kind==='daily'&&(!!j.writer||preparing(j));
 export function createCloudCutover({storage:s,deps:d}){
   const cfg=d.controller;
   const ids=new Set(d.nodes.map(n=>n.id));
@@ -31,16 +33,26 @@ export function createCloudCutover({storage:s,deps:d}){
       await tx.put(routeKey,initial);return initial;
     });
   };
-  const status=async()=>({route:await s.get(routeKey)??null,migration:await s.get(recordKey)??null,
+  const status=async()=>({backup:await s.get(backupKey)??null,inspectionCompletedAt:await s.get('controller:inspection-completed')??null,
+    cleanupError:await s.get('controller:cleanup-error')??null,route:await s.get(routeKey)??null,migration:await s.get(recordKey)??null,
     intent:await s.get(intentKey)??null,last:await s.get(lastKey)??null,lastCompletion:await s.get('controller:last-complete')??null,watchdog:await s.get('controller:last-watchdog')??null,
     heartbeat:await s.get('controller:heartbeat')??null,error:await s.get('controller:last-error')??null});
+  const canReceive=async(id,writer)=>{
+    const epoch=writer.generation+1;
+    if((await d.controlPeer(id,epoch).request('status',{method:'GET'})).phase!=='standby')return false;
+    if(!d.backups)return true;
+    const origin=d.replica(writer.id,writer.generation),target=d.replica(id,epoch);
+    return (await d.backups.admit(origin,target)).eligible;
+  };
   const decide=async({id=randomUUID(),to,from,expectedGeneration,batchId,batchHead})=>{
     const pointer=await route();
     if(!ids.has(to)||typeof id!=='string'||!id||id.length>128)throw Error('invalid switch identity');
     const priorIntent=await s.get(intentKey),priorRecord=await s.get(recordKey);
     if(!priorIntent&&priorRecord?.migrationId!==id){
       if(!await d.serviceCapacity(to))throw Object.assign(Error('target service capacity unavailable'),{code:'capacity_lost'});
-      if((await d.controlPeer(to,pointer.generation+1).request('status',{method:'GET'})).phase!=='standby')throw Error('target is not standby');
+      if(batchId){
+        if((await d.controlPeer(to,pointer.generation+1).request('status',{method:'GET'})).phase!=='standby')throw Error('target is not standby');
+      }else if(!await canReceive(to,{id:pointer.targetId,generation:pointer.generation}))throw Error('target storage unavailable');
     }
     return s.transaction(async tx=>{
       if(cfg.requireArm&&((await tx.get(armKey))?.state!=='armed'))throw Error('front handoff is not armed');
@@ -53,7 +65,8 @@ export function createCloudCutover({storage:s,deps:d}){
         if(state.targetId!==to||state.batchId!==batchId)throw Error('recorded switch differs');
         if(state.stage==='complete')return {id,to,complete:true};
       }
-      const automatic=background(job)&&!batchId&&job.writer.id===from&&job.writer.generation===expectedGeneration;
+      const automatic=background(job)&&!batchId&&(job.writer?.id??job.source)===from&&
+        (job.writer?.generation??job.generation)===expectedGeneration;
       if(busy(job)&&!automatic&&(!batchId||job.id!==batchId||job.offer?.migrationId!==id||
         job.offer?.targetId!==to||job.head!==batchHead))throw Error('replication batch owns the controller');
       if(!busy(job)&&batchId)throw Error('batch offer is no longer active');
@@ -94,7 +107,7 @@ export function createCloudCutover({storage:s,deps:d}){
       serviceCapacity:d.serviceCapacity,publishTransport:publish,
       adapterFor:({sourceId,targetId,generation,migrationId})=>createPagedCutoverAdapter({
         source:d.controlPeer(sourceId,generation-1),target:d.controlPeer(targetId,generation),
-        archive:openCutoverArchive(s,migrationId),verifiedBatch:intent.verifiedBatch,versionOnly:!intent.verifiedBatch,sourceId,targetId,generation})});
+        archive:openCutoverArchive(s,migrationId),stagedDelta:!!d.backups,verifiedBatch:intent.verifiedBatch,versionOnly:!intent.verifiedBatch,sourceId,targetId,generation})});
     try{
       const result=await machine.switch({targetId:intent.to,migrationId:intent.id,
         batchId:intent.batchId,batchHead:intent.batchHead});
@@ -102,15 +115,34 @@ export function createCloudCutover({storage:s,deps:d}){
       const live=await d.publicIdentity();
       if(!same(live,intent.to,intent.expectedGeneration+1,intent.id)||live.phase!=='active')
         throw Error('final active writer acknowledgement missing');
+      let backup;
+      if(d.backups){
+        const sealed=openCutoverArchive(s,intent.id).read();
+        if(!sealed?.complete||sealed.generation!==live.generation||sealed.sourceId!==intent.from)
+          throw Error('activation lacks sealed source');
+        backup=await verifiedReference(d.replica(intent.from,intent.expectedGeneration),intent.expectedGeneration,
+          sealed.head,'frozen',sealed.alarm).catch(()=>null);
+      }
       await s.transaction(async tx=>{
         const saved=await tx.get(intentKey),record=await tx.get(recordKey);
         if(saved?.id!==intent.id||record?.migrationId!==intent.id||record.stage!=='complete')
           throw Error('completion receipt differs');
         await tx.put(routeKey,{targetId:live.targetId,generation:live.generation,migrationId:live.migrationId,phase:'active'});
         const ack={...intent,acknowledgedAt:Date.now(),generation:live.generation};
+        if(d.backups){
+          const before=await tx.get(backupKey),writer={id:intent.to,generation:live.generation};
+          if(backup)await tx.put(backupKey,publishBackup(before,{writer,ref:backup,
+              batchId:intent.batchId??intent.id,expectedRevision:before?.revision??0,now:ack.acknowledgedAt}));
+          else{
+            const current=before?.current?.node===writer.id?null:before?.current??null;
+            await tx.put(backupKey,{...before,revision:(before?.revision??0)+1,current,
+              degraded:{reason:'sealed_backup_unconfirmed',migrationId:intent.id,at:ack.acknowledgedAt}});
+          }
+        }
         const job=await tx.get('job');
         if(background(job)&&!intent.batchId){
-          followWriter(job,{id:intent.to,generation:live.generation,migrationId:intent.id},ack.acknowledgedAt);
+          if(preparing(job))delete job.wakeAt; // Re-select at the new generation on the next slice.
+          else followWriter(job,{id:intent.to,generation:live.generation,migrationId:intent.id},ack.acknowledgedAt);
           await tx.put('job',job);
         }
         await tx.put('controller:done:'+intent.id,ack);await tx.put('controller:last-complete',ack);
@@ -180,6 +212,16 @@ export function createCloudCutover({storage:s,deps:d}){
       return {busy:false,status:'syncing'};
     }
     const next=await s.get('controller:next-inspect');
+    if(!busy(job)&&d.backups&&(await s.get(backupKey))?.queue?.length){
+      const r=await route();
+      try{
+        const gc=await d.backups.maintain({id:r.targetId,generation:r.generation});
+        if(await s.get('controller:cleanup-error'))await s.delete('controller:cleanup-error');
+        if(next>Date.now())return {busy:false,status:'reclaiming_replica',delay:gc?.pending?500:Math.max(50,next-Date.now())};
+      }catch(error){
+        await s.put('controller:cleanup-error',{at:Date.now(),reason:String(error.message).slice(0,125)}).catch(()=>{});
+      }
+    }
     // Alarm slices can be 100 ms apart. Inspect a live writer once per
     // ordinary inspection interval, independently of pending backfill.
     if(background(job)&&next>Date.now())return {busy:false,status:'backfill',delay:next-Date.now()};
@@ -194,9 +236,11 @@ export function createCloudCutover({storage:s,deps:d}){
           [id,d.capacityReport(id,m.at===null?null:m)]));
         row={...row,capacity,
           watchdog:await s.get('controller:last-watchdog')??null};
-        await s.put('controller:check:'+row.startedAt,row);
+        // The admission decision must never depend on appending an audit row.
+        await s.put('controller:inspection-completed',row.finishedAt).catch(()=>{});
+        await recordInspection(s,row).catch(error=>console.warn('inspection_history',error.name));
       }
-      await s.put(lastKey,row);
+      await s.put(lastKey,row).catch(error=>console.warn('inspection_status',error.name));
     };
     const quotaWindow={
       publicIdentity:()=>d.publicIdentity(),
@@ -211,11 +255,12 @@ export function createCloudCutover({storage:s,deps:d}){
     const quota=createLiveQuotaCutover({nodes,enabled:true,quotaWindow,
       readActive:async()=>({id:p.targetId,generation:p.generation,migrationId:p.migrationId}),
       withControlLease:f=>f(),measure:(n,options)=>d.policy.measure(n,options),quotaVerdict:d.policy.quotaVerdict,
-      canPrepare:async(n,active)=>(await d.controlPeer(n.id,active.generation+1).request('status',{method:'GET'})).phase==='standby',
+      canPrepare:(n,active)=>canReceive(n.id,active),
       perform:select,resume:select,observe:audit});
     await quota.inspect();await s.put('controller:next-inspect',Date.now()+inspectMs);
     intent=await s.get(intentKey);
-    return {busy:!!intent,delay:intent?50:cleaning?200:inspectMs,status:intent?'selected':'checked'};
+    const reclaim=!busy(job)&&d.backups&&(await s.get(backupKey))?.queue?.length&&!await s.get('controller:cleanup-error');
+    return {busy:!!intent,delay:intent?50:cleaning?200:reclaim?500:inspectMs,status:intent?'selected':'checked'};
   };
   return {route,status,decide,inspect,inspectMs};
 }

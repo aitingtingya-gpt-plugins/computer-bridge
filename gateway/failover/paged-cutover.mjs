@@ -1,4 +1,4 @@
-import {applyVersionSlice} from './version-delta.mjs';
+import {applyVersionSlice,stageVersionSlice} from './version-delta.mjs';
 import {createHash} from 'node:crypto';
 import {bridgeRecordOwner} from './bridge-snapshot-partition.mjs';
 import {transferPagedSnapshot} from './transfer-paged-snapshot.mjs';
@@ -23,7 +23,7 @@ const owned=(items)=>{
 };
 // The archive supplied by the adapter is scoped to one immutable migration.
 // No alarm loads the source dataset, or sends a module, in its entirety.
-export function createPagedCutoverAdapter({source,target,archive,sourceId,targetId,generation,verifiedBatch,versionOnly=false}){
+export function createPagedCutoverAdapter({source,target,archive,sourceId,targetId,generation,verifiedBatch,versionOnly=false,stagedDelta=false}){
   const check=ctx=>{
     const s=archive.read();
     if(s&&(s.sourceId!==sourceId||s.targetId!==targetId||s.generation!==generation||s.migrationId!==ctx.migrationId||
@@ -95,7 +95,13 @@ export function createPagedCutoverAdapter({source,target,archive,sourceId,target
           throw Error('standby is outside the sealed journal range');
         if(ack.cursor!==s.head){
           if(Number.isSafeInteger(ack.cursor)&&Number.isSafeInteger(s.retainedAfter)&&ack.cursor>=s.retainedAfter){
-            if(s.versionOnly){
+            if(s.versionOnly&&stagedDelta){
+              const send=(action,body={})=>query(target,'business-'+action,body);
+              await stageVersionSlice({readDelta:q=>query(source,'business-delta',q)},{
+                inventory:()=>send('storage-inventory'),forkDelta:x=>send('fork',x),cancelFork:id=>send('fork-cancel',{id}),
+                pagedSnapshot:{abort:id=>send('snapshot-abort',{id})},
+              },{key:hash(ctx.migrationId),through:s.head,after:ack.cursor,alarm:s.alarm});
+            }else if(s.versionOnly){
               await applyVersionSlice({readDelta:q=>query(source,'business-delta',q)},{
                 applyDelta:async q=>(await query(target,'business-apply',q)).committed,
                 getCursor:async()=>(await query(target,'business-cursor',{})).cursor,
@@ -108,6 +114,10 @@ export function createPagedCutoverAdapter({source,target,archive,sourceId,target
               if(!applied.committed&&(await query(target,'business-cursor',{})).cursor!==batch.through)throw Error('replica journal apply unconfirmed');
             }
             yieldSlice();
+          }
+          if(stagedDelta&&!s.seedPosition){
+            const {fork}=await query(target,'business-storage-inventory',{});
+            if(fork&&fork.through<=s.head)await query(target,'business-fork-cancel',{id:fork.id});
           }
           const result=await transferPagedSnapshot({id:(s.versionOnly?'pk1.':'cut-')+hash(ctx.migrationId),through:s.head,after:ack.cursor,
             restartStale:true,pageLimit:s.versionOnly?6:1,versionOnly:s.versionOnly,checkpoint:s.seedPosition,pinAlarm:s.alarm,

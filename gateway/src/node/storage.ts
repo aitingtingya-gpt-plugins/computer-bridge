@@ -66,9 +66,10 @@ class DirectStore implements KeyStore {
   async list<T>(options:ListOptions): Promise<Map<string,T>> {
     return new Map(this.db.page(this.namespace,options).map(row => [row.key,JSON.parse(row.value) as T]));
   }
-  async requestAlarm(time:number):Promise<void> {
+  async requestAlarm(time:number):Promise<boolean> {
     const current=await this.get<number>('runtime:alarm');
-    if(current===undefined||time<current)await this.put('runtime:alarm',time);
+    if(current!==undefined&&current<=time)return false;
+    await this.put('runtime:alarm',time);return true;
   }
 }
 

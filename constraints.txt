@@ -38,3 +38,10 @@ mdit-py-plugins==0.6.1
 mdurl==0.1.2
 Pygments==2.21.0
 TeXicode==1.0.5
+pyobjc-core==13.1; sys_platform == 'darwin'
+pyobjc-framework-Cocoa==13.1; sys_platform == 'darwin'
+pyobjc-framework-CoreMedia==13.1; sys_platform == 'darwin'
+pyobjc-framework-CoreText==13.1; sys_platform == 'darwin'
+pyobjc-framework-Quartz==13.1; sys_platform == 'darwin'
+pyobjc-framework-ScreenCaptureKit==13.1; sys_platform == 'darwin'
+pyobjc-framework-ApplicationServices==13.1; sys_platform == 'darwin'

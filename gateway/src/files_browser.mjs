@@ -6,12 +6,13 @@ import {styleFileActions} from './file_actions_style.mjs';
 import {icon} from './file_icons';
 import {mountFileLayout} from './file_panes.mjs';
 import {mountPortrait} from './file_portrait.mjs';
+import {mountDesktopView} from './desktop_view.mjs';
 const $=id=>document.getElementById(id),files=$('files'),csrf=files.dataset.nonce;
 const loginScope=document.documentElement.dataset.previewScope||csrf;
 const revisions=new Map([...$('file-device').options].map(o=>[o.value,Number(o.dataset.revision)||0]));
 const option=id=>Array.from($('file-device').options).find(o=>o.value===id);
 const hasFiles=id=>option(id)?.dataset.files==='true',hasTerminal=id=>option(id)?.dataset.terminal==='true';
-let remoteActions,editor,terminals,transfers,portrait;
+let remoteActions,editor,terminals,transfers,portrait,desktop;
 const scopeFor=id=>loginScope+':filesystem:'+id+':'+(revisions.get(id)||0);
 let cacheEra=0,grantJob,verified=0;
 const el=(tag,text)=>{const x=document.createElement(tag);if(text!=null)x.textContent=text;return x};
@@ -33,7 +34,7 @@ const states=new Map(),pages=new Map(),pending=new Map(),aliases=new Map(),place
 const state=()=>{if(!states.has(device))states.set(device,{history:[],index:-1});return states.get(device)};
 const key=(...v)=>JSON.stringify(v);
 const cachePut=(map,k,value,max)=>{map.delete(k);map.set(k,value);while(map.size>max)map.delete(map.keys().next().value)};
-function forgetFiles(){transfers?.clear();editor?.clear();remoteActions?.clear();portrait?.close();++cacheEra;verified=0;for(const id of revisions.keys()){const old=scopeFor(id);viewerModule().then(v=>v.clearPreviewCache(old)).catch(()=>{})}pages.clear();aliases.clear();places.clear();dirUI.clear();thumbs.clear();pending.clear();states.clear();++seq;++placesTask;
+function forgetFiles(){desktop?.close();transfers?.clear();editor?.clear();remoteActions?.clear();portrait?.close();++cacheEra;verified=0;for(const id of revisions.keys()){const old=scopeFor(id);viewerModule().then(v=>v.clearPreviewCache(old)).catch(()=>{})}pages.clear();aliases.clear();places.clear();dirUI.clear();thumbs.clear();pending.clear();states.clear();++seq;++placesTask;
  if($('rows')){$('rows').replaceChildren();$('roots').replaceChildren();$('shortcuts').replaceChildren();listing=null;selected.clear();closeView();controls();show('请刷新工作台，重新确认文件访问权限。')}}
 function invalidate(id,path){path=aliases.get(key(id,path))||path;const k=key(id,path);pageRevision.set(k,(pageRevision.get(k)||0)+1);for(const [k,v] of pages)if(v.device===id&&v.path===path)pages.delete(k)}
 async function readDir(id,path,offset=0,order='name',filter=''){
@@ -161,7 +162,7 @@ function treeNode(path,name,id,volume=true){
  const dir=btn(null,()=>navigate(path));dir.className='tree-dir';dir.title=path;dir.append(glyph(volume?'disk':'folder'),el('span',name));line.append(toggle,dir);node.append(line,children);
  async function load(offset){try{const p=await readDir(id,path,offset);if(id!==device||!node.isConnected)return;if(!offset)children.replaceChildren();else children.lastElementChild?.remove();for(const f of p.entries)if(f.kind==='dir')children.append(treeNode(f.path,f.name,id,false));if(p.next!=null&&p.entries.at(-1)?.kind==='dir'){const more=btn('更多目录…',()=>load(p.next));children.append(more)}if(!children.childElementCount)children.append(el('small','无子目录'))}catch(e){fail(e)}}return node
 }
-async function connect(id){const visit=++placesTask;portrait?.close();saveUI();closeView();++seq;device=id;verified=0;listing=null;selected.clear();rendered.clear();$('rows').replaceChildren();$('shortcuts').replaceChildren();$('roots').replaceChildren();$('crumbs').replaceChildren();$('path').value='';controls();terminals?.switchDevice(id);files.dataset.filesAllowed=String(hasFiles(id));if(!hasFiles(id)){remoteActions?.device('');show('仅终端访问');return}remoteActions?.device(id);const rest=state();sort='name';query='';show('正在打开电脑…');
+async function connect(id){desktop?.close();const visit=++placesTask;portrait?.close();saveUI();closeView();++seq;device=id;verified=0;listing=null;selected.clear();rendered.clear();$('rows').replaceChildren();$('shortcuts').replaceChildren();$('roots').replaceChildren();$('crumbs').replaceChildren();$('path').value='';controls();terminals?.switchDevice(id);files.dataset.filesAllowed=String(hasFiles(id));if(!hasFiles(id)){remoteActions?.device('');show('仅终端访问');return}remoteActions?.device(id);const rest=state();sort='name';query='';show('正在打开电脑…');
  try{let p=places.get(id);if(!p){p=await api('roots',{},undefined,id);places.set(id,p)}if(visit!==placesTask)return;
  for(const x of p.places||[{id:'home',name:'个人目录',path:p.home}]){const b=btn(null,()=>navigate(x.path));b.className='place-btn';b.title=x.path;b.append(glyph(x.id),el('span',x.name));$('shortcuts').append(b)}
  $('roots').append(...(p.volumes||p.roots).map(x=>treeNode(x,x,id)));await navigate(rest.history[rest.index]||p.home)
@@ -195,6 +196,7 @@ async function copyPaths(entries=active()){try{await navigator.clipboard.writeTe
 function enqueue(input){if(!listing||!hasFiles(device))return;for(const f of input)Promise.resolve(transfers.upload(f,listing.path,device)).catch(fail)}
 function mount(){
  styleFileActions();
+ desktop=mountDesktopView({csrf,device:()=>device,option,el,btn,glyph});
  transfers=mountTransferQueue({root:$('transfers'),api,csrf,scope:loginScope,onUploaded:uploaded,cachedFile:async(e,id)=>(await viewerModule()).cachedBlob(scopeFor(id),id+':'+e.path,e.version)});
  terminals=mountTerminals({root:files,device:()=>device,dir:()=>listing?.path||'',file:()=>viewed?.entry});
  remoteActions=mountFileActions({root:files,api,current:()=>({device,dir:listing?.path}),selection:active,selectContext:path=>{if(path&&selected.has(path))return;selected=new Set(path?[path]:[]);anchor=path||'';closeView();paintSelection()},navigate,locate,show,button:btn,glyph,el,refresh:async(id,dirs)=>{for(const p of new Set(dirs))invalidate(id,p);if(device===id&&dirs.includes(listing?.path))await navigate(listing.path,{history:false,refresh:true})}});

@@ -2,7 +2,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {resolve} from 'node:path';
 import {closeSync,openSync} from 'node:fs';
 import {createHash} from 'node:crypto';
-import {deniedBudget} from './transfer-budget.mjs';
+import {deniedBudget,remainingBudget} from './transfer-budget.mjs';
 
 /** Independent Node coordinator store. The writer lock is separate from the
  * data DB so verified progress is still durable/visible during a long copy. */
@@ -16,6 +16,10 @@ export function openNodeCutoverStore(filename){
   const archives=new DatabaseSync(sealPath);
   archives.exec('PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS seal(id TEXT PRIMARY KEY,value TEXT NOT NULL)');
   const seals={read:id=>JSON.parse(archives.prepare('SELECT value FROM seal WHERE id=?').get(id)?.value??'null'),
+    remove(id){
+      if(!entered)throw Error('coordinator lease required for sealed inventory');
+      if(archives.prepare('DELETE FROM seal WHERE id=?').run(id).changes)archives.exec('VACUUM');
+    },
     write(id,seal){
       if(!entered)throw Error('coordinator lease required for sealed inventory');
       archives.prepare('INSERT INTO seal VALUES(?,?)').run(id,JSON.stringify(seal));
@@ -25,6 +29,7 @@ export function openNodeCutoverStore(filename){
     CREATE TABLE IF NOT EXISTS migration (singleton INTEGER PRIMARY KEY CHECK(singleton=1), value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sync_receipt (window TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS quota_reservation (scope TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS quota_basis (scope TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS quota_operation (scope TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,id));
     CREATE TABLE IF NOT EXISTS quota_reconciliation (scope TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope,id));
     CREATE UNIQUE INDEX IF NOT EXISTS quota_reconciliation_evidence ON quota_reconciliation(scope,json_extract(value,'$.request.evidence.sha256'))`);
@@ -48,6 +53,22 @@ export function openNodeCutoverStore(filename){
       state.prepare('INSERT OR REPLACE INTO sync_receipt VALUES(?,?)').run(receipt.windowKey,JSON.stringify(receipt));
     }
   };
+  progress.inspection=row=>{
+    if(!entered)throw Error('inspection requires coordinator lock');
+    if(!Number.isFinite(row.finishedAt))return;
+    const day=new Date(row.startedAt).toISOString().slice(0,10);
+    const windowKey='controller:day:'+day;
+    const d=progress.read(windowKey)??{windowKey,count:0,results:{}};
+    d.count++;d.last=row.finishedAt;d.results[row.status]=(d.results[row.status]??0)+1;
+    if(row.status!=='unchanged')d.lastException=row;
+    const entries=[d,{...row,windowKey:'controller:'+row.startedAt},{...row,windowKey:'controller:last'}];
+    if(row.decision||row.candidates?.length)entries.push({...row,windowKey:'controller:decision:'+row.startedAt});
+    progress.writeBatch(entries);
+    state.prepare(`DELETE FROM sync_receipt WHERE window IN
+      (SELECT window FROM sync_receipt WHERE window GLOB 'controller:[0-9]*' AND
+       CAST(substr(window,12) AS INTEGER)<? AND json_extract(value,'$.decision') IS NULL
+       AND coalesce(json_array_length(value,'$.candidates'),0)=0 ORDER BY window LIMIT 4)`).run(row.startedAt-86400000);
+  };
   progress.writeBatch=receipts=>{
     if(!entered)throw Error('sync receipts require coordinator lock');
     state.exec('BEGIN IMMEDIATE');
@@ -63,15 +84,16 @@ export function openNodeCutoverStore(filename){
       if(prior){if(prior.value!==operation)throw Error('quota reservation identifier differs');return true;}
     }
     const old=JSON.parse(state.prepare('SELECT value FROM quota_reservation WHERE scope=?').get(scope)?.value??'null');
-    const left=Object.fromEntries(Object.entries(budget).filter(([,value])=>Number.isFinite(value)&&value>=0).map(([key,value])=>[
-      key,Math.min(value,old&&Object.hasOwn(old,key)?old[key]:value),
-    ]));
+    const basis=request.quotaBasis&&JSON.parse(state.prepare('SELECT value FROM quota_basis WHERE scope=?').get(scope)?.value??'null');
+    const left=remainingBudget({budget,request},old,basis);
     for(const [key,value] of Object.entries(cost)){
       if(!Object.hasOwn(left,key)||!Number.isFinite(left[key])||!Number.isFinite(value)||value<0||left[key]<value)
         return deniedBudget(request,key,left[key],value);
       left[key]-=value;
     }
     state.prepare('INSERT OR REPLACE INTO quota_reservation VALUES(?,?)').run(scope,JSON.stringify(left));
+    if(request.quotaBasis&&JSON.stringify(basis)!==JSON.stringify(request.quotaBasis.ceiling))
+      state.prepare('INSERT OR REPLACE INTO quota_basis VALUES(?,?)').run(scope,JSON.stringify(request.quotaBasis.ceiling));
     if(operationId)state.prepare('INSERT INTO quota_operation VALUES(?,?,?)').run(scope,operationId,operation);
     return true;
   }

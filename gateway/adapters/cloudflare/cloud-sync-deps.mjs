@@ -1,4 +1,4 @@
-import {bridgeBusinessPeer} from '../../failover/bridge-business-peer.mjs';
+import {bridgeBusinessPeer,peerHttpError} from '../../failover/bridge-business-peer.mjs';
 import {quotaStatus} from '../../failover/rotation.mjs';
 import {createCloudflareQuotaPolicy} from './quota-policy.mjs';
 
@@ -36,7 +36,7 @@ export function createCloudSyncDependencies(env, ledger) {
   });
   const identify=async(url,headers={})=>{
     const r=await edgeFetch(url,{headers,cache:'no-store',signal:AbortSignal.timeout(12000)});
-    if(!r.ok)throw Error('Bridge identity unavailable: HTTP '+r.status);
+    if(!r.ok)throw peerHttpError(r,'Bridge identity unavailable: HTTP '+r.status);
     const v=await r.json();
     if(!nodes.some(n=>n.id===v.targetId)||!Number.isSafeInteger(v.generation)||v.generation<0||
       !['waiting','staging','active','frozen','standby'].includes(v.phase))throw Error('invalid live Hub identity');
@@ -51,7 +51,7 @@ export function createCloudSyncDependencies(env, ledger) {
       const r=await edgeFetch(u,{method,headers:{Authorization:'Bearer '+env['CONTROL_'+id],'Content-Type':'application/json'},
         signal:AbortSignal.timeout(20000),...(method==='GET'?{}:{body:typeof body==='string'||body instanceof Uint8Array?body:JSON.stringify(body??{})})});
       const reply=await r.json().catch(()=>null);
-      if(!r.ok)throw Object.assign(Error('control peer '+action+' rejected ('+r.status+')'),{status:r.status,code:reply?.error});
+      if(!r.ok)throw peerHttpError(r,'control peer '+action+' rejected ('+r.status+')',reply?.error);
       return reply;
     }};
   };
@@ -78,6 +78,7 @@ export function createCloudSyncDependencies(env, ledger) {
   };
   return {
     controller:settings.controller,nodes,policy,controlPeer,
+    replica:(id,epoch)=>peer(nodes.find(n=>n.id===id),epoch),
     // Legacy Pages exposes a public label + healthy Hub, not the Hub's role.
     // Only prewarm may use this value, paired with three authenticated role reads.
     prewarmRoute:async()=>{
@@ -92,7 +93,7 @@ export function createCloudSyncDependencies(env, ledger) {
     authority: {async read() {
       const response = await edgeFetch(route, {cache: 'no-store', signal: AbortSignal.timeout(15000)});
       if (response.status === 503) return {id: null, migrating: true};
-      if (!response.ok) throw Error('Bridge route probe failed: HTTP ' + response.status);
+      if (!response.ok) throw peerHttpError(response,'Bridge route probe failed: HTTP ' + response.status);
       const {targetId, generation, migrationId, phase} = await response.json();
       if(phase!=='active')return {id:null,generation,migrating:true};
       if (!nodes.some(n => n.id === targetId) || !Number.isSafeInteger(generation) || generation < 0)
